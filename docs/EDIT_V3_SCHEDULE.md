@@ -101,7 +101,7 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 | 项 | 内容 |
 |---|---|
 | 任务 | ① `RedactRects` / `RedactQuads` / `RedactSearchText`（`pdf_apply_redaction` 真实删除内容、填充色/透明、可选去元数据）② `ReplaceText`（脱敏 + 原位置叠加新文本，不重排）③ `Optimize`（图片降采样 `maxImageDpi`、JPEG 重编码质量、对象回收/压缩）④ 长任务后台化与进度/取消完善（保存/优化/脱敏/大文件插入）⑤ 日志埋点主路径接入 ⑥ 性能与内存压测（100 次编辑/撤销、100 次保存、大文件、连续模式滚动刷新）⑦ SDK 增加 `scChatPdfConfig.cmake`；Electron SDK 最终版（N-API 插件/TS 类型文档/Vue3 示例补全）；README/对接文档完善 ⑧ API v3.0 评审冻结，打 tag `v3.0` |
-| 交付物 | 脱敏/改字/优化 API + 完整测试报告 + Qt/Electron SDK 最终版 + tag `v3.0` |
+| 交付物 | 脱敏/改字/优化 API + 完整测试报告 + Qt/Electron SDK 最终版 + tag `v3.0`；顺手修复 HTML 导出两处 v2 已知问题（`waitForFinished(3000)` 未考虑 `jsDelayMs`、失败路径未 kill 子进程） |
 | 验收 | 脱敏后复制文本/提取文字取不到原内容（非仅画黑块）；外部阅读器显示正确；大文件保存有进度可取消；100 次编辑/保存无内存与句柄泄漏；v2/v3 导出符号与文档一致；Qt 与 Electron 新项目基于 SDK 集成全部通过 |
 | 依赖 | M6 完成；脱敏 API 可在 M4 的 FindText/Quads 完成后提前实现内部函数 |
 

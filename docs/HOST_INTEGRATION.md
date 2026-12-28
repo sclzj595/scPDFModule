@@ -205,6 +205,8 @@ dist/
 | 风险 | 说明 | 应对 |
 |---|---|---|
 | Headless 渲染依赖 Qt 应用对象 | 当前 DLL 链接 Qt Gui/Widgets；MuPDF/Poppler 渲染路径若不创建 `QApplication` 可能个别 API 不可用 | M0/M1 先做 POC：无 Qt 应用对象下渲染 RGBA 缓冲；不满足则拆无 Widgets 的 headless 变体/移除依赖，而不是让 Electron 起 Qt 事件循环 |
+| headless 变体拆分粒度 | Poppler-qt 强依赖 Qt Gui（`renderToImage` 返回 QImage），完全去 Qt 不可行；Widgets 依赖只来自 PdfPreviewWidget | headless 变体 = Qt Core + Gui（去 Widgets），可省 Qt6Widgets；MuPDF-only headless 可进一步完全去 Qt：渲染 blit 改为直写调用方 RGBA 缓冲，Qt 依赖仅剩 QSettings/QProcess/QTemporaryFile（Core 级）。M0 POC 量化：无应用对象渲染可用性、去 Widgets 后体积/加载差异 |
+| DLL 加载即拉起 Qt6Widgets | 静态注册的控件类不实例化则无副作用，需 POC 确认 | M0 POC 覆盖：仅加载 DLL（不调 Preview_*），验证无 QApplication 下 headless 入口行为 |
 | Electron 进程崩溃/卡顿 | 原生插件崩溃影响宿主 | 插件加载在 `utilityProcess`；提供 sidecar 方案切换；长任务全部异步 + 可取消 |
 | 大图传输/高频重渲染 | 每页 RGBA 数 MB，连续滚动/缩放频繁请求会卡 | 前端 LRU + 相邻页预取 + 缩放/滚动防抖 + 只渲染可见页；必要时 PNG/压缩帧或共享内存 |
 | N-API/Electron 适配 | Electron 主版本/架构更新需重编插件 | 只用标准 N-API（不依赖 node 内部 ABI）；CMake 脚本一键重建；SDK 按 Electron 版本分目录 |

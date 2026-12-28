@@ -293,6 +293,7 @@ type=auto
 - `PdfModule_Preview_SearchText` 目前只返回是否命中，尚未做命中高亮/自动滚动定位。
 - 内置 Logger 已编入库，但预览/导出主路径尚未埋点。
 - HTML 导出依赖外部 `wkhtmltopdf`，不随仓库分发，需自行下载放置。
+- HTML 导出存在两处已知问题（v2 冻结暂不改动，v3 一并修复）：① `QProcess::waitForFinished(3000)` 固定 3s 超时，未考虑 `jsDelayMs`（ECharts 等场景配大延迟必超时）；② 超时/失败路径未 kill 子进程，可能残留 wkhtmltopdf 进程。
 - 第三方依赖（MuPDF/Poppler 预编译前缀）不随仓库提交，需按 `3rdparty/README.md` 获取或自编。
 
 **性能关注点**
