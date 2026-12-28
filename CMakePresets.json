@@ -1,0 +1,88 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 21, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "qt65-mingw",
+      "displayName": "Qt 6.5.3 / MinGW GCC 11.2",
+      "description": "Qt6 + MinGW 分支，Ninja，产物 scChatPdf_qt65.dll",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/qt65-mingw",
+      "environment": {
+        "PATH": "F:/Apps/QT/Tools/mingw1120_64/bin;F:/Apps/QT/6.5.3/mingw_64/bin;F:/Apps/QT/Tools/Ninja;F:/Apps/QT/Tools/CMake_64/bin;$penv{PATH}"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "F:/Apps/QT/Tools/mingw1120_64/bin/g++.exe",
+        "CMAKE_MAKE_PROGRAM": "F:/Apps/QT/Tools/Ninja/ninja.exe",
+        "CMAKE_PREFIX_PATH": "F:/Apps/QT/6.5.3/mingw_64",
+        "SC_PDF_QT_MAJOR": "6",
+        "SC_POPPLER_ROOT": "${sourceDir}/3rdparty/poppler/qt65-mingw",
+        "SC_PDF_MUPDF_ROOT": "${sourceDir}/3rdparty/mupdf/mingw64"
+      }
+    },
+    {
+      "name": "qt515-mingw",
+      "displayName": "Qt 5.15.2 / MinGW GCC 8.1",
+      "description": "Qt5 + MinGW 分支，Ninja，产物 scChatPdf_qt515.dll",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/qt515-mingw",
+      "environment": {
+        "PATH": "F:/Apps/Qt5.15.2/Tools/mingw810_64/bin;F:/Apps/Qt5.15.2/5.15.2/mingw81_64/bin;F:/Apps/QT/Tools/Ninja;F:/Apps/QT/Tools/CMake_64/bin;$penv{PATH}"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "F:/Apps/Qt5.15.2/Tools/mingw810_64/bin/g++.exe",
+        "CMAKE_MAKE_PROGRAM": "F:/Apps/QT/Tools/Ninja/ninja.exe",
+        "CMAKE_PREFIX_PATH": "F:/Apps/Qt5.15.2/5.15.2/mingw81_64",
+        "SC_PDF_QT_MAJOR": "5",
+        "SC_POPPLER_ROOT": "${sourceDir}/3rdparty/poppler/qt515-mingw",
+        "SC_PDF_MUPDF_ROOT": "${sourceDir}/3rdparty/mupdf/mingw64"
+      }
+    },
+    {
+      "name": "qt65-msvc",
+      "displayName": "Qt 6.5.3 / MSVC 2019 x64",
+      "description": "Qt6 + MSVC 分支，Ninja；需在 vcvars64 环境里运行，产物 scChatPdf_qt65.dll",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/qt65-msvc",
+      "environment": {
+        "PATH": "F:/Apps/QT/6.5.3/msvc2019_64/bin;F:/Apps/QT/Tools/Ninja;F:/Apps/QT/Tools/CMake_64/bin;$penv{PATH}"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "cl",
+        "CMAKE_MAKE_PROGRAM": "F:/Apps/QT/Tools/Ninja/ninja.exe",
+        "CMAKE_PREFIX_PATH": "F:/Apps/QT/6.5.3/msvc2019_64",
+        "SC_PDF_QT_MAJOR": "6",
+        "SC_POPPLER_ROOT": "${sourceDir}/3rdparty/poppler/qt65-msvc",
+        "SC_PDF_MUPDF_ROOT": "${sourceDir}/3rdparty/mupdf/msvc2019_64"
+      }
+    },
+    {
+      "name": "qt515-msvc",
+      "displayName": "Qt 5.15.2 / MSVC 2019 x64",
+      "description": "Qt5 + MSVC 分支，Ninja；需在 vcvars64 环境里运行，产物 scChatPdf_qt515.dll",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/qt515-msvc",
+      "environment": {
+        "PATH": "F:/Apps/Qt5.15.2/5.15.2/msvc2019_64/bin;F:/Apps/QT/Tools/Ninja;F:/Apps/QT/Tools/CMake_64/bin;$penv{PATH}"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "cl",
+        "CMAKE_MAKE_PROGRAM": "F:/Apps/QT/Tools/Ninja/ninja.exe",
+        "CMAKE_PREFIX_PATH": "F:/Apps/Qt5.15.2/5.15.2/msvc2019_64",
+        "SC_PDF_QT_MAJOR": "5",
+        "SC_POPPLER_ROOT": "${sourceDir}/3rdparty/poppler/qt515-msvc",
+        "SC_PDF_MUPDF_ROOT": "${sourceDir}/3rdparty/mupdf/msvc2019_64"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "qt65-mingw-build",  "configurePreset": "qt65-mingw" },
+    { "name": "qt515-mingw-build", "configurePreset": "qt515-mingw" },
+    { "name": "qt65-msvc-build",   "configurePreset": "qt65-msvc" },
+    { "name": "qt515-msvc-build",  "configurePreset": "qt515-msvc" }
+  ]
+}

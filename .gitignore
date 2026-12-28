@@ -1,0 +1,25 @@
+# 构建产物
+/build/
+_out/
+CMakeUserPresets.json
+compile_commands.json
+
+# IDE / 编辑器
+.vscode/
+.vs/
+.idea/
+*.user
+
+# 系统文件
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# 日志与临时文件
+*.log
+*.tmp
+
+# 第三方依赖：仅保留说明与校验清单，二进制/源码包按 3rdparty/README.md 获取
+/3rdparty/*
+!/3rdparty/README.md
+!/3rdparty/SHA256SUMS.txt
