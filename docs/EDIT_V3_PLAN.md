@@ -366,6 +366,8 @@ int PdfEdit_Optimize(PdfEditHandle h, const PdfEditOptimizeOptions* opt,
 
 ### 3.8 预览联动与编辑工具模式（Phase 2）
 
+> 多技术栈（Qt / Electron）宿主与无窗口 `PdfView_*` 渲染 API 见 [docs/HOST_INTEGRATION.md](HOST_INTEGRATION.md)；`PdfView_*` 与 `PdfEdit_*` 属同一 v3 头文件，编辑内核不依赖 QWidget。
+
 ```c
 // 新增：从内存加载/重载预览，保持当前页/缩放/视图模式（v2 头不变，声明在 v3 头）
 int PdfModule_Preview_LoadFromMemory(PdfHandle h, const void* data, int len,
@@ -688,9 +690,12 @@ target_link_libraries(NewApp PRIVATE scChatPdf Qt6::Widgets)
 
 已确认：
 - 编辑内核采用 MuPDF，且 Auto 默认引擎切换为 MuPDF 优先（预览与编辑同引擎）。
+- 新项目需要同时支持 **Qt 与 Electron** 两种技术栈：DLL 同时提供嵌入式 Qt 预览控件与无窗口 `PdfView_*` Headless C API，编辑内核 `PdfEdit_*` 保持 UI 无关；Electron 侧用 Vue3 渲染/overlay + N-API 插件（或 sidecar）桥接，详见 [docs/HOST_INTEGRATION.md](HOST_INTEGRATION.md)。
+- 手势层：Qt 宿主可内置在 DLL 预览控件（`src/ui/edit/`）；Electron 宿主由 Vue3 overlay 调用同一套 C API 实现，不嵌 QWidget。
 
 待确认：
-1. 新项目的 UI 技术栈（Qt Widgets 同 kit / QML / 非 Qt）——决定预览控件挂载方式与 SDK link 示例。
-2. 编辑手势层是否按本方案内置在 DLL 预览控件（推荐），由新项目只做外框 UI。
+1. Electron 桥接优先选 N-API 原生插件（推荐默认，插件跑在 `utilityProcess`）还是 sidecar 本地服务进程（隔离好、便于后续 Web/多端）？
+2. 是否接受随 DLL 分发内置开源中文字体（OFL，约 10MB 级）并可被子集化。
+3. 保存默认策略：默认另存/覆盖时自动 `.bak` 备份 + 原子写。
 3. 是否接受随 DLL 分发内置开源中文字体（OFL，约 10MB 级）并可被子集化。
 4. 保存默认策略：默认另存/覆盖时自动 `.bak` 备份 + 原子写。

@@ -36,17 +36,17 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 
 | 项 | 内容 |
 |---|---|
-| 任务 | ① 冻结基线 tag `v1.0.0`（已完成）② Auto 默认引擎切换 MuPDF 优先（已完成）③ `docs/EDIT_V3_PLAN.md`、本排期文档 ④ 创建 `feat/v3-edit` 分支 ⑤ 新建 `include/scChatPdfEditApi.h` 骨架（类型/错误码/函数声明）⑥ 新建 `src/api/PdfModuleEditApi.cpp` 桩实现（统一返回 `PDF_EDIT_ERR_UNSUPPORTED`）⑦ CMake 选项 `SC_PDF_ENABLE_EDIT`、`SC_PDF_BUILD_SDK`、SDK 目录骨架 ⑧ 导出符号基线脚本（对比 `v1.0.0` v2 符号集合）⑨ 测试语料库目录与用例清单 |
-| 交付物 | 头文件可被 C/C++ 编译；DLL 导出 v2 全部符号 + v3 桩；`dist/scChatPdf-sdk-*` 生成头/导入库/运行时目录；符号 diff 脚本 |
-| 验收 | 四个预设构建通过；v2 符号与 `v1.0.0` 一致；调任意 v3 接口返回 `PDF_EDIT_ERR_UNSUPPORTED`；旧宿主冒烟通过 |
+| 任务 | ① 冻结基线 tag `v1.0.0`（已完成）② Auto 默认引擎切换 MuPDF 优先（已完成）③ `docs/EDIT_V3_PLAN.md`、`docs/HOST_INTEGRATION.md`、本排期 ④ 创建 `feat/v3-edit` 分支 ⑤ 新建 `include/scChatPdfEditApi.h` 骨架（类型/错误码/`PdfView_*`/`PdfEdit_*` 声明）⑥ 新建 `src/api/PdfModuleEditApi.cpp` 桩实现（统一返回 `PDF_EDIT_ERR_UNSUPPORTED`）⑦ CMake 选项 `SC_PDF_ENABLE_EDIT`、`SC_PDF_BUILD_SDK`、SDK 目录骨架 ⑧ 导出符号基线脚本（对比 `v1.0.0` v2 符号集合）⑨ 测试语料库目录与用例清单 ⑩ 无窗口渲染 POC：不创建 `QApplication/QWidget` 直接用 MuPDF/Poppler 渲染 RGBA 缓冲，确认 Headless 路径可行 |
+| 交付物 | 头文件可被 C/C++ 编译；DLL 导出 v2 全部符号 + v3 桩；`dist/scChatPdf-sdk-*` 生成头/导入库/运行时目录；符号 diff 脚本；无窗口 POC 结论 |
+| 验收 | 四个预设构建通过；v2 符号与 `v1.0.0` 一致；调任意 v3 接口返回 `PDF_EDIT_ERR_UNSUPPORTED`；旧宿主冒烟通过；无 Qt 应用对象时可产出页面 RGBA 缓冲 |
 | 风险/回滚 | 仅增量文件，不动 v2 实现；出问题可直接放弃 v3 桩文件 |
 
 ### M1 编辑会话内核与保存（关键路径）
 
 | 项 | 内容 |
 |---|---|
-| 任务 | ① `MuPdfEditDoc`：`pdf_open`、密码认证、`pdf_has_permission(PDF_PERM_EDIT)` 校验、显示坐标↔PDF 坐标换算（封装 `/Rotate`、CropBox、原点）② `PdfEditSession`：句柄生命周期、内存工作副本、`IsModified`、错误缓冲/`LastError`、会话线程模型 ③ `PdfEditHistory`：操作日志 + 内存快照（`maxSteps/maxSnapshotBytes`、Undo/Redo/CanUndo/CanRedo）；先支持元数据/旋转作为验证操作 ④ `PdfEditSave`：Full/Incremental/Auto、`do_garbage/do_compress`、备份 `.bak` + 临时文件 + 原子替换、中文路径处理、加密/权限选项（Keep/None/User）、`ExportBuffer`/`FreeBuffer` ⑤ `PdfEdit_SetMetadata`、`PdfEdit_RotatePage`/`SetPageRotation`（作为首批可测操作）⑥ 坐标/权限/保存单元测试 |
-| 交付物 | `src/Edit/` 核心文件 + `src/api/PdfModuleEditApi.cpp` 会话/保存类实现；`scChatPdfViewer` 加"编辑-旋转/元数据/保存"最小验证入口 |
+| 任务 | ① `MuPdfEditDoc`：`pdf_open`、密码认证、`pdf_has_permission(PDF_PERM_EDIT)` 校验、显示坐标↔PDF 坐标换算（封装 `/Rotate`、CropBox、原点）② `PdfEditSession`：句柄生命周期、内存工作副本、`IsModified`、错误缓冲/`LastError`、会话线程模型 ③ `PdfEditHistory`：操作日志 + 内存快照（`maxSteps/maxSnapshotBytes`、Undo/Redo/CanUndo/CanRedo）；先支持元数据/旋转作为验证操作 ④ `PdfEditSave`：Full/Incremental/Auto、`do_garbage/do_compress`、备份 `.bak` + 临时文件 + 原子替换、中文路径处理、加密/权限选项（Keep/None/User）、`ExportBuffer`/`FreeBuffer` ⑤ `PdfEdit_SetMetadata`、`PdfEdit_RotatePage`/`SetPageRotation`（作为首批可测操作）⑥ 坐标/权限/保存单元测试 ⑦ `PdfView_*` 基础无窗口视图 API：`Open/OpenFromMemory/Close/GetPageCount/GetPageInfo/SetEngine/GetEngineName/RenderPage(RGBA)/FreeImage`，与 `PdfEdit_RenderPage` 渲染工作副本 |
+| 交付物 | `src/Edit/` 核心文件 + `src/api/PdfModuleEditApi.cpp` 会话/保存类实现 + `src/View/` + `PdfView_*` 基础实现；`scChatPdfViewer` 加"编辑-旋转/元数据/保存"最小验证入口 |
 | 验收 | 打开加密/无权限文档行为正确；旋转页保存后外部阅读器（SumatraPDF/Chrome）显示一致；中文路径保存成功；Undo/Redo 正确；保存失败不破坏原文件；取消/异常不泄漏句柄 |
 | 前置 POC | 中文路径 `pdf_save_document`/`fz_output` 行为实测（若需宽路径输出封装在此步完成） |
 | 风险/回滚 | 保存策略与坐标换算是最易出错点：先落测试用例再实现；如增量保存异常，Auto 降级为 Full 作为保底 |
@@ -64,16 +64,16 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 
 | 项 | 内容 |
 |---|---|
-| 任务 | ① SDK 目录最终布局（`include/lib/bin`、`share/poppler`、`scChatPdf.ini`、可选 `scChatPdfConfig.cmake`）② 更新 README/对接说明（新项目 link 示例、Qt kit 匹配矩阵、线程约定）③ 全量回归：四预设构建、v2 符号 diff、旧宿主替换 DLL 冒烟、v2 功能冒烟 ④ 合并 `feat/v3-edit` 到 `main`，打 tag `v1.1.0` ⑤ 新项目可开始按 SDK 对接（先接只读 + Phase 1 编辑能力） |
-| 交付物 | 可交付 SDK 包 + tag `v1.1.0` + 更新文档 |
-| 验收 | 新项目工程仅用 SDK 即可 link 并跑通打开/预览/旋转/删页/合并/保存；旧宿主无回归 |
+| 任务 | ① SDK 目录最终布局（`include/lib/bin`、`share/poppler`、`scChatPdf.ini`、可选 `scChatPdfConfig.cmake`）② Electron SDK 雏形：N-API 插件（`qt65-msvc`，x64，加载于 `utilityProcess`）+ `@scpdf/pdf-core` TS 类型封装 + Vue3 最小渲染示例（渲染 RGBA 到 canvas、页面操作）③ 更新 README/对接文档（Qt/Electron 两套 link 示例、工具链匹配矩阵、线程约定）④ 全量回归：四预设构建、v2 符号 diff、旧宿主替换 DLL 冒烟、v2 功能冒烟 ⑤ 合并 `feat/v3-edit` 到 `main`，打 tag `v1.1.0` ⑥ Qt 与 Electron 新项目均可开始按 SDK 对接（先接只读 + Phase 1 编辑能力） |
+| 交付物 | Qt SDK 包 + Electron SDK 雏形（插件/TS 封装/Vue3 示例）+ tag `v1.1.0` + 更新文档 |
+| 验收 | Qt 与 Electron 工程仅用对应 SDK 即可 link/加载并跑通打开、渲染、旋转/删页/合并/保存；旧宿主无回归 |
 | 依赖 | M2 完成 |
 
 ### M4 查找与标注类
 
 | 项 | 内容 |
 |---|---|
-| 任务 | ① `FindText`（复用 `fz_search_page` 产出 quads，支持指定页/全部页、大小写）② `GetTextQuadsInRects`（按文本行命中，给框选高亮/脱敏用）③ 文本标记 `AddTextMarkup`（高亮/下划线/删除线/波浪线，quad）④ `AddTextAnnot`（便签）、`AddFreeText`、`AddInk`（分段手绘）、`AddShape`（线/箭头/矩形/椭圆）⑤ 保存前统一 `pdf_update_page` 生成 appearance ⑥ `ListAnnotations` / `DeleteAnnotation` ⑦ 标注操作接入撤销栈与批量事务 |
+| 任务 | ① `FindText`（复用 `fz_search_page` 产出 quads，支持指定页/全部页、大小写；同时挂到 `PdfEdit_*` 与 `PdfView_*` 供两套 overlay 共用）② `GetTextQuadsInRects`（按文本行命中，给框选高亮/脱敏用；同上双入口）③ 文本标记 `AddTextMarkup`（高亮/下划线/删除线/波浪线，quad）④ `AddTextAnnot`（便签）、`AddFreeText`、`AddInk`（分段手绘）、`AddShape`（线/箭头/矩形/椭圆）⑤ 保存前统一 `pdf_update_page` 生成 appearance ⑥ `ListAnnotations` / `DeleteAnnotation` ⑦ 标注操作接入撤销栈与批量事务 |
 | 交付物 | 查找/文本几何/标注类 C API + 单测 + viewer 验证入口 |
 | 验收 | 搜索结果 → 高亮/下划线位置与预览像素级对齐（含旋转/裁剪/缩放）；外部阅读器显示标注；删除/重做正确；`AddInk` 多笔画连续 |
 | 依赖 | M1/M2（M3 之前可并行开发，合回分支后集成） |
@@ -91,18 +91,18 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 
 | 项 | 内容 |
 |---|---|
-| 任务 | ① 表单：`ListFormFields` / `SetFormFieldValue` / `FlattenForm`（基于 M5 POC 结论）② 预览内存流：扩展 `MuPdfDocument` 支持 `fz_open_memory`，实现 `PdfModule_Preview_LoadFromMemory/ReloadFromMemory`（保留当前页/缩放/视图模式）③ `PdfEdit_BindPreview` / `SetAutoPreviewRefresh` / `RefreshPreview`：脏页失效 + 100ms 防抖 + 批量结束单次刷新；编辑态临时切 MuPDF 预览 ④ `src/ui/edit/` 工具模式：`SELECT_TEXT`、高亮/下划线/删除线、`REDACT_RECT`（先接选区产出）、`NOTE`、`TEXTBOX`（内联 `QTextEdit` 浮层）、`INK`、`SHAPE`、`IMAGE` ⑤ `ChangedCallback`（内容变化/撤销状态/选区变化）与 `ProgressCallback`（长任务进度、取消）⑥ 预览联动与手柄交互测试（含连续模式/旋转页/取消工具/Esc） |
-| 交付物 | 表单 + 预览联动 + 工具层 + viewer 工具条演示（选择工具、样式由调用方传入） |
-| 验收 | 每次编辑预览自动刷新且保持视口不跳动；工具手势与坐标命中准确；回调线程在 GUI 线程且不重入崩溃；关闭/解绑后无残留对象；表单填写在外部阅读器显示正确 |
+| 任务 | ① 表单：`ListFormFields` / `SetFormFieldValue` / `FlattenForm`（基于 M5 POC 结论）② Qt 宿主预览内存流：扩展 `MuPdfDocument` 支持 `fz_open_memory`，实现 `PdfModule_Preview_LoadFromMemory/ReloadFromMemory`（保留当前页/缩放/视图模式）③ Qt 宿主 `PdfEdit_BindPreview` / `SetAutoPreviewRefresh` / `RefreshPreview`：脏页失效 + 100ms 防抖 + 批量结束单次刷新；编辑态临时切 MuPDF 预览 ④ `src/ui/edit/` Qt 工具模式：`SELECT_TEXT`、高亮/下划线/删除线、`REDACT_RECT`、`NOTE`、`TEXTBOX`（内联 `QTextEdit` 浮层）、`INK`、`SHAPE`、`IMAGE` ⑤ Electron/Vue3 参考 overlay：Canvas/WebGL 渲染 + SVG/DOM 手势层，按脏页调用 `PdfEdit_RenderPage` 刷新，与 Qt overlay 共用同一套编辑/几何 API ⑥ `ChangedCallback`（内容变化/撤销状态/选区变化）与 `ProgressCallback`（长任务进度、取消）⑦ 预览联动与手柄交互测试（含连续模式/旋转页/取消工具/Esc） |
+| 交付物 | 表单 + Qt 预览联动/工具层 + Vue3 参考 overlay + viewer 工具条演示（选择工具、样式由调用方传入） |
+| 验收 | 每次编辑预览自动刷新且保持视口不跳动；两套 overlay 手势坐标命中准确（含旋转/缩放/连续模式）；回调线程在 GUI 线程且不重入崩溃；关闭/解绑后无残留对象；表单填写在外部阅读器显示正确 |
 | 依赖 | M4、M5；工具 overlay 可在 M4/M5 期间用临时 API 并行开发，M6 集成 |
 
 ### M7 脱敏 / 覆盖改字 / 优化 / 发布冻结 `v3.0`
 
 | 项 | 内容 |
 |---|---|
-| 任务 | ① `RedactRects` / `RedactQuads` / `RedactSearchText`（`pdf_apply_redaction` 真实删除内容、填充色/透明、可选去元数据）② `ReplaceText`（脱敏 + 原位置叠加新文本，不重排）③ `Optimize`（图片降采样 `maxImageDpi`、JPEG 重编码质量、对象回收/压缩）④ 长任务后台化与进度/取消完善（保存/优化/脱敏/大文件插入）⑤ 日志埋点主路径接入 ⑥ 性能与内存压测（100 次编辑/撤销、100 次保存、大文件、连续模式滚动刷新）⑦ SDK 增加 `scChatPdfConfig.cmake`；README/对接文档完善 ⑧ API v3.0 评审冻结，打 tag `v3.0` |
-| 交付物 | 脱敏/改字/优化 API + 完整测试报告 + SDK 最终版 + tag `v3.0` |
-| 验收 | 脱敏后复制文本/提取文字取不到原内容（非仅画黑块）；外部阅读器显示正确；大文件保存有进度可取消；100 次编辑/保存无内存与句柄泄漏；v2/v3 导出符号与文档一致；新项目基于 SDK 集成全部通过 |
+| 任务 | ① `RedactRects` / `RedactQuads` / `RedactSearchText`（`pdf_apply_redaction` 真实删除内容、填充色/透明、可选去元数据）② `ReplaceText`（脱敏 + 原位置叠加新文本，不重排）③ `Optimize`（图片降采样 `maxImageDpi`、JPEG 重编码质量、对象回收/压缩）④ 长任务后台化与进度/取消完善（保存/优化/脱敏/大文件插入）⑤ 日志埋点主路径接入 ⑥ 性能与内存压测（100 次编辑/撤销、100 次保存、大文件、连续模式滚动刷新）⑦ SDK 增加 `scChatPdfConfig.cmake`；Electron SDK 最终版（N-API 插件/TS 类型文档/Vue3 示例补全）；README/对接文档完善 ⑧ API v3.0 评审冻结，打 tag `v3.0` |
+| 交付物 | 脱敏/改字/优化 API + 完整测试报告 + Qt/Electron SDK 最终版 + tag `v3.0` |
+| 验收 | 脱敏后复制文本/提取文字取不到原内容（非仅画黑块）；外部阅读器显示正确；大文件保存有进度可取消；100 次编辑/保存无内存与句柄泄漏；v2/v3 导出符号与文档一致；Qt 与 Electron 新项目基于 SDK 集成全部通过 |
 | 依赖 | M6 完成；脱敏 API 可在 M4 的 FindText/Quads 完成后提前实现内部函数 |
 
 ---
@@ -112,9 +112,10 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 | 轨道 | 负责内容 | 参与里程碑 |
 |---|---|---|
 | A 编辑内核 | `src/Edit/`：会话、历史、保存、页面、内容、字体、脱敏、优化 | M0~M3、M4~M7 |
-| B 预览与交互 | 预览内存流重载、脏页刷新、工具模式与 overlay（`src/ui/edit/`） | M0（接口研究）、M4~M6 |
-| C SDK 与宿主对接 | SDK 目录、CMake 配置包、导出符号门禁、对接文档、新项目联调支持 | M0、M3、M6、M7 |
+| B 预览与交互 | Qt 预览内存流重载/脏页刷新/内置 overlay（`src/ui/edit/`）+ Vue3 参考 overlay | M0（接口研究）、M4~M6 |
+| C SDK 与宿主对接 | Qt/Electron SDK 目录、CMake 配置包、导出符号门禁、对接文档、新项目联调支持 | M0、M3、M6、M7 |
 | D 测试与语料 | 测试语料库、单测/集成用例、外部阅读器验收、内存/稳定性回归 | 全里程碑持续 |
+| E Electron 桥接与无窗口视图 | `src/View/` `PdfView_*`、N-API 插件（`qt65-msvc`，x64）、`@scpdf/pdf-core` TS 封装、Vue3 示例 | M0 POC、M1、M3、M4、M6、M7 |
 
 ---
 
@@ -128,7 +129,10 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 | 大文件/内存 | M1 定会话内存上限与取消机制；M7 压测兜底 |
 | 增量保存兼容性 | Auto 模式出错自动降级 Full；保存前后校验页数/可渲染 |
 | 旧宿主回归 | 每个里程碑门禁跑 v2 符号 diff + 旧 host 替换 DLL 冒烟 |
-| 新项目对接偏差 | M3 就交付可用 SDK，让新项目尽早接入验证，不等到 M7 |
+| 新项目对接偏差 | M3 就交付可用 Qt SDK 与 Electron SDK 雏形，让两类宿主尽早接入验证，不等到 M7 |
+| Headless 渲染依赖 Qt 应用对象 | M0 先做 POC：不创建 `QApplication/QWidget` 直接渲染 RGBA；不满足则拆无 Widgets 的 headless 变体/去除依赖，禁止让 Electron 起 Qt 事件循环 |
+| Electron 桥接/崩溃/性能 | 插件默认放 `utilityProcess`，保留 sidecar 方案切换；渲染帧前端 LRU + 预取 + 防抖；SDK 按 Electron 版本/架构分目录，只用标准 N-API |
+| 双宿主手势不一致 | 坐标/错误码/撤销语义由 C API 统一；Qt overlay 与 Vue3 overlay 共用同一回归用例集 |
 
 ---
 

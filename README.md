@@ -315,5 +315,6 @@ type=auto
 
 - [docs/EDIT_V3_PLAN.md](docs/EDIT_V3_PLAN.md)：v3 编辑功能设计方案（C API v3、架构、模块拆分、迭代路线与验收矩阵；v2 基线已冻结为 tag `v1.0.0`）。
 - [docs/EDIT_V3_SCHEDULE.md](docs/EDIT_V3_SCHEDULE.md)：v3 开发排期（M0~M7 里程碑、任务拆分、并行轨道、验收门禁与风险缓冲）。
+- [docs/HOST_INTEGRATION.md](docs/HOST_INTEGRATION.md)：多技术栈宿主对接方案（Qt 嵌入式预览 / Electron + Vue3 Headless API + N-API/sidecar 桥接、SDK 布局与风险）。
 - [3rdparty/README.md](3rdparty/README.md)：第三方依赖目录布局、下载来源、各工具链自编 Poppler/MuPDF 的完整命令与坑点记录。
 - [3rdparty/SHA256SUMS.txt](3rdparty/SHA256SUMS.txt)：依赖包与产物校验值。

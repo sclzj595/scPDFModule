@@ -1,0 +1,214 @@
+# 多技术栈宿主对接方案（Qt / Electron）
+
+- 关联方案：[docs/EDIT_V3_PLAN.md](EDIT_V3_PLAN.md)、[docs/EDIT_V3_SCHEDULE.md](EDIT_V3_SCHEDULE.md)
+- 背景：新项目需要同时支持 **Qt** 与 **Electron** 两种技术栈（后续可扩展到 QML / 其他 Web 壳）
+- 结论：**编辑与渲染内核保持 UI 无关**；DLL 同时提供「嵌入式 Qt 预览控件」与「无窗口 headless API」两种消费面，两套宿主共用同一套 `PdfEdit_*` 编辑内核与数据协议。
+
+---
+
+## 1. 总体架构
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│                     新项目（多宿主）                              │
+│  ┌─────────────────────────┐      ┌───────────────────────────┐  │
+│  │ Qt 宿主                  │      │ Electron 宿主             │  │
+│  │ Qt Widgets/QML 主界面    │      │ Vue3/TS 界面              │  │
+│  │ 嵌入 PdfPreviewWidget    │      │ Canvas/WebGL 页面渲染      │  │
+│  │ 或 QML 用 headless API  │      │ SVG/DOM overlay 手势层     │  │
+│  └────────────┬────────────┘      └─────────────┬─────────────┘  │
+└───────────────┼─────────────────────────────────┼────────────────┘
+                │ 直接 link（同 Qt kit）           │ N-API addon（推荐）
+                │                                 │ 或 sidecar 进程（备选）
+┌───────────────▼─────────────────────────────────▼────────────────┐
+│                  scChatPdf_qtXX.dll（C ABI）                      │
+│  ├─ v2：PdfModule_Preview_*（Qt Widgets 预览控件）、HTML 导出      │
+│  ├─ v3 Headless：PdfView_*（无窗口渲染 / 页信息 / 文本几何）        │
+│  ├─ v3 Edit：PdfEdit_*（会话/历史/保存/页面/批注/文本/脱敏/表单）   │
+│  └─ 引擎：MuPDF（默认，只读 + 编辑）/ Poppler（只读回退）           │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+核心原则：
+
+1. `PdfEdit_*` 只依赖 MuPDF 和纯 C 类型，**不依赖 QWidget/QApplication**；Qt 与 Electron 共用。
+2. `PdfView_*` 只做"打开文档 + 渲染页到 RGBA 缓冲 + 页面/文本几何"，**不创建任何窗口**；供 Electron（Vue3）、QML、自绘 UI 使用。
+3. Qt Widgets 预览控件（v2 + 内置编辑 overlay）只是**可选宿主壳**；Electron 不嵌入 QWidget，手势层由 Vue3 前端实现。
+4. 编辑后的预览刷新：Qt 宿主走 `PdfEdit_BindPreview` 内存流重载；Electron 宿主走 `PdfEdit_RenderPage`（或 `ExportBuffer` + `PdfView_OpenFromMemory`）渲染工作副本。
+5. 所有持久化格式、坐标语义、错误码、撤销语义在两个宿主完全一致，避免维护两套逻辑。
+
+---
+
+## 2. 无窗口视图 API（v3 头新增）
+
+用于 Electron / QML / 自绘 UI 的只读预览与编辑态渲染。
+
+```c
+typedef void* PdfViewHandle;
+
+// 渲染输出：RGBA8888（小端、与 Canvas ImageData 字节序一致），stride 可能 > width*4
+typedef struct {
+    const unsigned char* data;
+    int width;
+    int height;
+    int stride;
+    int format;            // 0 = RGBA8888
+} PdfImageView;
+
+typedef struct {
+    PdfEditHeader h;       // 复用 v3 结构体扩展约定
+    int rotation;          // 0/90/180/270
+    double widthPt, heightPt;
+    double cropX, cropY, cropWPt, cropHPt;
+} PdfViewPageInfo;
+
+int  PdfView_Open(const char* pdfPath, const char* password, int engine,
+                  PdfViewHandle* outHandle, char* err, int errLen);
+int  PdfView_OpenFromMemory(const void* data, int len, const char* password, int engine,
+                            PdfViewHandle* outHandle, char* err, int errLen);
+void PdfView_Close(PdfViewHandle h);
+
+int  PdfView_GetPageCount(PdfViewHandle h);
+int  PdfView_GetPageInfo(PdfViewHandle h, int page, PdfViewPageInfo* out);
+void PdfView_SetEngine(PdfViewHandle h, int engine);       // 0 Auto / 1 Poppler / 2 MuPDF
+int  PdfView_GetEngineName(PdfViewHandle h, char* buf, int bufLen);
+
+// 渲染指定页到新分配的 RGBA 缓冲；flags: bit0=含注释 bit1=抗锯齿
+int  PdfView_RenderPage(PdfViewHandle h, int page,
+                        int widthPx, int heightPx, int flags,
+                        PdfImageView* out, char* err, int errLen);
+void PdfView_FreeImage(PdfImageView* view);
+
+// 文本几何（与编辑 API 共用底层实现）
+int  PdfView_FindText(PdfViewHandle h, const char* query, int page /*-1=全部*/,
+                      int caseSensitive, PdfEditTextHit** outHits, int* outCount,
+                      char* err, int errLen);
+int  PdfView_GetTextQuadsInRects(PdfViewHandle h, int page,
+                                 const PdfEditRect* rects, int rectCount,
+                                 PdfEditQuad** outQuads, int* outCount,
+                                 char* err, int errLen);
+
+// 编辑态渲染（从 PdfEditHandle 的内存工作副本渲染，不落盘）
+int  PdfEdit_RenderPage(PdfEditHandle hEdit, int page,
+                        int widthPx, int heightPx, int flags,
+                        PdfImageView* out, char* err, int errLen);
+```
+
+约定：
+
+- 尺寸由调用方按"页面显示尺寸 × 缩放 × devicePixelRatio"算好传入，DLL 只做 clamp（复用 MuPDF 渲染带/上限保护）。
+- `PdfViewHandle` 不要求 `QApplication/QWidget`，但需实测 MuPDF/Poppler 渲染路径在无 `QGuiApplication` 环境下可用（见风险项 POC）；如个别路径依赖 Qt GUI 应用对象，优先在 DLL 内去掉该依赖，而不是逼 Electron 创建 Qt 事件循环。
+- 线程：每个句柄同一时刻只在一个工作线程使用；Electron 侧在 `utilityProcess`/worker 内串行调用，渲染与编辑互不阻塞界面线程。
+
+### 2.1 Electron（Vue3）前端职责
+
+- **页面渲染**：把 `PdfView_RenderPage` / `PdfEdit_RenderPage` 返回的 RGBA Buffer 用 `ImageData` 或 WebGL 纹理上屏；连续模式纵向拼接、按视口懒渲染相邻页、前端维护 LRU 缓存。
+- **缩放/适应/滚动**：与 v2 语义一致（10%~800%、适应宽度/整页、单页/连续），换算在 Vue/TS 层完成；缩放/滚动防抖后再请求新尺寸位图。
+- **手势与 overlay**：用 SVG/DOM 覆盖层画选区、高亮、文本框（内联 `<textarea>`/`contenteditable`）、手绘轨迹、签名放置、表单控件、拖拽控制点；所有几何用页面显示坐标 pt（左上原点）直接调用 `FindText/GetTextQuadsInRects/PdfEdit_*`，与渲染像素换算只做 scale。
+- **预览刷新**：编辑提交后按脏页重新请求 `PdfEdit_RenderPage`（批量结束再刷新），并监听 `PdfEdit_SetChangedCallback` 更新撤销/保存按钮状态。
+- **不承担**：PDF 解析、字体嵌入、保存/加密/压缩、坐标旋转换算，全部留在 DLL。
+
+---
+
+## 3. Electron 桥接方式对比
+
+| 方案 | 做法 | 优点 | 缺点 | 建议 |
+|---|---|---|---|---|
+| **A. N-API 原生插件** | `scpdf_addon.node` 链接 `scChatPdf_qtXX.dll`（MSVC x64，对应 `qt65-msvc` 预设），在 Electron `utilityProcess` 或 `worker_threads` 加载；方法异步 Promise 化，Buffer 返回渲染帧 | 延迟最低、无额外进程、部署简单、直接传 Buffer | 原生崩溃会带崩宿主进程（放 utilityProcess 可缓解）；每个 Electron/架构需匹配插件；Qt 运行时 DLL 会加载进该进程（约几十 MB） | **推荐作为默认方案**（本地桌面应用、性能优先） |
+| **B. 本地 sidecar 引擎进程** | 独立 `scpdf-engine.exe`（同一核心 DLL/无窗口）常驻，通过命名管道/stdio 或本地 WebSocket 提供 JSON-RPC + 二进制帧；Electron 主进程管理生命周期并代理 | Qt 运行时与崩溃/内存泄漏完全隔离；协议语言无关，后续 Web/Tauri/其他语言可复用；UI 永远流畅 | 多一个进程与协议层；每帧 IPC 拷贝有开销（大图可后续上共享内存）；调试链路稍长 | **备选/多端扩展方案**；若后续要做 Web 版或强调稳定性优先，选它 |
+| C. 把 Qt 窗口嵌进 Electron | 原生子窗口 HWND 挂进 BrowserWindow | 可直接复用现有 QWidget 预览 | 仅 Windows、非官方支持、焦点/裁剪/DPI/z-order 问题多、跨平台不可行 | 不推荐 |
+
+推荐落地策略：**核心只暴露 Headless C API**；先做 A（N-API 插件，放在 `utilityProcess` 里），SDK 里保留切换 B 的余地——因为 DLL 接口不变，未来改桥接不影响内核与前端。
+
+### 3.1 JS/TS SDK 形态（本地包，不发布公网）
+
+```ts
+// @scpdf/pdf-core（本地包，随 SDK 目录分发）
+export function openView(path: string, password?: string, engine?: 0|1|2): Promise<PdfView>;
+class PdfView {
+  pageCount(): Promise<number>;
+  pageInfo(page: number): Promise<PageInfo>;
+  renderPage(page: number, w: number, h: number, flags?: number): Promise<ImageView>; // Buffer/Uint8Array
+  findText(query: string, page?: number, caseSensitive?: boolean): Promise<TextHit[]>;
+  close(): void;
+}
+export function openEdit(path: string, password?: string): Promise<PdfEdit>;
+class PdfEdit {
+  // 与 C API v3 一一对应；返回 Promise，长任务支持 onProgress 取消
+  deletePages(pages: number[]): Promise<void>;
+  rotatePage(page: number, deg: number): Promise<void>;
+  addTextMarkup(page: number, quads: Quad[], kind: number, style?: AnnotStyle): Promise<void>;
+  renderPage(page: number, w: number, h: number, flags?: number): Promise<ImageView>;
+  undo(): Promise<void>; redo(): Promise<void>;
+  save(outPath: string, opts?: SaveOptions): Promise<void>;
+  onChanged(cb: (reason: number) => void): void;
+  close(): void;
+}
+```
+
+- 插件用 N-API 标准 ABI（`napi_async_work`/ThreadSafeFunction 或 worker 池），JS 侧全部异步，禁止在 Electron 主进程同步阻塞调用。
+- 缓冲区由插件分配并以 `Buffer` 暴露，JS 侧释放/GC finalizer 调 `PdfView_FreeImage`；渲染帧可走 Electron IPC transferable/shared memory 传给 renderer。
+- 错误码映射为 JS Error（带 `code` 与 UTF-8 message）；回调在 Node 事件循环线程派发，渲染层通过 IPC 转发。
+
+---
+
+## 4. 两种宿主的能力与交付矩阵
+
+| 能力 | Qt 宿主（Widgets 嵌入） | Qt 宿主（QML/自绘） | Electron（Vue3） |
+|---|---|---|---|
+| 预览渲染 | `PdfModule_Preview_*`（v2 控件） | `PdfView_RenderPage` | `PdfView_RenderPage` / `PdfEdit_RenderPage` |
+| 滚动/缩放/连续模式 | 控件内置 | 宿主实现 | Vue3 前端实现 |
+| 手势/overlay | DLL 内置工具模式 overlay | 宿主实现 | Vue3 前端 overlay |
+| 编辑内核 | `PdfEdit_*` | `PdfEdit_*` | `PdfEdit_*`（经 addon） |
+| 保存/加密/压缩/脱敏/表单 | `PdfEdit_*` | `PdfEdit_*` | `PdfEdit_*` |
+| 交付 SDK | `scChatPdf-sdk-<qt>-<toolchain>` | 同左 | `scpdf-electron/`（MSVC x64） |
+
+工具链匹配：
+
+- Qt 宿主：与 DLL 同 Qt 大/小版本 + 同编译器 kit（MinGW ↔ mingw 预设，MSVC ↔ msvc 预设）。
+- Electron 宿主：Windows x64 使用 MSVC 构建（`qt65-msvc` 的 `scChatPdf_qt65.dll` + Qt 6.5.3 MSVC 运行时 DLL + MuPDF/Poppler MSVC 前缀）；N-API 插件用 MSVC 编译，架构 x64；Qt 运行时随应用目录部署，不依赖用户系统 Qt。
+
+---
+
+## 5. SDK 目录规划（多宿主）
+
+```
+dist/
+├─ scChatPdf-sdk-qt65-mingw/        Qt + MinGW 宿主
+├─ scChatPdf-sdk-qt65-msvc/         Qt + MSVC 宿主
+│  ├─ include/（v2 + v3 头）
+│  ├─ lib/（导入库）
+│  └─ bin/（DLL + 运行时 DLL + share/poppler + scChatPdf.ini）
+└─ scpdf-sdk-electron-win-x64/      Electron 宿主（基于 qt65-msvc 构建）
+   ├─ include/                      C 头文件（给自行封装用）
+   ├─ lib/                          scChatPdf_qt65.lib
+   ├─ bin/                          运行时 DLL + share/poppler + scChatPdf.ini
+   ├─ addon/scpdf_addon.node        N-API 插件
+   └─ js/                           @scpdf/pdf-core（index.js / index.d.ts）
+      └─ examples/vue3-viewer/      最小 Vue3 渲染 + overlay 示例（非交付产品 UI）
+```
+
+---
+
+## 6. 风险与 POC 清单
+
+| 风险 | 说明 | 应对 |
+|---|---|---|
+| Headless 渲染依赖 Qt 应用对象 | 当前 DLL 链接 Qt Gui/Widgets；MuPDF/Poppler 渲染路径若不创建 `QApplication` 可能个别 API 不可用 | M0/M1 先做 POC：无 Qt 应用对象下渲染 RGBA 缓冲；不满足则拆无 Widgets 的 headless 变体/移除依赖，而不是让 Electron 起 Qt 事件循环 |
+| Electron 进程崩溃/卡顿 | 原生插件崩溃影响宿主 | 插件加载在 `utilityProcess`；提供 sidecar 方案切换；长任务全部异步 + 可取消 |
+| 大图传输/高频重渲染 | 每页 RGBA 数 MB，连续滚动/缩放频繁请求会卡 | 前端 LRU + 相邻页预取 + 缩放/滚动防抖 + 只渲染可见页；必要时 PNG/压缩帧或共享内存 |
+| N-API/Electron 适配 | Electron 主版本/架构更新需重编插件 | 只用标准 N-API（不依赖 node 内部 ABI）；CMake 脚本一键重建；SDK 按 Electron 版本分目录 |
+| 双宿主行为不一致 | 两套 overlay 手势/坐标换算差异 | 坐标语义、错误码、撤销语义、验收用例统一由 C API 定义；Vue overlay 与 Qt overlay 共用回归用例集 |
+| Qt 运行时污染 | Qt DLL 加载进 Electron 进程可能和宿主其他原生模块冲突 | 插件独立 utilityProcess + 延迟加载需要的 DLL；sidecar 作为兜底 |
+| v2/v3 ABI | 新增 Headless API 仍遵循结构体 `{structSize, version}`，仅追加 | 符号 diff 门禁沿用；不让 v2 头变化 |
+
+---
+
+## 7. 排期影响（并入 `EDIT_V3_SCHEDULE.md`）
+
+- **M0**：增加无窗口渲染 POC（确认不创建 Qt 应用对象能出 RGBA 缓冲）。
+- **M1**：增加 `PdfView_*` 基础无窗口视图 API（打开/页信息/`RenderPage`/释放），与编辑内核并行。
+- **M2/M3**：M3 交付 Electron SDK 雏形（N-API 插件 + `@scpdf/pdf-core` 类型封装 + Vue3 最小渲染示例），让 Electron 新项目可在 M3 就接入只读 + 页面/文档级编辑。
+- **M4**：`FindText/GetTextQuadsInRects` 同时挂到 `PdfView_*` 与 `PdfEdit_*`，供 Vue3 overlay 与 Qt overlay 共用。
+- **M6**：Qt 宿主用 DLL 内置 overlay + `BindPreview` 自动刷新；Electron 宿主用 Vue3 overlay + `PdfEdit_RenderPage` 脏页刷新；两者共用回调与编辑内核。
+- **M7**：补齐 Electron SDK 最终版、JS 类型文档与双宿主验收（Vue3 overlay 覆盖高亮/脱敏/文本/签名等）。
