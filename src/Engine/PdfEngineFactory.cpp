@@ -84,9 +84,9 @@ bool PdfEngineFactory::isAvailable(PdfEngineId engine)
 PdfEngineId PdfEngineFactory::resolve(PdfEngineId requested)
 {
 	if (requested != PdfEngineId::Auto && isAvailable(requested))   return requested;
-    // Auto 或指定引擎不可用时，优先 Poppler（CMake 里它是 REQUIRED 的保底引擎）
-    if (isAvailable(PdfEngineId::Poppler)) return PdfEngineId::Poppler;
+    // Auto 或指定引擎不可用时，优先 MuPDF（同时是 v3 编辑引擎，保持预览/编辑一致）
     if (isAvailable(PdfEngineId::MuPDF))   return PdfEngineId::MuPDF;
+    if (isAvailable(PdfEngineId::Poppler)) return PdfEngineId::Poppler;
     return PdfEngineId::Auto;
 }
 
@@ -94,7 +94,7 @@ std::unique_ptr<IPdfDocument> PdfEngineFactory::open(const QString &path, const 
 {
 	err = PdfError();
 
-    // Auto = 跟随 scChatPdf.ini 的引擎偏好（没配就是 Auto，最终由 resolve() 优先 Poppler）
+    // Auto = 跟随 scChatPdf.ini 的引擎偏好（没配就是 Auto，最终由 resolve() 优先 MuPDF）
     PdfEngineId requested = options.engine;
     if (requested == PdfEngineId::Auto) {
         requested = engineFromIni();

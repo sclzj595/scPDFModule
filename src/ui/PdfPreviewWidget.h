@@ -41,7 +41,7 @@ public:
     int currentPage() const;
     bool searchText(const QString &text);
 
-	// 引擎选择：Auto = 跟随 exe 同目录 scChatPdf.ini 的 [Engine] type（未配置时优先 Poppler）；
+	// 引擎选择：Auto = 跟随 exe 同目录 scChatPdf.ini 的 [Engine] type（未配置时优先 MuPDF）；
 	// Poppler / MuPDF = 强制指定，但未编入或不可用时由 PdfEngineFactory 自动回退到可用引擎
 	// 只影响下一次 loadPdf()
 	void setEngine(scpdf::PdfEngineId engine);

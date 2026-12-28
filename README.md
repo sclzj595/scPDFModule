@@ -14,8 +14,8 @@
 
 | 引擎 | 版本 | 说明 |
 |---|---|---|
-| Poppler（poppler-qt5 / poppler-qt6） | 24.03.0 | 默认首选引擎（最后一个 C++17 版本） |
-| MuPDF（C API） | 1.28.2 | 备选/回退引擎，纯 C DLL |
+| MuPDF（C API） | 1.28.2 | 默认首选引擎，纯 C DLL；同时是 v3 编辑引擎 |
+| Poppler（poppler-qt5 / poppler-qt6） | 24.03.0 | 备选/回退引擎（最后一个 C++17 版本） |
 
 - 运行期选择：`scChatPdf.ini` 的 `[Engine] type`（`auto/poppler/mupdf`）或接口 `PdfModule_Preview_SetEngine(0/1/2)`；**接口设置优先于 ini**。
 - 指定引擎未编入（缺 DLL）或打开失败（文件损坏/不支持等）时自动回退到可用引擎，宿主无感；`PdfModule_Preview_GetEngineName` 可查询当前文档实际使用的引擎名。
@@ -164,7 +164,7 @@ MSVC：`-DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DSC_POPPLER_ROOT=.../popp
 | 选项 | 默认 | 说明 |
 |---|---|---|
 | `SC_PDF_QT_MAJOR` | `AUTO` | Qt 主版本：`AUTO` / `5` / `6` |
-| `SC_POPPLER_ROOT` | 空 | poppler-qt 安装前缀（含 `include/ lib/ bin/`），保底引擎 |
+| `SC_POPPLER_ROOT` | 空 | poppler-qt 安装前缀（含 `include/ lib/ bin/`），回退引擎 |
 | `SC_PDF_MUPDF_ROOT` | 空 | MuPDF 安装前缀；找不到时跳过 MuPDF 引擎 |
 | `SC_PDF_OUTPUT_DIR` | `build/.../bin` | DLL / exe 输出目录 |
 | `SC_PDF_INSTALL_TO` | 空 | 构建后额外把产物部署到该目录（如宿主程序目录） |
@@ -273,7 +273,7 @@ void demo(void *hostWidget)  // hostWidget: 宿主 Qt 控件指针
 
 ```ini
 [Engine]
-; auto     默认，优先 Poppler，打开失败自动回退 MuPDF
+; auto     默认，优先 MuPDF，打开失败自动回退 Poppler
 ; poppler  强制 Poppler
 ; mupdf    强制 MuPDF
 type=auto
@@ -314,5 +314,6 @@ type=auto
 ## 相关文档
 
 - [docs/EDIT_V3_PLAN.md](docs/EDIT_V3_PLAN.md)：v3 编辑功能设计方案（C API v3、架构、模块拆分、迭代路线与验收矩阵；v2 基线已冻结为 tag `v1.0.0`）。
+- [docs/EDIT_V3_SCHEDULE.md](docs/EDIT_V3_SCHEDULE.md)：v3 开发排期（M0~M7 里程碑、任务拆分、并行轨道、验收门禁与风险缓冲）。
 - [3rdparty/README.md](3rdparty/README.md)：第三方依赖目录布局、下载来源、各工具链自编 Poppler/MuPDF 的完整命令与坑点记录。
 - [3rdparty/SHA256SUMS.txt](3rdparty/SHA256SUMS.txt)：依赖包与产物校验值。

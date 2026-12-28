@@ -84,7 +84,7 @@ PDF_API void PdfModule_Preview_SetPage(PdfHandle h, int pageIdx);
 PDF_API bool PdfModule_Preview_SearchText(PdfHandle h, const char* text);
 
 // 预览引擎选择（下次 Preview_Load 生效）
-// engine: 0 = Auto（读 exe 同目录 scChatPdf.ini 的 [Engine] type；未配置默认优先 Poppler）
+// engine: 0 = Auto（读 exe 同目录 scChatPdf.ini 的 [Engine] type；未配置默认优先 MuPDF）
 //         1 = Poppler，2 = MuPDF（对应 PdfEngineId 枚举值）
 // 指定引擎未编入当前库或不可用时自动回退到可用引擎，无需上层判断
 PDF_API void PdfModule_Preview_SetEngine(PdfHandle h, int engine);

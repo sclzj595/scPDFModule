@@ -33,7 +33,7 @@
 | v3 新增 | 新增 `include/scChatPdfEditApi.h`，API 版本 `3.0`；DLL 工程版本升为 `1.1.0`，产物名/导出名不变（`scChatPdf_qt65.dll` / `scChatPdf_qt515.dll`） |
 | ABI 规则 | 纯 C ABI，仅新增导出符号；不删改已有函数；新结构体首部固定 `{ int structSize; int version; }`，后续只允许追加字段；DLL 分配的内存必须由 DLL 释放（`PdfEdit_FreeBuffer` 等） |
 | 兼容性 | 同工具链的旧宿主（如 scChat）直接替换 DLL 即可，无需重编；新项目通过头文件 + 导入库 link DLL |
-| 引擎 | 编辑只走 MuPDF（`libmupdf.dll 1.28.2`，编辑 API 已确认齐全）；Poppler 保持只读。未编入 MuPDF（`SCPDF_HAS_MUPDF=0`）时编辑接口全部编为桩，返回 `PDF_EDIT_ERR_UNSUPPORTED` |
+| 引擎 | 编辑只走 MuPDF（`libmupdf.dll 1.28.2`，编辑 API 已确认齐全）；**Auto 默认引擎已切换为 MuPDF 优先**（失败回退 Poppler），保证预览/编辑引擎一致；Poppler 保持只读回退。未编入 MuPDF（`SCPDF_HAS_MUPDF=0`）时编辑接口全部编为桩，返回 `PDF_EDIT_ERR_UNSUPPORTED` |
 | 冻结节奏 | Phase 1/2 实施期间 v3 可局部调整；Phase 3 完成后打 `v3.0` API 冻结 tag，之后只增不改 |
 
 ---
@@ -55,7 +55,7 @@
 │  ├─ 编辑内核：src/Edit/                                       │
 │  │   PdfEditSession / PageOps / AnnotOps / ContentOps /        │
 │  │   Save / History / FontProvider / MuPdfEditDoc             │
-│  ├─ 引擎层：Poppler（只读）/ MuPDF（只读 + 编辑）              │
+│  ├─ 引擎层：MuPDF（默认，只读 + 编辑）/ Poppler（只读回退）     │
 │  ├─ 导出：Html2PdfExporter（wkhtmltopdf）                     │
 │  └─ 日志：LoggerAdapter（spdlog）                             │
 └───────────────┬──────────────────────────────────────────────┘
@@ -686,6 +686,10 @@ target_link_libraries(NewApp PRIVATE scChatPdf Qt6::Widgets)
 
 ## 11. 待确认事项（实施前）
 
+已确认：
+- 编辑内核采用 MuPDF，且 Auto 默认引擎切换为 MuPDF 优先（预览与编辑同引擎）。
+
+待确认：
 1. 新项目的 UI 技术栈（Qt Widgets 同 kit / QML / 非 Qt）——决定预览控件挂载方式与 SDK link 示例。
 2. 编辑手势层是否按本方案内置在 DLL 预览控件（推荐），由新项目只做外框 UI。
 3. 是否接受随 DLL 分发内置开源中文字体（OFL，约 10MB 级）并可被子集化。
