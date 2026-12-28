@@ -555,7 +555,7 @@ PdfEdit_Close(edit);
 |---|---|---|
 | `SC_PDF_ENABLE_EDIT` | `ON` | 编入编辑 API 与 `src/Edit/`；MuPDF 缺失时编入桩实现 |
 | `SC_PDF_BUILD_SDK` | `ON` | 生成 SDK 发布目录（头/导入库/运行时） |
-| `SC_PDF_SDK_DIR` | `${CMAKE_BINARY_DIR}/../dist/scChatPdf-sdk-<qtSuffix>-<toolchain>` | SDK 输出目录 |
+| `SC_PDF_SDK_DIR` | `${CMAKE_BINARY_DIR}/../dist/scChatPdf-sdk-<qtSuffix>-<toolchain>` | SDK 输出目录（`dist/` 已忽略不入库；可指向仓库外或独立新项目的 `third_party/`） |
 | `SC_PDF_EDIT_FONT_FILE` | `resources/fonts/...` | 内置字体路径（可覆盖） |
 | 工程版本 | `1.1.0` | v3 加入后递增，产物名不变 |
 
@@ -578,7 +578,7 @@ dist/scChatPdf-sdk-qt65-mingw/        （MSVC 为 -msvc）
 
 构建后自动生成 SDK 目录与导出清单（`dumpbin /exports` 或 `objdump -p` 校验 v2+v3 符号齐全），同时保持 `SC_PDF_INSTALL_TO` 的原有部署行为。
 
-### 5.3 新项目 link 方式
+### 5.3 新项目 link 方式（新项目为独立仓库，不在本仓库下建目录）
 
 ```cmake
 set(SCPDF_SDK "path/to/dist/scChatPdf-sdk-qt65-mingw")
@@ -597,7 +597,7 @@ target_link_libraries(NewApp PRIVATE scChatPdf Qt6::Widgets)
 
 ---
 
-## 6. 新项目对接契约
+## 6. 新项目（独立仓库）对接契约
 
 | 归属 | 内容 |
 |---|---|

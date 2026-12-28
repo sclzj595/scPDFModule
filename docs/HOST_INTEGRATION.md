@@ -4,6 +4,14 @@
 - 背景：新项目需要同时支持 **Qt** 与 **Electron** 两种技术栈（后续可扩展到 QML / 其他 Web 壳）
 - 结论：**编辑与渲染内核保持 UI 无关**；DLL 同时提供「嵌入式 Qt 预览控件」与「无窗口 headless API」两种消费面，两套宿主共用同一套 `PdfEdit_*` 编辑内核与数据协议。
 
+## 0. 仓库边界（新项目独立）
+
+- 本仓库（`PdfModule`）**只做核心库**：引擎、`PdfEdit_*` 编辑内核、`PdfView_*` 无窗口视图、Qt 预览控件、C API 头、SDK 打包脚本。除既有 `app/` 验证用 viewer 外，不包含新项目业务代码。
+- 新项目（Qt 或 Electron）**单独开仓库/目录**，不在本仓库下建子目录；只消费 SDK 产物（头文件 + 导入库 + DLL + 运行时 DLL + JS/TS 包装或 .node 插件），不编译本仓库任何源码、不链接 `scpdf_core`。
+- SDK 是构建产物：默认输出到本仓库 `dist/`（已加入 `.gitignore`，不提交），可用 `SC_PDF_SDK_DIR` 指向仓库外或新项目的 `third_party/scpdf-sdk/<版本>/`。
+- 版本与更新：SDK 目录/包名带版本 + Qt 工具链（如 `scChatPdf-sdk-qt65-msvc-1.1.0`）；新项目锁定 SDK 版本并把整包拷入自身 `third_party/` 或引用固定路径；升级 = 本仓库出新 SDK → 新项目替换目录/改路径 → 重新构建。接口按 v2/v3 头文件的 ABI 约定保持增量兼容。
+- 跨仓库只通过公开头文件与 SDK 目录交互，不共享内部头文件、不走相对路径引用本仓库 `src/`。
+
 ---
 
 ## 1. 总体架构
@@ -172,6 +180,8 @@ class PdfEdit {
 
 ## 5. SDK 目录规划（多宿主）
 
+以下为**本仓库构建产出的 SDK 目录**（`dist/` 不入库；`SC_PDF_SDK_DIR` 可改到仓库外；新项目独立仓库自行拷贝或引用该目录）：
+
 ```
 dist/
 ├─ scChatPdf-sdk-qt65-mingw/        Qt + MinGW 宿主
@@ -185,7 +195,7 @@ dist/
    ├─ bin/                          运行时 DLL + share/poppler + scChatPdf.ini
    ├─ addon/scpdf_addon.node        N-API 插件
    └─ js/                           @scpdf/pdf-core（index.js / index.d.ts）
-      └─ examples/vue3-viewer/      最小 Vue3 渲染 + overlay 示例（非交付产品 UI）
+      └─ examples/vue3-viewer/      最小 Vue3 渲染 + overlay 示例（仅供接入参考，产品 UI 在新项目独立仓库）
 ```
 
 ---

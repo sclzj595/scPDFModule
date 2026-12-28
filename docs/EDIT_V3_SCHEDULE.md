@@ -64,7 +64,7 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 
 | 项 | 内容 |
 |---|---|
-| 任务 | ① SDK 目录最终布局（`include/lib/bin`、`share/poppler`、`scChatPdf.ini`、可选 `scChatPdfConfig.cmake`）② Electron SDK 雏形：N-API 插件（`qt65-msvc`，x64，加载于 `utilityProcess`）+ `@scpdf/pdf-core` TS 类型封装 + Vue3 最小渲染示例（渲染 RGBA 到 canvas、页面操作）③ 更新 README/对接文档（Qt/Electron 两套 link 示例、工具链匹配矩阵、线程约定）④ 全量回归：四预设构建、v2 符号 diff、旧宿主替换 DLL 冒烟、v2 功能冒烟 ⑤ 合并 `feat/v3-edit` 到 `main`，打 tag `v1.1.0` ⑥ Qt 与 Electron 新项目均可开始按 SDK 对接（先接只读 + Phase 1 编辑能力） |
+| 任务 | ① SDK 目录最终布局（`include/lib/bin`、`share/poppler`、`scChatPdf.ini`、可选 `scChatPdfConfig.cmake`）；产物输出到 `dist/`（忽略不入库，`SC_PDF_SDK_DIR` 可指向仓库外）② Electron SDK 雏形：N-API 插件（`qt65-msvc`，x64，加载于 `utilityProcess`）+ `@scpdf/pdf-core` TS 类型封装 + Vue3 最小渲染示例（渲染 RGBA 到 canvas、页面操作）③ 更新 README/对接文档（Qt/Electron 两套 link 示例、工具链匹配矩阵、线程约定、**新项目独立仓库消费 SDK 的方式**）④ 全量回归：四预设构建、v2 符号 diff、旧宿主替换 DLL 冒烟、v2 功能冒烟 ⑤ 合并 `feat/v3-edit` 到 `main`，打 tag `v1.1.0` ⑥ 新项目（独立仓库）的 Qt 与 Electron 工程均可按 SDK 对接（先接只读 + Phase 1 编辑能力） |
 | 交付物 | Qt SDK 包 + Electron SDK 雏形（插件/TS 封装/Vue3 示例）+ tag `v1.1.0` + 更新文档 |
 | 验收 | Qt 与 Electron 工程仅用对应 SDK 即可 link/加载并跑通打开、渲染、旋转/删页/合并/保存；旧宿主无回归 |
 | 依赖 | M2 完成 |
@@ -129,7 +129,7 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 | 大文件/内存 | M1 定会话内存上限与取消机制；M7 压测兜底 |
 | 增量保存兼容性 | Auto 模式出错自动降级 Full；保存前后校验页数/可渲染 |
 | 旧宿主回归 | 每个里程碑门禁跑 v2 符号 diff + 旧 host 替换 DLL 冒烟 |
-| 新项目对接偏差 | M3 就交付可用 Qt SDK 与 Electron SDK 雏形，让两类宿主尽早接入验证，不等到 M7 |
+| 新项目对接偏差 | 新项目为独立仓库，只消费 SDK 产物（不引用本仓库源码/不建子目录）；M3 就交付可用 Qt SDK 与 Electron SDK 雏形，让两类宿主尽早接入验证，不等到 M7 |
 | Headless 渲染依赖 Qt 应用对象 | M0 先做 POC：不创建 `QApplication/QWidget` 直接渲染 RGBA；不满足则拆无 Widgets 的 headless 变体/去除依赖，禁止让 Electron 起 Qt 事件循环 |
 | Electron 桥接/崩溃/性能 | 插件默认放 `utilityProcess`，保留 sidecar 方案切换；渲染帧前端 LRU + 预取 + 防抖；SDK 按 Electron 版本/架构分目录，只用标准 N-API |
 | 双宿主手势不一致 | 坐标/错误码/撤销语义由 C API 统一；Qt overlay 与 Vue3 overlay 共用同一回归用例集 |

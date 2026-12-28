@@ -1,5 +1,6 @@
-# 构建产物
+# 构建产物与 SDK 交付包（仅生成物，不提交；新项目独立仓库消费）
 /build/
+/dist/
 _out/
 CMakeUserPresets.json
 compile_commands.json
