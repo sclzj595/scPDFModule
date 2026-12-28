@@ -58,6 +58,17 @@ if(SC_PDF_ENABLE_LOGGER)
   add_subdirectory(Logger)
 endif()
 
+# v3 编辑内核：MuPDF 就绪才编真实实现，否则桩（SCPDF_HAS_EDIT=0）
+if(SC_PDF_ENABLE_EDIT AND _mupdf_ok)
+  add_subdirectory(Edit)
+  target_compile_definitions(scpdf_core PUBLIC SCPDF_HAS_EDIT=1)
+else()
+  if(SC_PDF_ENABLE_EDIT)
+    message(STATUS "v3 编辑 API：MuPDF 未就绪（SC_PDF_MUPDF_ROOT），PdfEdit_* 编为桩（返回 UNSUPPORTED）")
+  endif()
+  target_compile_definitions(scpdf_core PUBLIC SCPDF_HAS_EDIT=0)
+endif()
+
 
 # ------------------------------------------------------------------ C API 动态库 scChatPdf
 if(SC_PDF_BUILD_DLL)
@@ -65,6 +76,9 @@ if(SC_PDF_BUILD_DLL)
     api/PdfModuleApi.cpp
     api/PdfModuleCore.cpp
   )
+  if(SC_PDF_ENABLE_EDIT)
+    list(APPEND SC_PDF_DLL_SOURCES api/PdfModuleEditApi.cpp)
+  endif()
   set(SC_PDF_DLL_HEADERS
     api/PdfModuleCore.h
   )
@@ -93,4 +107,21 @@ if(SC_PDF_BUILD_DLL)
 
   scpdf_apply_common_options(scChatPdf)
   scpdf_register_deploy(scChatPdf)
+
+  # SDK 目录：头 + 导入库 + DLL（运行时 DLL/共享数据沿用 scpdf_register_deploy 的产物目录，
+  # 宿主按 README「产物与部署」整目录拷贝；M3 再补完整打包与 scChatPdfConfig.cmake）
+  if(SC_PDF_BUILD_SDK AND SC_PDF_SDK_DIR)
+    add_custom_command(TARGET scChatPdf POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory
+              "${SC_PDF_SDK_DIR}/include" "${SC_PDF_SDK_DIR}/lib" "${SC_PDF_SDK_DIR}/bin"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              "${PROJECT_SOURCE_DIR}/include/scChatPdfApi.h" "${SC_PDF_SDK_DIR}/include/"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              "${PROJECT_SOURCE_DIR}/include/scChatPdfEditApi.h" "${SC_PDF_SDK_DIR}/include/"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              "$<TARGET_FILE:scChatPdf>" "${SC_PDF_SDK_DIR}/bin/"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              "$<TARGET_LINKER_FILE:scChatPdf>" "${SC_PDF_SDK_DIR}/lib/"
+      COMMENT "同步 SDK（头/导入库/DLL）到 ${SC_PDF_SDK_DIR}")
+  endif()
 endif()

@@ -26,6 +26,8 @@ private slots:
     void zoomIn();
     void zoomOut();
     void searchText();
+    // v3 编辑演示：顺时针旋转当前页 90° 并另存为新文件
+    void rotateCurrentPageSaveAs();
 
 private:
     void attachPreview();
@@ -36,6 +38,7 @@ private:
     QLabel *m_pageInfo = nullptr;
     QLineEdit *m_searchEdit = nullptr;
     bool m_attached = false;
+    QString m_pdfPath;   // 最近一次打开的 PDF（编辑演示用）
 };
 
 #endif // MAINWINDOW_H

@@ -68,6 +68,11 @@ option(SC_PDF_BUILD_DLL    "构建 C API 动态库 scChatPdf" ON)
 option(SC_PDF_BUILD_VIEWER "构建独立预览器 scChatPdfViewer（需 app/ 代码就绪）" ON)
 option(SC_PDF_DEPLOY_QT    "对 scChatPdfViewer 执行 windeployqt" OFF)
 
+# —— v3 编辑 API（docs/EDIT_V3_PLAN.md）——
+option(SC_PDF_ENABLE_EDIT "构建 v3 编辑 API（PdfEdit_*/PdfView_*；MuPDF 缺失时编为桩，统一返回 UNSUPPORTED）" ON)
+option(SC_PDF_BUILD_SDK   "构建后同步 SDK 目录（include/lib/bin，供独立宿主项目消费，不入库）" OFF)
+set(SC_PDF_SDK_DIR "" CACHE PATH "SDK 输出目录；留空时用 <build>/../dist/scChatPdf-sdk-<qtSuffix>")
+
 
 # ------------------------------------------------------------------ Qt
 if(SC_PDF_QT_MAJOR STREQUAL "AUTO")
@@ -115,6 +120,11 @@ list(GET _qt_parts 1 QT_V_MINOR)
 # 5.14 -> qt514，5.15 -> qt515，6.5 -> qt65
 set(SC_PDF_QT_SUFFIX "qt${QT_V_MAJOR}${QT_V_MINOR}")
 set(_qt_cmake_dir "${Qt${SC_PDF_QT_MAJOR}_DIR}")
+
+# SDK 目录默认值（SC_PDF_BUILD_SDK=ON 且未显式指定时）
+if(SC_PDF_BUILD_SDK AND NOT SC_PDF_SDK_DIR)
+  set(SC_PDF_SDK_DIR "${CMAKE_BINARY_DIR}/../dist/scChatPdf-sdk-${SC_PDF_QT_SUFFIX}")
+endif()
 
 # spdlog 的异步线程池用 std::thread；Linux/MinGW 需要 -pthread
 set(THREADS_PREFER_PTHREAD_FLAG ON)

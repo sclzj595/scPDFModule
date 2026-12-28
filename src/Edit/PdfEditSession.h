@@ -1,0 +1,96 @@
+#ifndef PDF_EDIT_SESSION_H
+#define PDF_EDIT_SESSION_H
+
+// v3 编辑会话：MuPDF pdf_document 的内存工作副本
+//
+// 线程规则（与 MuPdfDocument 相同）：会话必须在创建它的线程使用与销毁。
+// 所有修改只作用于内存对象，不触碰原文件；保存走 PdfEditSave 的原子写。
+
+#include "scChatPdfEditApi.h"
+
+#include "muPDF/MuPdfContext.h"
+
+#include <QByteArray>
+#include <QString>
+
+struct pdf_document;
+struct fz_stream;
+
+namespace scpdf {
+
+class PdfEditSession
+{
+public:
+    PdfEditSession();
+    ~PdfEditSession();
+
+    PdfEditSession(const PdfEditSession &) = delete;
+    PdfEditSession &operator=(const PdfEditSession &) = delete;
+
+    // ---- 生命周期 ----
+    // 打开文件（读入内存 → pdf_open_document_with_stream）；
+    // 校验密码与 FZ_PERMISSION_EDIT；成功后 m_baseline = 原始字节。
+    bool open(const QString &path, const QString &password, QString &err);
+    void close();
+    bool valid() const { return m_doc != nullptr; }
+
+    // ---- 查询 ----
+    int pageCount() const { return m_pageCount; }
+    bool isModified() const { return m_modified; }
+    bool getPageInfo(int page, PdfEditPageInfo &out, QString &err);
+
+    // 最近一次失败的错误（PDF_EDIT_ERR_* 与 UTF-8 消息），供桥接层回填
+    int lastErrorCode() const { return m_lastCode; }
+    QString lastErrorMessage() const { return m_lastMsg; }
+
+    // ---- 修改（M1 核心）----
+    // 绝对角度 0/90/180/270
+    bool setPageRotation(int page, int degrees, QString &err);
+    // key: title/author/subject/keywords/creator/producer；value 空 = 删除
+    bool setMetadata(const QString &key, const QString &value, QString &err);
+
+    // ---- 撤销 / 重做（快照法）----
+    bool undo();
+    bool redo();
+    bool canUndo() const { return !m_undo.isEmpty(); }
+    bool canRedo() const { return !m_redo.isEmpty(); }
+    void setMaxSteps(int steps) { m_maxSteps = steps < 1 ? 1 : steps; }
+    int maxSteps() const { return m_maxSteps; }
+
+    // ---- 序列化 / 保存 ----
+    // 按调用方选项序列化当前工作副本（Save 与 ExportBuffer 共用）
+    bool serializeCurrent(const PdfEditSaveOptions &opt, QByteArray &out, QString &err);
+    // 原子写文件；成功后清空历史、基线更新、IsModified 归零
+    bool saveToFile(const QString &path, const PdfEditSaveOptions &opt, QString &err);
+
+private:
+    // 从字节流装载 pdf_document（含密码/权限校验开关）
+    bool replaceDocFromData(const QByteArray &data, bool needAuth, QString &err);
+    // 变更前序列化当前状态压入撤销栈、清空重做栈；失败则拒绝本次修改
+    bool snapshotBeforeMutation(QString &err);
+    // 快照序列化选项：明文（去加密）、garbage=0，保证重载无需密码且对象忠实
+    PdfEditSaveOptions snapshotOptions() const;
+    void closeDoc();
+    bool fail(int code, const QString &msg, QString &err);
+
+    MuPdfContext m_ctx;
+    pdf_document *m_doc = nullptr;
+    fz_stream *m_stream = nullptr;      // 文档另持有的流引用，析构时最后释放
+    QByteArray m_currentData;           // fz_open_memory 引用的字节缓冲，必须先于流/文档释放
+    QByteArray m_baseline;              // 打开/上次保存时刻的基线字节
+
+    QList<QByteArray> m_undo;
+    QList<QByteArray> m_redo;
+    int m_maxSteps = 20;
+
+    int m_pageCount = 0;
+    bool m_modified = false;
+    QString m_password;
+
+    int m_lastCode = PDF_EDIT_OK;
+    QString m_lastMsg;
+};
+
+} // namespace scpdf
+
+#endif // PDF_EDIT_SESSION_H

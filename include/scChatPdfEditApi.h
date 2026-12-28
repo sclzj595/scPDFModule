@@ -1,0 +1,445 @@
+#ifndef SC_CHAT_PDF_EDIT_API_H
+#define SC_CHAT_PDF_EDIT_API_H
+
+// ============================================================================
+// scChatPdf v3 编辑 C API（方案：docs/EDIT_V3_PLAN.md，排期：docs/EDIT_V3_SCHEDULE.md）
+//
+// 冻结约定（与 v2 一致的 ABI 规则）：
+//   1. 纯 C ABI，仅新增导出符号，不删改既有符号；v2 头 scChatPdfApi.h 保持字节级冻结。
+//   2. 本头文件自 v3.0 冻结（tag v3.0）之后只允许追加，不得改签名/语义。
+//   3. 结构体首字段固定 { int structSize; int version; }，调用方填
+//      sizeof(结构体) 与 PDF_EDIT_API_VERSION；DLL 按 structSize 做兼容读取。
+//   4. DLL 返回的内存（hits/quads/fields/annotations/buffer）必须用配套的
+//      PdfEdit_Free* 释放，不得跨 CRT free。
+//   5. 字符串一律 UTF-8；路径含中文按 UTF-8 传入。
+//   6. 坐标一律"页面显示坐标 pt（左上原点，已含 /Rotate 与 CropBox）"，
+//      与 v2 预览/搜索的 quad 一致。
+//   7. 编辑会话（PdfEditHandle）须在同一线程创建、使用、销毁；
+//      回调在该线程派发，回调内禁止同步 Close/Destroy。
+//
+// 实现状态（随排期推进）：
+//   - 已实现：Open/Close/GetPageCount/GetPageInfo/IsModified/LastError/
+//             Undo/Redo/CanUndo/CanRedo/SetHistoryLimit/SetPageRotation/
+//             RotatePage/SetMetadata/Save/ExportBuffer/FreeBuffer
+//   - 其余接口已声明并编入桩，统一返回 PDF_EDIT_ERR_UNSUPPORTED（见排期 M2~M7）。
+// ============================================================================
+
+#include "scChatPdfApi.h"
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// 结构体版本号（PdfEditHeader.version 填这个）
+#define PDF_EDIT_API_VERSION 3
+
+// ---------------------------------------------------------------------------
+// 错误码：0 成功，负值失败
+// ---------------------------------------------------------------------------
+enum {
+    PDF_EDIT_OK = 0,
+    PDF_EDIT_ERR_INVALID_ARG   = -1,   // 参数非法（越界/空指针/structSize 不足）
+    PDF_EDIT_ERR_NOT_OPEN      = -2,   // 会话未打开
+    PDF_EDIT_ERR_PASSWORD      = -3,   // 文档需要密码
+    PDF_EDIT_ERR_BAD_PASSWORD  = -4,   // 密码错误
+    PDF_EDIT_ERR_PERMISSION    = -5,   // 文档权限不允许编辑
+    PDF_EDIT_ERR_UNSUPPORTED   = -6,   // 接口未实现 / 引擎未编入当前库
+    PDF_EDIT_ERR_IO            = -7,   // 读/写文件失败
+    PDF_EDIT_ERR_CORRUPT       = -8,   // PDF 损坏或无法解析
+    PDF_EDIT_ERR_CANCELLED     = -9,   // 被取消
+    PDF_EDIT_ERR_OOM           = -10,  // 内存不足
+    PDF_EDIT_ERR_STATE         = -11,  // 状态不允许（如无可撤销操作）
+    PDF_EDIT_ERR_BUSY          = -12,  // 会话忙
+    PDF_EDIT_ERR_INTERNAL      = -13   // 其它内部错误
+};
+
+// 句柄
+typedef void* PdfEditHandle;
+typedef void* PdfViewHandle;
+
+// 结构体头部（所有 v3 结构体首字段）
+typedef struct { int structSize; int version; } PdfEditHeader;
+
+// ---------------------------------------------------------------------------
+// 几何类型：页面显示坐标 pt，左上原点（与 v2 预览/搜索 quad 一致）
+// ---------------------------------------------------------------------------
+typedef struct { double x, y; } PdfEditPoint;
+typedef struct { double x, y, w, h; } PdfEditRect;            // x/y = 左上角
+typedef struct { PdfEditPoint ul, ur, ll, lr; } PdfEditQuad;  // 与搜索命中 quad 一致
+typedef struct { unsigned char r, g, b, a; } PdfEditColor;    // a: 0~255
+
+// 页面信息（输出结构体，DLL 负责填 header）
+typedef struct {
+    PdfEditHeader h;
+    int    rotation;                 // 0 / 90 / 180 / 270
+    double widthPt, heightPt;        // 显示尺寸（含旋转与 CropBox）
+    double cropX, cropY;             // CropBox 原点（无 CropBox 时为 0）
+    double cropWPt, cropHPt;         // CropBox 尺寸（无 CropBox 时为 0）
+} PdfEditPageInfo;
+
+// 文本命中（FindText 输出；quads 由 PdfEdit_FreeHits 释放）
+typedef struct {
+    int page;                        // 命中所在页
+    int quadCount;                   // 命中片段数（一个命中可跨多段）
+    PdfEditQuad* quads;
+} PdfEditTextHit;
+
+// ---------------------------------------------------------------------------
+// 保存选项（mode 语义见 PdfEdit_Save 注释）
+// ---------------------------------------------------------------------------
+typedef struct {
+    PdfEditHeader h;
+    int          mode;               // 0=Auto（当前阶段等价 Full）1=Full 2=Incremental（失败自动回退 Full）
+    int          garbage;            // 0~3，全量时对象回收/去重，默认 2
+    int          compress;           // 0/1 流压缩，默认 1
+    int          compressImages;     // 0/1
+    int          compressFonts;      // 0/1
+    int          makeBackup;         // 覆盖已有文件时先写 <out>.bak，默认 1
+    int          preserveMetadata;   // 0/1，默认 1
+    int          encryptMode;        // 0=保留原加密 1=去加密 2=重设加密(AES-256)
+    const char*  userPassword;       // encryptMode==2 时生效
+    const char*  ownerPassword;      // encryptMode==2 时生效
+    unsigned int permissions;        // PDF_EDIT_PERM_* 位掩码，encryptMode==2 时生效
+    int          linearize;          // 0/1 快速 Web 查看
+} PdfEditSaveOptions;
+
+// 优化/压缩选项（PdfEdit_Optimize，Phase 3）
+typedef struct {
+    PdfEditHeader h;
+    int maxImageDpi;                 // 超过则降采样（0=不处理）
+    int jpegQuality;                 // 1~100（0=不重编码）
+    int removeMetadata;              // 0/1
+} PdfEditOptimizeOptions;
+
+// ---------------------------------------------------------------------------
+// 标注/文本样式（Phase 2；数值语义与 docs/EDIT_V3_PLAN.md §3.6~3.7 一致）
+// ---------------------------------------------------------------------------
+typedef struct {
+    PdfEditHeader h;
+    PdfEditColor color;              // 线/填充主色
+    PdfEditColor interiorColor;      // 形状填充（a=0 不填充）
+    double strokeWidthPt;            // <=0 用默认
+    double opacity;                  // 0~1，默认 1
+    int    dash;                     // 0 实线 1 虚线
+    double fontSizePt;               // 便签/FreeText 字号
+    int    alignment;                // 0 左 1 中 2 右
+    double rotationDeg;              // 旋转角
+} PdfEditAnnotStyle;
+
+typedef struct {
+    PdfEditHeader h;
+    const char* fontPath;            // NULL = 内置中文字体；可指定 TTF/OTF/TTC
+    double fontSizePt;
+    PdfEditColor color;
+    int    bold;                     // 依赖字体（内置字体为 Regular）
+    int    alignment;                // 0 左 1 中 2 右
+    double lineHeight;               // 行高倍数，默认 1.2
+    double opacity;                  // 0~1
+    int    autoWrap;                 // 1 自动换行
+    int    backgroundRgb;            // -1 无背景；否则 0xRRGGBB
+} PdfEditTextStyle;
+
+typedef struct {
+    PdfEditHeader h;
+    const char* text;                // 文字水印（与 imgPath 二选一）
+    const char* imgPath;             // 图片水印（PNG 透明/JPG）
+    double fontSizePt;
+    PdfEditColor color;
+    double opacity;                  // 0~1
+    double rotationDeg;              // 默认 -45
+    int    tile;                     // 0 居中单个 1 平铺
+    double scale;                    // 图片水印缩放
+    int    behindContent;            // 0 内容之上 1 内容之下
+} PdfEditWatermarkStyle;
+
+// 脱敏选项（真实移除内容）
+typedef struct {
+    PdfEditHeader h;
+    int fillRgb;                     // 0xRRGGBB 填充色，默认 0x000000
+    int removeMetadata;              // 0/1 顺带清理元数据
+    int fill;                        // 1 填充色块 0 透明删除
+} PdfEditRedactOptions;
+
+// 表单字段（ListFormFields 输出）
+typedef struct {
+    PdfEditHeader h;
+    int page;                        // 字段所在页（-1 跨页）
+    PdfEditRect rect;                // 字段矩形（页面显示坐标）
+    int type;                        // 0 文本 1 复选 2 单选 3 下拉 4 签名
+    int readOnly;
+    const char* name;                // 字段名（UTF-8）
+    const char* value;               // 当前值（UTF-8）
+} PdfEditFormFieldInfo;
+
+// 注解信息（ListAnnotations 输出）
+typedef struct {
+    PdfEditHeader h;
+    int page;                        // 所在页
+    int annotType;                   // PDF 注解类型枚举值
+    PdfEditRect rect;                // 注解矩形（页面显示坐标）
+    const char* content;             // 注解文本内容（可为空）
+} PdfEditAnnotInfo;
+
+// 权限位（保存 encryptMode==2 时使用，与 PDF 规范权限位一致）
+enum {
+    PDF_EDIT_PERM_PRINT     = 1 << 2,
+    PDF_EDIT_PERM_MODIFY    = 1 << 3,
+    PDF_EDIT_PERM_COPY      = 1 << 4,
+    PDF_EDIT_PERM_ANNOTATE  = 1 << 5,
+    PDF_EDIT_PERM_FORM      = 1 << 8,
+    PDF_EDIT_PERM_ASSEMBLE  = 1 << 10,
+    PDF_EDIT_PERM_PRINT_HQ  = 1 << 11,
+    // 默认全开（含 ACCESSIBILITY 位 1<<9）
+    PDF_EDIT_PERM_DEFAULT   = (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) |
+                              (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11)
+};
+
+// ---------------------------------------------------------------------------
+// 生命周期 / 查询
+// ---------------------------------------------------------------------------
+
+// 打开 PDF 编辑会话（内存工作副本，不改原文件）。
+// password 可传 NULL/""；需要密码而未提供返回 PDF_EDIT_ERR_PASSWORD；
+// 密码错误返回 PDF_EDIT_ERR_BAD_PASSWORD；无编辑权限返回 PDF_EDIT_ERR_PERMISSION。
+PDF_API int  PdfEdit_Open(const char* pdfPath, const char* password,
+                          PdfEditHandle* outHandle, char* err, int errLen);
+
+// 从内存打开（如宿主自下载的字节流）
+PDF_API int  PdfEdit_OpenFromMemory(const void* data, int len, const char* password,
+                                    PdfEditHandle* outHandle, char* err, int errLen);
+
+// 关闭并释放会话（未保存的修改丢弃；Undo 历史一并释放）
+PDF_API void PdfEdit_Close(PdfEditHandle h);
+
+// 页数；句柄非法返回 0
+PDF_API int  PdfEdit_GetPageCount(PdfEditHandle h);
+
+// 页面信息；out->h 由 DLL 填写
+PDF_API int  PdfEdit_GetPageInfo(PdfEditHandle h, int page, PdfEditPageInfo* out);
+
+// 1 = 有未保存修改；0 = 与打开/上次保存一致；句柄非法返回 0
+PDF_API int  PdfEdit_IsModified(PdfEditHandle h);
+
+// 最近一次失败的错误信息（UTF-8，保证 '\0' 结尾），返回写入字节数；无错误返回 0
+PDF_API int  PdfEdit_LastError(PdfEditHandle h, char* buf, int bufLen);
+
+// ---------------------------------------------------------------------------
+// 撤销 / 重做
+// ---------------------------------------------------------------------------
+
+// 撤销上一步修改；无可撤销返回 PDF_EDIT_ERR_STATE
+PDF_API int  PdfEdit_Undo(PdfEditHandle h);
+// 重做；无可重做返回 PDF_EDIT_ERR_STATE
+PDF_API int  PdfEdit_Redo(PdfEditHandle h);
+// 1/0
+PDF_API int  PdfEdit_CanUndo(PdfEditHandle h);
+PDF_API int  PdfEdit_CanRedo(PdfEditHandle h);
+// 历史步数上限（快照法，默认 20；每步为一整份文档序列化，大文档请调小）
+PDF_API int  PdfEdit_SetHistoryLimit(PdfEditHandle h, int maxSteps, int maxSnapshotBytes);
+
+// 批量事务：Begin 到 End 之间的多次修改合并为一步撤销；Cancel 回滚到 Begin 前
+PDF_API int  PdfEdit_BeginBatch(PdfEditHandle h, const char* name);
+PDF_API int  PdfEdit_EndBatch(PdfEditHandle h);
+PDF_API int  PdfEdit_CancelBatch(PdfEditHandle h);
+
+// ---------------------------------------------------------------------------
+// 保存
+// ---------------------------------------------------------------------------
+
+// 保存到 outPath。写临时文件 + 原子替换；目标已存在且 makeBackup=1 时先写 <out>.bak。
+// mode: 0=Auto（当前阶段等价 Full；后续按改动类型自动选增量）、1=Full、2=Incremental
+//       （仅追加型改动安全；失败自动回退 Full）。
+// opt 可传 NULL（等价默认：Full、garbage=2、compress=1、makeBackup=1、保留原加密）。
+// 成功后撤销历史清空、IsModified 归零。
+PDF_API int  PdfEdit_Save(PdfEditHandle h, const char* outPath,
+                          const PdfEditSaveOptions* opt, char* err, int errLen);
+
+// 序列化当前工作副本到内存（不落盘；供宿主做预览刷新/上传）。
+// *outData 用 PdfEdit_FreeBuffer 释放。
+PDF_API int  PdfEdit_ExportBuffer(PdfEditHandle h, const PdfEditSaveOptions* opt,
+                                  void** outData, int* outLen, char* err, int errLen);
+PDF_API void PdfEdit_FreeBuffer(void* data);
+
+// 设置保存时的密码/权限（独立于 Save 选项的便捷接口；当前阶段用 Save 选项实现）
+PDF_API int  PdfEdit_SetPasswords(PdfEditHandle h, const char* userPassword,
+                                  const char* ownerPassword, unsigned int permissions);
+
+// ---------------------------------------------------------------------------
+// 页面 / 文档操作（M2）
+// ---------------------------------------------------------------------------
+
+PDF_API int  PdfEdit_DeletePages(PdfEditHandle h, const int* pages, int count);
+PDF_API int  PdfEdit_MovePage(PdfEditHandle h, int from, int to);
+
+// 绝对角度：degrees ∈ {0,90,180,270}（已实现的 M1 接口）
+PDF_API int  PdfEdit_RotatePage(PdfEditHandle h, int page, int degrees);
+PDF_API int  PdfEdit_SetPageRotation(PdfEditHandle h, int page, int degrees);
+
+PDF_API int  PdfEdit_InsertBlankPage(PdfEditHandle h, int at, double widthPt, double heightPt);
+// pages 传 NULL/count=0 表示插入全部页
+PDF_API int  PdfEdit_InsertPdf(PdfEditHandle h, int at, const char* srcPath,
+                               const char* srcPassword, const int* pages, int count,
+                               char* err, int errLen);
+PDF_API int  PdfEdit_ExtractPages(PdfEditHandle h, const int* pages, int count,
+                                  const char* outPath, const PdfEditSaveOptions* opt,
+                                  char* err, int errLen);
+PDF_API int  PdfEdit_SetCropBox(PdfEditHandle h, int page, const PdfEditRect* rect); // NULL 重置
+
+// key: "title"/"author"/"subject"/"keywords"/"creator"/"producer"；
+// value 传 "" 删除该键。中文自动转 UTF-16BE 写入 Info 字典。
+PDF_API int  PdfEdit_SetMetadata(PdfEditHandle h, const char* key, const char* value);
+
+// ---------------------------------------------------------------------------
+// 查找与文本几何（M4）
+// ---------------------------------------------------------------------------
+
+// page = -1 搜全部页；caseSensitive 仅部分引擎支持；hits 用 PdfEdit_FreeHits 释放
+PDF_API int  PdfEdit_FindText(PdfEditHandle h, const char* query, int page,
+                              int caseSensitive, PdfEditTextHit** outHits, int* outCount,
+                              char* err, int errLen);
+PDF_API void PdfEdit_FreeHits(PdfEditTextHit* hits, int count);
+
+// 取页面指定矩形内的文本 quads（框选高亮/涂黑用）；rects 传 NULL/count=0 表示整页；
+// quads 用 PdfEdit_FreeQuads 释放
+PDF_API int  PdfEdit_GetTextQuadsInRects(PdfEditHandle h, int page,
+                                         const PdfEditRect* rects, int rectCount,
+                                         PdfEditQuad** outQuads, int* outCount,
+                                         char* err, int errLen);
+PDF_API void PdfEdit_FreeQuads(PdfEditQuad* quads);
+
+// ---------------------------------------------------------------------------
+// 标注 / 水印 / 签名（M4~M5）
+// ---------------------------------------------------------------------------
+
+// kind: 0 高亮 1 下划线 2 删除线 3 波浪线
+PDF_API int  PdfEdit_AddTextMarkup(PdfEditHandle h, int page,
+                                   const PdfEditQuad* quads, int quadCount,
+                                   int kind, const PdfEditAnnotStyle* style);
+PDF_API int  PdfEdit_AddTextAnnot(PdfEditHandle h, int page, PdfEditPoint at,
+                                  const char* text, const PdfEditAnnotStyle* style);
+PDF_API int  PdfEdit_AddFreeText(PdfEditHandle h, int page, PdfEditRect rect,
+                                 const char* text, const PdfEditAnnotStyle* style);
+// 分段手绘/签名：strokeStarts[k] 为第 k 段起点偏移，段长 = 下一 起点 - 起点
+PDF_API int  PdfEdit_AddInk(PdfEditHandle h, int page,
+                            const PdfEditPoint* points, int pointCount,
+                            const int* strokeStarts, int strokeCount,
+                            const PdfEditAnnotStyle* style);
+// shape: 0 线 1 箭头 2 矩形 3 椭圆
+PDF_API int  PdfEdit_AddShape(PdfEditHandle h, int page, int shape,
+                              PdfEditRect rect, const PdfEditAnnotStyle* style);
+PDF_API int  PdfEdit_AddImage(PdfEditHandle h, int page, PdfEditRect rect,
+                              const char* imgPath, double opacity, int keepAspect);
+PDF_API int  PdfEdit_AddWatermark(PdfEditHandle h, const PdfEditWatermarkStyle* style,
+                                  const int* pages, int pageCount); // pages=NULL/count=0 全部页
+PDF_API int  PdfEdit_ListAnnotations(PdfEditHandle h, int page,
+                                     PdfEditAnnotInfo** out, int* count); // page=-1 全部页
+PDF_API void PdfEdit_FreeAnnotations(PdfEditAnnotInfo* list, int count);
+PDF_API int  PdfEdit_DeleteAnnotation(PdfEditHandle h, int page, int annotIndex);
+PDF_API int  PdfEdit_FlattenAnnotations(PdfEditHandle h, const int* pages, int pageCount, int flags);
+
+// ---------------------------------------------------------------------------
+// 文本框 / 表单 / 脱敏 / 优化（M5~M7）
+// ---------------------------------------------------------------------------
+
+PDF_API int  PdfEdit_AddTextBox(PdfEditHandle h, int page, PdfEditRect rect,
+                                const char* text, const PdfEditTextStyle* style);
+PDF_API int  PdfEdit_ListFormFields(PdfEditHandle h, PdfEditFormFieldInfo** out, int* count);
+PDF_API void PdfEdit_FreeFormFields(PdfEditFormFieldInfo* fields, int count);
+PDF_API int  PdfEdit_SetFormFieldValue(PdfEditHandle h, const char* fieldName, const char* value);
+PDF_API int  PdfEdit_FlattenForm(PdfEditHandle h, int flags);
+PDF_API int  PdfEdit_RedactRects(PdfEditHandle h, int page,
+                                 const PdfEditRect* rects, int count,
+                                 const PdfEditRedactOptions* opt);
+PDF_API int  PdfEdit_RedactQuads(PdfEditHandle h, int page,
+                                 const PdfEditQuad* quads, int count,
+                                 const PdfEditRedactOptions* opt);
+PDF_API int  PdfEdit_RedactSearchText(PdfEditHandle h, const char* query,
+                                      int page /*-1=全部*/, const PdfEditRedactOptions* opt);
+// 覆盖式"改字"：匹配文本脱敏 + 原位置叠加新文本（不重排）
+PDF_API int  PdfEdit_ReplaceText(PdfEditHandle h, const char* oldText, const char* newText,
+                                 int page, const PdfEditTextStyle* style);
+PDF_API int  PdfEdit_Optimize(PdfEditHandle h, const PdfEditOptimizeOptions* opt,
+                              char* err, int errLen);
+
+// ---------------------------------------------------------------------------
+// 预览联动 / 编辑工具模式（M6；Qt Widgets 宿主）
+// ---------------------------------------------------------------------------
+
+// 从内存加载/重载预览（尽量保留当前页/缩放/视图模式）
+PDF_API int  PdfModule_Preview_LoadFromMemory(PdfHandle h, const void* data, int len,
+                                              char* errMsg, int errBufLen);
+PDF_API int  PdfModule_Preview_ReloadFromMemory(PdfHandle h, const void* data, int len,
+                                                char* errMsg, int errBufLen);
+// 绑定编辑会话与预览：默认编辑后自动导出 buffer 并刷新预览
+PDF_API int  PdfEdit_BindPreview(PdfEditHandle hEdit, PdfHandle hPreview);
+PDF_API int  PdfEdit_SetAutoPreviewRefresh(PdfEditHandle hEdit, int enabled);
+PDF_API int  PdfEdit_RefreshPreview(PdfEditHandle hEdit);
+
+// 工具模式（手势层内置在预览控件；宿主只切换工具/传样式）
+// tool: 0 NONE 1 SELECT_TEXT 2 HIGHLIGHT 3 UNDERLINE 4 STRIKEOUT 5 REDACT_RECT
+//       6 NOTE 7 TEXTBOX 8 INK 9 SHAPE_LINE 10 SHAPE_RECT 11 SHAPE_ELLIPSE
+//       12 IMAGE 13 FORM_FIELD
+PDF_API int  PdfEdit_SetTool(PdfEditHandle hEdit, int tool, const PdfEditAnnotStyle* annotStyle);
+PDF_API int  PdfEdit_GetTool(PdfEditHandle hEdit);
+
+// 变更回调（reason: 0 内容变化 1 undo/redo 状态 2 选区变化 3 待定对象）
+typedef void (*PdfEditChangedCallback)(PdfEditHandle hEdit, int reason, void* userData);
+PDF_API int  PdfEdit_SetChangedCallback(PdfEditHandle hEdit, PdfEditChangedCallback cb, void* userData);
+
+// 长任务进度（返回 0 继续，非 0 取消）
+typedef int (*PdfEditProgressCallback)(int done, int total, const char* stage, void* userData);
+PDF_API int  PdfEdit_SetProgressCallback(PdfEditHandle hEdit, PdfEditProgressCallback cb, void* userData);
+
+// ---------------------------------------------------------------------------
+// 无窗口视图（Electron / QML / 自绘宿主；M1 后续 + M4）
+// 渲染输出 RGBA8888（与 Canvas ImageData 字节序一致），stride 可能 > width*4；
+// 每个 handle 同一时刻只在一个工作线程使用。
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    const unsigned char* data;       // RGBA8888
+    int width;
+    int height;
+    int stride;                      // 每行字节数
+    int format;                      // 0 = RGBA8888
+} PdfImageView;
+
+typedef struct {
+    PdfEditHeader h;
+    int    rotation;
+    double widthPt, heightPt;
+    double cropX, cropY;
+    double cropWPt, cropHPt;
+} PdfViewPageInfo;
+
+// engine: 0 Auto / 1 Poppler / 2 MuPDF（与 PdfModule_Preview_SetEngine 一致）
+PDF_API int  PdfView_Open(const char* pdfPath, const char* password, int engine,
+                          PdfViewHandle* outHandle, char* err, int errLen);
+PDF_API int  PdfView_OpenFromMemory(const void* data, int len, const char* password, int engine,
+                                    PdfViewHandle* outHandle, char* err, int errLen);
+PDF_API void PdfView_Close(PdfViewHandle h);
+PDF_API int  PdfView_GetPageCount(PdfViewHandle h);
+PDF_API int  PdfView_GetPageInfo(PdfViewHandle h, int page, PdfViewPageInfo* out);
+PDF_API void PdfView_SetEngine(PdfViewHandle h, int engine);
+PDF_API int  PdfView_GetEngineName(PdfViewHandle h, char* buf, int bufLen);
+
+// 渲染整页到新分配 RGBA 缓冲；尺寸由调用方按"显示尺寸×缩放×DPR"算好传入；
+// flags: bit0=含注释 bit1=抗锯齿；图像用 PdfView_FreeImage 释放
+PDF_API int  PdfView_RenderPage(PdfViewHandle h, int page, int widthPx, int heightPx,
+                                int flags, PdfImageView* out, char* err, int errLen);
+PDF_API void PdfView_FreeImage(PdfImageView* view);
+PDF_API int  PdfView_FindText(PdfViewHandle h, const char* query, int page,
+                              int caseSensitive, PdfEditTextHit** outHits, int* outCount,
+                              char* err, int errLen);
+
+// 渲染编辑会话当前工作副本的指定页（不落盘；Electron 编辑态预览用）
+PDF_API int  PdfEdit_RenderPage(PdfEditHandle hEdit, int page, int widthPx, int heightPx,
+                                int flags, PdfImageView* out, char* err, int errLen);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // SC_CHAT_PDF_EDIT_API_H
