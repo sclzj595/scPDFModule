@@ -27,6 +27,9 @@ public:
     // 返回显示方向下的页面框（pt，已含 /Rotate）
     bool boundsPt(QRectF &out, PdfError &err) const;
 
+    // 页面 /Rotate 原始角度（0/90/180/270；读取失败/非 PDF 页返回 0）
+    int rotationDeg() const;
+
 private:
     fz_context *m_ctx = nullptr;
     fz_page *m_page = nullptr;

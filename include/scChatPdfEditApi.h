@@ -21,7 +21,9 @@
 //   - 已实现：Open/Close/GetPageCount/GetPageInfo/IsModified/LastError/
 //             Undo/Redo/CanUndo/CanRedo/SetHistoryLimit/SetPageRotation/
 //             RotatePage/SetMetadata/Save/ExportBuffer/FreeBuffer
-//   - 其余接口已声明并编入桩，统一返回 PDF_EDIT_ERR_UNSUPPORTED（见排期 M2~M7）。
+//   - 其余接口已声明并编入桩，统一返回 PDF_EDIT_ERR_UNSUPPORTED（见排期 M3~M7）。
+//
+//  @author  lzj  2026-12-28（M2 追加 MediaBox 字段与页面操作实现）
 // ============================================================================
 
 #include "scChatPdfApi.h"
@@ -77,6 +79,8 @@ typedef struct {
     double widthPt, heightPt;        // 显示尺寸（含旋转与 CropBox）
     double cropX, cropY;             // CropBox 原点（无 CropBox 时为 0）
     double cropWPt, cropHPt;         // CropBox 尺寸（无 CropBox 时为 0）
+    /// 追加字段 MediaBox  用户空间坐标
+    double mediaX, mediaY, mediaWPt, mediaHPt;
 } PdfEditPageInfo;
 
 // 文本命中（FindText 输出；quads 由 PdfEdit_FreeHits 释放）

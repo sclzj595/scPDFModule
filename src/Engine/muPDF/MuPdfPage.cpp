@@ -2,6 +2,7 @@
 #include "MuPdfErrorMap.h"
 
 #include <mupdf/fitz.h>
+#include <mupdf/pdf.h>
 
 #include <QPointF>
 
@@ -56,6 +57,23 @@ bool MuPdfPage::boundsPt(QRectF &out, PdfError &err) const
 	if (failed) 	return false;
 	out = QRectF(QPointF(r.x0, r.y0), QPointF(r.x1, r.y1));
 	return true;
+}
+
+int MuPdfPage::rotationDeg() const
+{
+	if (!m_ctx || !m_page)  return 0;
+	// pdf_page 是 fz_page 的官方子类（page.h 结构公开，首成员 fz_page super），可直转
+	pdf_page *pp = reinterpret_cast<pdf_page *>(m_page);
+	if (!pp->obj)  return 0;
+	int rot = 0;
+	fz_try(m_ctx) {
+		rot = pdf_dict_get_int(m_ctx, pp->obj, PDF_NAME(Rotate));
+	}
+	fz_catch(m_ctx) {
+		return 0;
+	}
+	rot = ((rot % 360) + 360) % 360;
+	return (rot == 90 || rot == 180 || rot == 270) ? rot : 0;
 }
 
 }  // namespace scpdf

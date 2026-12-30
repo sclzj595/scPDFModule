@@ -7,7 +7,9 @@
 //   - 已实现（M1）：Open/Close/GetPageCount/GetPageInfo/IsModified/LastError/
 //                   Undo/Redo/CanUndo/CanRedo/SetHistoryLimit/SetPageRotation/
 //                   RotatePage/SetMetadata/Save/ExportBuffer/FreeBuffer
-//   - 其余为桩：统一返回 PDF_EDIT_ERR_UNSUPPORTED，随 M2~M7 逐步落地。
+//   - 已实现（M2）：OpenFromMemory/DeletePages/MovePage/InsertBlankPage/InsertPdf/
+//                   ExtractPages/SetCropBox/BeginBatch/EndBatch/CancelBatch
+//   - 其余为桩：统一返回 PDF_EDIT_ERR_UNSUPPORTED，随 M3~M7 逐步落地。
 // ============================================================================
 
 #include "scChatPdfEditApi.h"
@@ -104,8 +106,35 @@ PDF_API int PdfEdit_Open(const char *pdfPath, const char *password,
 PDF_API int PdfEdit_OpenFromMemory(const void *data, int len, const char *password,
                                    PdfEditHandle *outHandle, char *err, int errLen)
 {
+#if SCPDF_HAS_EDIT
+    if (!data || len <= 0 || !outHandle) {
+        setErr(err, errLen, "参数非法");
+        return PDF_EDIT_ERR_INVALID_ARG;
+    }
+    *outHandle = nullptr;
+
+    auto *s = new (std::nothrow) scpdf::PdfEditSession();
+    if (!s) {
+        setErr(err, errLen, "内存不足");
+        return PDF_EDIT_ERR_OOM;
+    }
+
+    // 深拷贝进 QByteArray，宿主调用返回后可立即释放/复写原缓冲
+    const QByteArray bytes(static_cast<const char *>(data), len);
+    QString e;
+    if (!s->openFromMemory(bytes,
+                           password ? QString::fromUtf8(password) : QString(), e)) {
+        setErr(err, errLen, s->lastErrorMessage().toUtf8().constData());
+        const int code = s->lastErrorCode();
+        delete s;
+        return code;
+    }
+    *outHandle = toSession(s);
+    return PDF_EDIT_OK;
+#else
     (void)data; (void)len; (void)password; (void)outHandle;
     return unsupported(err, errLen);
+#endif
 }
 
 PDF_API void PdfEdit_Close(PdfEditHandle h)
@@ -253,20 +282,56 @@ PDF_API int PdfEdit_SetHistoryLimit(PdfEditHandle h, int maxSteps, int maxSnapsh
 
 PDF_API int PdfEdit_BeginBatch(PdfEditHandle h, const char *name)
 {
+#if SCPDF_HAS_EDIT
+    scpdf::PdfEditSession *s = session(h);
+    if (!s) {
+        return PDF_EDIT_ERR_NOT_OPEN;
+    }
+    QString e;
+    if (!s->beginBatch(name, e)) {
+        return s->lastErrorCode();
+    }
+    return PDF_EDIT_OK;
+#else
     (void)h; (void)name;
     return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_EndBatch(PdfEditHandle h)
 {
+#if SCPDF_HAS_EDIT
+    scpdf::PdfEditSession *s = session(h);
+    if (!s) {
+        return PDF_EDIT_ERR_NOT_OPEN;
+    }
+    QString e;
+    if (!s->endBatch(e)) {
+        return s->lastErrorCode();
+    }
+    return PDF_EDIT_OK;
+#else
     (void)h;
     return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_CancelBatch(PdfEditHandle h)
 {
+#if SCPDF_HAS_EDIT
+    scpdf::PdfEditSession *s = session(h);
+    if (!s) {
+        return PDF_EDIT_ERR_NOT_OPEN;
+    }
+    QString e;
+    if (!s->cancelBatch(e)) {
+        return s->lastErrorCode();
+    }
+    return PDF_EDIT_OK;
+#else
     (void)h;
     return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -350,14 +415,38 @@ PDF_API int PdfEdit_SetPasswords(PdfEditHandle h, const char *userPassword,
 
 PDF_API int PdfEdit_DeletePages(PdfEditHandle h, const int *pages, int count)
 {
+#if SCPDF_HAS_EDIT
+    scpdf::PdfEditSession *s = session(h);
+    if (!s) {
+        return PDF_EDIT_ERR_NOT_OPEN;
+    }
+    QString e;
+    if (!s->deletePages(pages, count, e)) {
+        return s->lastErrorCode();
+    }
+    return PDF_EDIT_OK;
+#else
     (void)h; (void)pages; (void)count;
     return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_MovePage(PdfEditHandle h, int from, int to)
 {
+#if SCPDF_HAS_EDIT
+    scpdf::PdfEditSession *s = session(h);
+    if (!s) {
+        return PDF_EDIT_ERR_NOT_OPEN;
+    }
+    QString e;
+    if (!s->movePage(from, to, e)) {
+        return s->lastErrorCode();
+    }
+    return PDF_EDIT_OK;
+#else
     (void)h; (void)from; (void)to;
     return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_RotatePage(PdfEditHandle h, int page, int degrees)
@@ -386,30 +475,84 @@ PDF_API int PdfEdit_SetPageRotation(PdfEditHandle h, int page, int degrees)
 
 PDF_API int PdfEdit_InsertBlankPage(PdfEditHandle h, int at, double widthPt, double heightPt)
 {
+#if SCPDF_HAS_EDIT
+    scpdf::PdfEditSession *s = session(h);
+    if (!s) {
+        return PDF_EDIT_ERR_NOT_OPEN;
+    }
+    QString e;
+    if (!s->insertBlankPage(at, widthPt, heightPt, e)) {
+        return s->lastErrorCode();
+    }
+    return PDF_EDIT_OK;
+#else
     (void)h; (void)at; (void)widthPt; (void)heightPt;
     return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_InsertPdf(PdfEditHandle h, int at, const char *srcPath,
                               const char *srcPassword, const int *pages, int count,
                               char *err, int errLen)
 {
+#if SCPDF_HAS_EDIT
+    scpdf::PdfEditSession *s = session(h);
+    if (!s || !srcPath) {
+        setErr(err, errLen, "参数非法");
+        return PDF_EDIT_ERR_INVALID_ARG;
+    }
+    QString e;
+    if (!s->insertPdf(at, QString::fromUtf8(srcPath),
+                      srcPassword ? QString::fromUtf8(srcPassword) : QString(),
+                      pages, count, e)) {
+        setErr(err, errLen, s->lastErrorMessage().toUtf8().constData());
+        return s->lastErrorCode();
+    }
+    return PDF_EDIT_OK;
+#else
     (void)h; (void)at; (void)srcPath; (void)srcPassword; (void)pages; (void)count;
     return unsupported(err, errLen);
+#endif
 }
 
 PDF_API int PdfEdit_ExtractPages(PdfEditHandle h, const int *pages, int count,
                                  const char *outPath, const PdfEditSaveOptions *opt,
                                  char *err, int errLen)
 {
+#if SCPDF_HAS_EDIT
+    scpdf::PdfEditSession *s = session(h);
+    if (!s || !outPath) {
+        setErr(err, errLen, "参数非法");
+        return PDF_EDIT_ERR_INVALID_ARG;
+    }
+    QString e;
+    if (!s->extractPages(pages, count, QString::fromUtf8(outPath), normalizeOpt(opt), e)) {
+        setErr(err, errLen, s->lastErrorMessage().toUtf8().constData());
+        return s->lastErrorCode();
+    }
+    return PDF_EDIT_OK;
+#else
     (void)h; (void)pages; (void)count; (void)outPath; (void)opt;
     return unsupported(err, errLen);
+#endif
 }
 
 PDF_API int PdfEdit_SetCropBox(PdfEditHandle h, int page, const PdfEditRect *rect)
 {
+#if SCPDF_HAS_EDIT
+    scpdf::PdfEditSession *s = session(h);
+    if (!s) {
+        return PDF_EDIT_ERR_NOT_OPEN;
+    }
+    QString e;
+    if (!s->setCropBox(page, rect, e)) {
+        return s->lastErrorCode();
+    }
+    return PDF_EDIT_OK;
+#else
     (void)h; (void)page; (void)rect;
     return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_SetMetadata(PdfEditHandle h, const char *key, const char *value)
@@ -448,7 +591,14 @@ PDF_API int PdfEdit_FindText(PdfEditHandle h, const char *query, int page,
 
 PDF_API void PdfEdit_FreeHits(PdfEditTextHit *hits, int count)
 {
-    (void)hits; (void)count;
+    // PdfView_FindText / PdfEdit_FindText 统一用 calloc/free 分配（与 FreeBuffer 一致）
+    if (!hits) {
+        return;
+    }
+    for (int i = 0; i < count; ++i) {
+        std::free(hits[i].quads);
+    }
+    std::free(hits);
 }
 
 PDF_API int PdfEdit_GetTextQuadsInRects(PdfEditHandle h, int page,
@@ -677,70 +827,9 @@ PDF_API int PdfEdit_SetProgressCallback(PdfEditHandle hEdit, PdfEditProgressCall
 }
 
 // ---------------------------------------------------------------------------
-// 无窗口视图（M1 后续 + M4）
+// 无窗口视图（PdfView_*）：实现在 PdfModuleViewApi.cpp（Engine 层 IPdfDocument）
+// PdfEdit_RenderPage（编辑态渲染）仍为桩，随 M4 编辑态预览落地。
 // ---------------------------------------------------------------------------
-
-PDF_API int PdfView_Open(const char *pdfPath, const char *password, int engine,
-                         PdfViewHandle *outHandle, char *err, int errLen)
-{
-    (void)pdfPath; (void)password; (void)engine; (void)outHandle;
-    return unsupported(err, errLen);
-}
-
-PDF_API int PdfView_OpenFromMemory(const void *data, int len, const char *password, int engine,
-                                   PdfViewHandle *outHandle, char *err, int errLen)
-{
-    (void)data; (void)len; (void)password; (void)engine; (void)outHandle;
-    return unsupported(err, errLen);
-}
-
-PDF_API void PdfView_Close(PdfViewHandle h)
-{
-    (void)h;
-}
-
-PDF_API int PdfView_GetPageCount(PdfViewHandle h)
-{
-    (void)h;
-    return 0;
-}
-
-PDF_API int PdfView_GetPageInfo(PdfViewHandle h, int page, PdfViewPageInfo *out)
-{
-    (void)h; (void)page; (void)out;
-    return PDF_EDIT_ERR_UNSUPPORTED;
-}
-
-PDF_API void PdfView_SetEngine(PdfViewHandle h, int engine)
-{
-    (void)h; (void)engine;
-}
-
-PDF_API int PdfView_GetEngineName(PdfViewHandle h, char *buf, int bufLen)
-{
-    (void)h; (void)buf; (void)bufLen;
-    return 0;
-}
-
-PDF_API int PdfView_RenderPage(PdfViewHandle h, int page, int widthPx, int heightPx,
-                               int flags, PdfImageView *out, char *err, int errLen)
-{
-    (void)h; (void)page; (void)widthPx; (void)heightPx; (void)flags; (void)out;
-    return unsupported(err, errLen);
-}
-
-PDF_API void PdfView_FreeImage(PdfImageView *view)
-{
-    (void)view;
-}
-
-PDF_API int PdfView_FindText(PdfViewHandle h, const char *query, int page,
-                             int caseSensitive, PdfEditTextHit **outHits, int *outCount,
-                             char *err, int errLen)
-{
-    (void)h; (void)query; (void)page; (void)caseSensitive; (void)outHits; (void)outCount;
-    return unsupported(err, errLen);
-}
 
 PDF_API int PdfEdit_RenderPage(PdfEditHandle hEdit, int page, int widthPx, int heightPx,
                                int flags, PdfImageView *out, char *err, int errLen)

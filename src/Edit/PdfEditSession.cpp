@@ -64,6 +64,7 @@ void PdfEditSession::close()
     closeDoc();
     m_undo.clear();
     m_redo.clear();
+    m_inBatch = false;
     m_modified = false;
     m_baseline = QByteArray();
     m_lastCode = PDF_EDIT_OK;
@@ -207,7 +208,12 @@ bool PdfEditSession::open(const QString &path, const QString &password, QString 
 
     m_baseline = fileData;
     if (!replaceDocFromData(fileData, /*needAuth=*/true, err)) {
+        // close() 会清 lastCode/lastMsg，先保存再恢复，保证桥接层拿到真实错误码
+        const int code = m_lastCode;
+        const QString msg = m_lastMsg;
         close();
+        m_lastCode = code;
+        m_lastMsg = msg;
         return false;
     }
 
@@ -233,6 +239,7 @@ bool PdfEditSession::getPageInfo(int page, PdfEditPageInfo &out, QString &err)
     out.widthPt = 0.0;
     out.heightPt = 0.0;
     out.cropX = out.cropY = out.cropWPt = out.cropHPt = 0.0;
+    out.mediaX = out.mediaY = out.mediaWPt = out.mediaHPt = 0.0;
 
     fz_context *c = m_ctx.get();
 
@@ -256,7 +263,7 @@ bool PdfEditSession::getPageInfo(int page, PdfEditPageInfo &out, QString &err)
         return fail(PDF_EDIT_ERR_INTERNAL, QStringLiteral("读取页面信息失败"), err);
     }
 
-    // /Rotate 与 CropBox
+    // /Rotate、CropBox、MediaBox（MediaBox 为用户空间坐标）
     int failedRot = 0;
     fz_try(c) {
         pdf_obj *po = pdf_lookup_page_obj(c, m_doc, page);
@@ -264,6 +271,14 @@ bool PdfEditSession::getPageInfo(int page, PdfEditPageInfo &out, QString &err)
             int r = pdf_dict_get_inheritable_int(c, po, PDF_NAME(Rotate));
             r = ((r % 360) + 360) % 360;
             out.rotation = (r == 90 || r == 180 || r == 270) ? r : 0;
+
+            const fz_rect media = pdf_dict_get_inheritable_rect(c, po, PDF_NAME(MediaBox));
+            if (media.x0 < media.x1 && media.y0 < media.y1) {
+                out.mediaX = static_cast<double>(media.x0);
+                out.mediaY = static_cast<double>(media.y0);
+                out.mediaWPt = static_cast<double>(media.x1 - media.x0);
+                out.mediaHPt = static_cast<double>(media.y1 - media.y0);
+            }
 
             const fz_rect crop = pdf_dict_get_inheritable_rect(c, po, PDF_NAME(CropBox));
             if (crop.x0 < crop.x1 && crop.y0 < crop.y1) {
@@ -294,6 +309,10 @@ PdfEditSaveOptions PdfEditSession::snapshotOptions() const
 
 bool PdfEditSession::snapshotBeforeMutation(QString &err)
 {
+    // 事务内合并为一步撤销：只在 beginBatch 时压一次起点快照，中间修改不再压栈/清重做
+    if (m_inBatch) {
+        return true;
+    }
     QByteArray snap;
     if (!serializeCurrent(snapshotOptions(), snap, err)) {
         return false;   // serializeCurrent 已写 lastCode/lastMsg
@@ -339,8 +358,8 @@ bool PdfEditSession::setPageRotation(int page, int degrees, QString &err)
     }
 
     if (failed) {
-        // 修改未生效，回退刚压入的快照
-        if (!m_undo.isEmpty()) m_undo.removeLast();
+        // 修改未生效，回退刚压入的快照（事务内不逐操作压栈，由事务统一回滚）
+        if (!m_inBatch && !m_undo.isEmpty()) m_undo.removeLast();
         return fail(PDF_EDIT_ERR_INTERNAL,
                     QStringLiteral("写入页旋转失败（page=%1）").arg(page), err);
     }
@@ -389,7 +408,7 @@ bool PdfEditSession::setMetadata(const QString &key, const QString &value, QStri
     }
 
     if (failed) {
-        if (!m_undo.isEmpty()) m_undo.removeLast();
+        if (!m_inBatch && !m_undo.isEmpty()) m_undo.removeLast();
         return fail(PDF_EDIT_ERR_INTERNAL, QStringLiteral("写入元数据失败"), err);
     }
     m_modified = true;
@@ -409,6 +428,10 @@ bool PdfEditSession::serializeCurrent(const PdfEditSaveOptions &opt, QByteArray 
 
 bool PdfEditSession::saveToFile(const QString &path, const PdfEditSaveOptions &opt, QString &err)
 {
+    // 事务进行中禁止保存：Save 会清空撤销栈，与未提交事务冲突
+    if (m_inBatch) {
+        return fail(PDF_EDIT_ERR_BUSY, QStringLiteral("事务进行中，请先 EndBatch 或 CancelBatch"), err);
+    }
     QByteArray data;
     if (!serializeCurrent(opt, data, err)) {
         return false;
@@ -429,6 +452,10 @@ bool PdfEditSession::undo()
     QString err;
     if (!valid()) {
         fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+        return false;
+    }
+    if (m_inBatch) {
+        fail(PDF_EDIT_ERR_BUSY, QStringLiteral("事务进行中，不能撤销"), err);
         return false;
     }
     if (m_undo.isEmpty()) {
@@ -463,6 +490,10 @@ bool PdfEditSession::redo()
         fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
         return false;
     }
+    if (m_inBatch) {
+        fail(PDF_EDIT_ERR_BUSY, QStringLiteral("事务进行中，不能重做"), err);
+        return false;
+    }
     if (m_redo.isEmpty()) {
         fail(PDF_EDIT_ERR_STATE, QStringLiteral("没有可重做的操作"), err);
         return false;
@@ -483,6 +514,118 @@ bool PdfEditSession::redo()
         return false;
     }
     m_modified = true;
+    return true;
+}
+
+bool PdfEditSession::openFromMemory(const QByteArray &data, const QString &password, QString &err)
+{
+    close();
+    m_password = password;
+    m_lastCode = PDF_EDIT_OK;
+    m_lastMsg.clear();
+
+    if (!m_ctx.valid()) {
+        return fail(PDF_EDIT_ERR_OOM, QStringLiteral("fz_new_context 失败"), err);
+    }
+    if (data.isEmpty()) {
+        return fail(PDF_EDIT_ERR_IO, QStringLiteral("内存数据为空"), err);
+    }
+
+    // 基线保留原始字节；replaceDocFromData 把 data 赋给 m_currentData，fz_open_memory 引用的缓冲保持存活
+    m_baseline = data;
+    if (!replaceDocFromData(data, /*needAuth=*/true, err)) {
+        const int code = m_lastCode;
+        const QString msg = m_lastMsg;
+        close();
+        m_lastCode = code;
+        m_lastMsg = msg;
+        return false;
+    }
+
+    m_undo.clear();
+    m_redo.clear();
+    m_inBatch = false;
+    m_modified = false;
+    return true;
+}
+
+bool PdfEditSession::beginBatch(const char *name, QString &err)
+{
+    if (!valid()) {
+        return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+    }
+    if (m_inBatch) {
+        return fail(PDF_EDIT_ERR_STATE, QStringLiteral("已有进行中的事务"), err);
+    }
+
+    // 事务开始：压一份起点快照；事务内的修改由 snapshotBeforeMutation 守卫合并为一步撤销
+    if (!snapshotBeforeMutation(err)) {
+        return false;
+    }
+    m_inBatch = true;
+    (void)name;     // 事务名预留：当前只由调用方自标识，不入库
+    return true;
+}
+
+bool PdfEditSession::endBatch(QString &err)
+{
+    if (!valid()) {
+        return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+    }
+    if (!m_inBatch) {
+        return fail(PDF_EDIT_ERR_STATE, QStringLiteral("没有进行中的事务"), err);
+    }
+    m_inBatch = false;
+    return true;
+}
+
+bool PdfEditSession::cancelBatch(QString &err)
+{
+    if (!valid()) {
+        return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+    }
+    if (!m_inBatch) {
+        return fail(PDF_EDIT_ERR_STATE, QStringLiteral("没有进行中的事务"), err);
+    }
+    m_inBatch = false;
+
+    // 弹出事务起点快照并重载，等价于回滚到 BeginBatch 之前
+    if (m_undo.isEmpty()) {
+        return fail(PDF_EDIT_ERR_STATE, QStringLiteral("事务快照缺失"), err);
+    }
+    const QByteArray target = m_undo.takeLast();
+    m_redo.clear();
+    if (!replaceDocFromData(target, /*needAuth=*/false, err)) {
+        return false;
+    }
+    m_modified = !m_undo.isEmpty();
+    return true;
+}
+
+bool PdfEditSession::refreshPageCount()
+{
+    if (!m_doc) {
+        m_lastCode = PDF_EDIT_ERR_NOT_OPEN;
+        m_lastMsg = QStringLiteral("会话未打开");
+        return false;
+    }
+
+    fz_context *c = m_ctx.get();
+    int pages = 0;
+    int failed = 0;
+    fz_var(pages);
+    fz_try(c) {
+        pages = pdf_count_pages(c, m_doc);
+    }
+    fz_catch(c) {
+        failed = 1;
+    }
+    if (failed || pages < 1) {
+        m_lastCode = PDF_EDIT_ERR_INTERNAL;
+        m_lastMsg = QStringLiteral("重新读取页数失败");
+        return false;
+    }
+    m_pageCount = pages;
     return true;
 }
 

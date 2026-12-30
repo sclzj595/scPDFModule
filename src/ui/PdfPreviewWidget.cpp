@@ -6,6 +6,7 @@
 #include <QFrame>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPalette>
 #include <QPen>
 #include <QScrollArea>
@@ -31,6 +32,13 @@ constexpr int    kMaxCachedPages = 8;                  // 页面位图缓存上�
 constexpr qint64 kMaxCacheBytes = 96LL * 1024 * 1024;  // 页面位图缓存上限（字节）
 constexpr int    kPrerenderDelayMs = 120;              // 滚动停止后预渲染相邻页的防抖
 constexpr int    kResizeFitDelayMs = 80;               // viewport 尺寸变化后重算适应缩放的防抖
+
+// 页面卡片视觉（与 Electron 壳 .page-frame 同规格，源 shared/theme/tokens.json）
+constexpr double kCardRadius = 12.0;                   // card 圆角
+constexpr double kCardBorderW = 1.0;                   // 常规页边框宽
+constexpr double kCurrentBorderW = 2.0;                // 当前页描边宽（Electron 1.5px @dpr 取 2）
+inline QColor currentPageStroke() { return QColor(0x4F, 0x46, 0xE5); }   // indigo 主色
+inline QColor cardBorderColor()   { return QColor(0, 0, 0, 36); }        // 常规页 1px 灰边
 
 inline QPoint mouseGlobalPos(const QMouseEvent *e)
 {
@@ -84,27 +92,43 @@ protected:
 
         QPainter painter(this);
         painter.fillRect(clip, m_owner->m_canvasColor);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+        // 页面卡片：圆角裁剪位图 + 边框；当前页 indigo 描边（与 Electron 壳同视觉）
+        const auto drawCard = [&](int pageIndex, const QRectF &pr) {
+            const QImage img = images.value(pageIndex);
+            const bool current = (pageIndex == m_owner->m_currentPage);
+
+            QPainterPath card;
+            card.addRoundedRect(pr, kCardRadius, kCardRadius);
+            painter.save();
+            painter.setClipPath(card);
+            if (!img.isNull()) painter.drawImage(pr, img);
+            else painter.fillRect(pr, Qt::white);
+            painter.restore();
+
+            // 边框路径向内收半个笔宽，避免描边溢出页面矩形
+            const double inset = (current ? kCurrentBorderW : kCardBorderW) / 2.0 + 0.5;
+            QPainterPath stroke;
+            stroke.addRoundedRect(pr.adjusted(inset, inset, -inset, -inset), kCardRadius, kCardRadius);
+            QPen pen(current ? currentPageStroke() : cardBorderColor());
+            pen.setWidthF(current ? kCurrentBorderW : kCardBorderW);
+            pen.setCosmetic(false);
+            painter.setPen(pen);
+            painter.setBrush(Qt::NoBrush);
+            painter.drawPath(stroke);
+        };
 
         if (single) {
             if (!m_owner->m_pageRects.isEmpty()) {
-                const QRectF pr = m_owner->m_pageRects.at(0);
-                const QImage img = images.value(m_owner->m_currentPage);
-                if (!img.isNull()) painter.drawImage(pr, img);
-                else painter.fillRect(pr, Qt::white);
+                drawCard(m_owner->m_currentPage, m_owner->m_pageRects.at(0));
             }
             return;
         }
 
         for (int i : pages) {
-            const QRectF pr = m_owner->m_pageRects.at(i);
-            const QImage img = images.value(i);
-            if (!img.isNull()) {
-                painter.drawImage(pr, img);
-            } else {
-                painter.fillRect(pr, Qt::white);
-                painter.setPen(QPen(QColor(0, 0, 0, 40), 1.0));
-                painter.drawRect(pr.adjusted(0.5, 0.5, -0.5, -0.5));
-            }
+            drawCard(i, m_owner->m_pageRects.at(i));
         }
     }
 
@@ -617,6 +641,7 @@ void PdfPreviewWidget::updateCurrentPageFromScroll()
     if (best != m_currentPage) {
         m_currentPage = best;
         notifyPageChanged();
+        if (m_canvas) m_canvas->update();   // 当前页描边随滚动移动
     }
 }
 

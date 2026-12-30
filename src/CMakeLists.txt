@@ -2,11 +2,15 @@
 # 引擎、日志、预览控件、HTML 导出都收在这里；DLL 和独立 viewer 共用
 set(SCPDF_CORE_SOURCES
   ui/PdfPreviewWidget.cpp
+  ui/edit/PdfEditOverlay.cpp          # M6：编辑工具 overlay（占位，待实现）
+  ui/edit/PdfEditToolController.cpp   # M6：工具状态机（占位，待实现）
   export/Html2PdfExporter.cpp
 )
 
 set(SCPDF_CORE_HEADERS
   ui/PdfPreviewWidget.h
+  ui/edit/PdfEditOverlay.h            # M6 占位头
+  ui/edit/PdfEditToolController.h     # M6 占位头
   export/Html2PdfExporter.h
   PrivateExport.h
 )
@@ -23,6 +27,7 @@ target_include_directories(scpdf_core
     ${CMAKE_CURRENT_SOURCE_DIR}/Engine   # IPdfDocument.h / PdfEngineTypes.h / PdfEngineFactory.h
     ${CMAKE_CURRENT_SOURCE_DIR}/Render   # PdfRenderLimits.h / PdfRenderService.h 等
     ${CMAKE_CURRENT_SOURCE_DIR}/ui       # PdfPreviewWidget.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/ui/edit  # PdfEditOverlay.h / PdfEditToolController.h（短名 include）
     ${CMAKE_CURRENT_SOURCE_DIR}/export   # Html2PdfExporter.h
     ${CMAKE_CURRENT_SOURCE_DIR}/Logger   # LoggerAdapter.h（DLL 侧 PdfModuleApi.cpp 也能直接用短名）
 )
@@ -69,6 +74,14 @@ else()
   target_compile_definitions(scpdf_core PUBLIC SCPDF_HAS_EDIT=0)
 endif()
 
+# v3 无窗口视图层（PdfView_*）：PdfViewSession 挂入 scpdf_core
+# [TEMP-DISABLED 渲染修复验证期间排除：View 为 M2 半成品（PdfPageInfo 未定义），验证后恢复]
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.enable_view")
+  add_subdirectory(View)
+else()
+  message(STATUS "View/ 临时排除（M2 半成品），建 .enable_view 文件可恢复")
+endif()
+
 
 # ------------------------------------------------------------------ C API 动态库 scChatPdf
 if(SC_PDF_BUILD_DLL)
@@ -78,6 +91,7 @@ if(SC_PDF_BUILD_DLL)
   )
   if(SC_PDF_ENABLE_EDIT)
     list(APPEND SC_PDF_DLL_SOURCES api/PdfModuleEditApi.cpp)
+    list(APPEND SC_PDF_DLL_SOURCES api/PdfModuleViewApi.cpp)
   endif()
   set(SC_PDF_DLL_HEADERS
     api/PdfModuleCore.h

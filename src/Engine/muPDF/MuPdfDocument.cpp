@@ -67,6 +67,13 @@ fz_matrix pageToBand(const QRectF& bounds, int targetW, int targetH, int bandTop
     return m;
 }
 
+// ============================================================================
+// 修复：MSVC 宿主不能直接引用 MinGW libmupdf.dll 导出的 FZ_DATA 常量（fz_identity 等）。
+// MinGW 数据导出与 MSVC dllimport 读取不兼容，实测读到垃圾浮点（build/_abi_test 判别测试），
+// 导致 fz_run_page 用垃圾矩阵渲染"成功"但内容全白。用宿主本地常量替代，语义相同。
+// ============================================================================
+constexpr fz_matrix kUnitMatrix = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+
 } // namespace
 
 struct MuPdfDocument::Impl {
@@ -374,8 +381,8 @@ bool MuPdfDocument::render(const PdfRenderSpec &spec, PdfRenderResult &out, PdfE
             const fz_matrix ctm = pageToBand(bounds, w, h, top);
             dev = fz_new_draw_device(ctx, ctm, pix);
 
-            if (spec.annotations)  	fz_run_page(ctx, page.get(), dev, fz_identity, nullptr);
-            else                 	fz_run_page_contents(ctx, page.get(), dev, fz_identity, nullptr);
+            if (spec.annotations)  	fz_run_page(ctx, page.get(), dev, kUnitMatrix, nullptr);
+            else                 	fz_run_page_contents(ctx, page.get(), dev, kUnitMatrix, nullptr);
             fz_close_device(ctx, dev);
         }
         fz_always(ctx) {
@@ -455,6 +462,18 @@ bool MuPdfDocument::extractText(int page, QString &text, PdfError &err)
 	fz_drop_stext_page(ctx, stext);
 	text = out;
 	return true;
+}
+
+int MuPdfDocument::pageRotation(int page) const
+{
+#ifdef QT_DEBUG
+	Q_ASSERT(d->ownerThread == QThread::currentThread());
+#endif
+	if (!d->doc || page < 0 || page >= pageCount())  return 0;
+	PdfError ignored;
+	MuPdfPage p = d->loadPage(page, ignored);
+	if (!p.valid())  return 0;
+	return p.rotationDeg();
 }
 
 bool MuPdfDocument::search(const QString &query, bool caseSensitive, QVector<PdfSearchHit> &hits, PdfError &err)

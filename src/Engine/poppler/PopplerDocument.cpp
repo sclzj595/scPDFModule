@@ -242,6 +242,29 @@ bool PopplerDocument::pageSize(int page, QSizeF &sizePt, PdfError &err) const
 	return true;
 }
 
+int PopplerDocument::pageRotation(int page) const
+{
+#ifdef QT_DEBUG
+	Q_ASSERT(d->ownerThread == QThread::currentThread());
+#endif
+	if (!d->doc || page < 0 || page >= d->pageCount)  return 0;
+	PdfError ignored;
+	std::unique_ptr<Poppler::Page> p;
+	if (!popplerGuard("page-rotation", PdfErrorCode::Corrupt, ignored, [&] { p = adoptPopplerPage(d->doc->page(page)); }))
+		return 0;
+	if (!p)  return 0;
+	int deg = 0;
+	popplerGuard("page-rotation", PdfErrorCode::Internal, ignored, [&] {
+		switch (p->orientation()) {
+		case Poppler::Page::Landscape:   deg = 90;  break;
+		case Poppler::Page::UpsideDown:  deg = 180; break;
+		case Poppler::Page::Seascape:    deg = 270; break;
+		default:                         deg = 0;   break;
+		}
+	});
+	return deg;
+}
+
 bool PopplerDocument::render(const PdfRenderSpec &spec, PdfRenderResult &out, PdfError &err)
 {
 #ifdef QT_DEBUG

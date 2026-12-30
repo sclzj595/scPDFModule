@@ -49,6 +49,28 @@ public:
     // key: title/author/subject/keywords/creator/producer；value 空 = 删除
     bool setMetadata(const QString &key, const QString &value, QString &err);
 
+    // M2 页面操作
+    // 文档操作（M2，实现在 PdfEditPageOps.cpp）  pages 按任意顺序传入，内部规范化（升序、去重、越界报错）
+    bool deletePages(const int* pages, int count, QString &err);
+    bool movePage(int from, int to, QString &err);
+    bool insertBlankPage(int at, double widthPt, double heightPt, QString &err);
+    // 打开源PDF   跟工作副本不是一个 graft 页面对象后插入；pages=NULL/count=0 表示全部页
+    bool insertPdf(int at, const QString &srcPath, const QString &srcPassword, const int* pages, int count, QString &err);
+    // 提取 不修改 工作副本 new 新tmp doc  graft 序列化  原子写入进outPath
+    bool extractPages(const int* pages, int count, const QString &outPath, const PdfEditSaveOptions &opt, QString &err);
+    // rect -> 显示pt  左上的原点  定位  nullptr 就是重置 CropBox
+    bool setCropBox(int page, const PdfEditRect* rect, QString &err);
+
+    // memory里面去打开 M1 收尾的 
+    // data 从 brige  deep  copy  （fz_open_memory  挂引用  这层buffer）
+    bool openFromMemory(const QByteArray &data, const QString &password, QString &err);
+
+    // 事务
+    // 压一次  参考mysql 事务  失败就回滚  成功就清空redo
+    bool beginBatch(const char* name, QString &err);
+    bool endBatch(QString &err);
+    bool cancelBatch(QString &err);     // 弹出事务前快照  重置  = 回滚
+
     // ---- 撤销 / 重做（快照法）----
     bool undo();
     bool redo();
@@ -73,6 +95,9 @@ private:
     void closeDoc();
     bool fail(int code, const QString &msg, QString &err);
 
+    // 结构变更之后  重读页树
+    bool refreshPageCount();
+
     MuPdfContext m_ctx;
     pdf_document *m_doc = nullptr;
     fz_stream *m_stream = nullptr;      // 文档另持有的流引用，析构时最后释放
@@ -82,6 +107,8 @@ private:
     QList<QByteArray> m_undo;
     QList<QByteArray> m_redo;
     int m_maxSteps = 20;
+
+    bool m_inBatch = false;
 
     int m_pageCount = 0;
     bool m_modified = false;
