@@ -116,7 +116,7 @@ int  PdfEdit_RenderPage(PdfEditHandle hEdit, int page,
 - **引擎名**：`PdfView_GetEngineName` 返回 `IPdfDocument::info().engineName` 的 UTF-8 文本（截断至 `bufLen - 1` 并补 `\0`，返回写入字节数）；空句柄/空缓冲返回 0。
 - **引擎切换**：`PdfView_SetEngine` 调 `PdfViewSession::setEngine` 热切换引擎并重开当前文档（失败保留旧文档与原引擎）；`engine` 取值 0 Auto / 1 Poppler / 2 MuPDF，`PdfView_Open` / `PdfView_OpenFromMemory` 对越界值返回 `PDF_EDIT_ERR_INVALID_ARG`。
 - **查找**：`PdfView_FindText` 走 `PdfViewSession::findText` → `IPdfDocument::search()`，命中 quad 从"未旋转 top-left pt"按页 `/Rotate` 换算到显示坐标；`caseSensitive` 遇到引擎返回 `Unsupported` 时按 0 命中返回 `PDF_EDIT_OK`；空 query/空输出指针返回 `PDF_EDIT_ERR_INVALID_ARG`，页码越界返回 `PDF_EDIT_ERR_INVALID_ARG`。
-- **错误码映射**：`PasswordRequired → PASSWORD`、`BadPassword → BAD_PASSWORD`、`OpenFailed/Corrupt → CORRUPT`、`Unsupported → UNSUPPORTED`、`RenderFailed → INTERNAL`、`OutOfMemory → OOM`、`Cancelled → CANCELLED`（前缀均为 `PDF_EDIT_ERR_`）；空句柄统一返回 `PDF_EDIT_ERR_NOT_OPEN`（`GetEngineName` 返回 0，`SetEngine`/`Close`/`FreeImage` 空句柄安全无操作）。
+- **错误码映射**：`PasswordRequired → PASSWORD`、`BadPassword → BAD_PASSWORD`、`OpenFailed → IO`、`Corrupt → CORRUPT`、`Unsupported → UNSUPPORTED`、`RenderFailed → INTERNAL`、`OutOfMemory → OOM`、`Cancelled → CANCELLED`（前缀均为 `PDF_EDIT_ERR_`）；空句柄统一返回 `PDF_EDIT_ERR_NOT_OPEN`（`GetEngineName` 返回 0，`SetEngine`/`Close`/`FreeImage` 空句柄安全无操作）。MuPDF 的 `FZ_ERROR_SYSTEM` 在 `open-file` 阶段保留 `OpenFailed`（缺失/无权限返回 IO），`FZ_ERROR_FORMAT` 归为 `Corrupt`。
 
 ### 2.1 Electron（Vue3）前端职责
 
@@ -164,9 +164,10 @@ class PdfEdit {
 }
 ```
 
-- 插件用 N-API 标准 ABI（`napi_async_work`/ThreadSafeFunction 或 worker 池），JS 侧全部异步，禁止在 Electron 主进程同步阻塞调用。
-- 缓冲区由插件分配并以 `Buffer` 暴露，JS 侧释放/GC finalizer 调 `PdfView_FreeImage`；渲染帧可走 Electron IPC transferable/shared memory 传给 renderer。
-- 错误码映射为 JS Error（带 `code` 与 UTF-8 message）；回调在 Node 事件循环线程派发，渲染层通过 IPC 转发。
+- 插件用 N-API 标准 ABI（当前 M3 原型为直接同步调用，不依赖 Node 内部 ABI；长任务 `napi_async_work`/取消/进度与完整 TS 文档在 M7 最终版补齐）。
+- M3 实际实现：`sdk/electron/addon/scpdf_addon.cpp`（raw N-API，`NAPI_VERSION=8`）按会话 id 管理 View/Edit 句柄，JS API 与插件页码统一 **0-based**（插件内部对 `PdfView_*` 做 ±1），失败抛 `ScPdfError` 且带 `code`；`viewRenderPage` 返回紧凑 `Buffer`（RGBA8888，`stride=width*4`），`PdfEdit.renderPage` 暂以 `ExportBuffer → OpenViewFromMemory → RenderPage → close` 模拟工作副本渲染（C API `PdfEdit_RenderPage` 仍为桩，M6 落地）。
+- 线程约定：底层调用同步，Electron 宿主必须在 `utilityProcess`/`worker_threads` 中调用 `@scpdf/pdf-core`，通过 IPC/MessagePort 将 RGBA Buffer 传给 renderer；禁止在 Electron 主进程或 renderer 直接执行大文件渲染/保存。
+- 加载与运行时：`sdk/electron/js/index.js` 依次查找 `SCPDF_ADDON_PATH`、`<sdk>/addon/scpdf_addon.node`、js 同目录，并把 `SCPDF_BIN_DIR`/`<sdk>/bin`/插件目录加入 `PATH`；SDK 内已带 `scChatPdf_qt65.dll` 与 Qt6/MuPDF/Poppler 运行时 DLL、`share/poppler`、`scChatPdf.ini`，宿主无需安装 Qt。
 
 ---
 
@@ -179,7 +180,7 @@ class PdfEdit {
 | 手势/overlay | DLL 内置工具模式 overlay | 宿主实现 | Vue3 前端 overlay |
 | 编辑内核 | `PdfEdit_*` | `PdfEdit_*` | `PdfEdit_*`（经 addon） |
 | 保存/加密/压缩/脱敏/表单 | `PdfEdit_*` | `PdfEdit_*` | `PdfEdit_*` |
-| 交付 SDK | `scChatPdf-sdk-<qt>-<toolchain>` | 同左 | `scpdf-electron/`（MSVC x64） |
+| 交付 SDK | `scChatPdf-sdk-<qt>-<toolchain>` | 同左 | `scpdf-sdk-electron-win-x64/`（MSVC x64） |
 
 > 注：`PdfEdit_RenderPage` 目前仍为桩（返回 `PDF_EDIT_ERR_UNSUPPORTED`，随 M6 工作副本渲染落地）；`PdfView_*` 已全量可用（含 `OpenFromMemory`、`FindText`）。
 
@@ -190,25 +191,67 @@ class PdfEdit {
 
 ---
 
-## 5. SDK 目录规划（多宿主）
+## 5. SDK 目录规划与生成状态（多宿主）
 
-以下为**本仓库构建产出的 SDK 目录**（`dist/` 不入库；`SC_PDF_SDK_DIR` 可改到仓库外；新项目独立仓库自行拷贝或引用该目录）：
+以下为**本仓库构建产出的 SDK 目录**（`dist/` 不入库；`SC_PDF_SDK_DIR` 可改到仓库外；新项目独立仓库自行拷贝或引用该目录）。
+2026-12-30 起 `SC_PDF_BUILD_SDK` 默认 ON；Qt SDK 由 `src/CMakeLists.txt` 的 POST_BUILD（`cmake/package_sdk.cmake`）生成，
+Electron SDK 由 `SC_PDF_BUILD_ELECTRON_ADDON=ON` 触发 `sdk/electron` + `cmake/package_electron_sdk.cmake` 打包：
 
 ```
 dist/
 ├─ scChatPdf-sdk-qt65-mingw/        Qt + MinGW 宿主
-├─ scChatPdf-sdk-qt65-msvc/         Qt + MSVC 宿主
+├─ scChatPdf-sdk-qt65-msvc/         Qt + MSVC 宿主（另有 qt515-mingw / qt515-msvc）
 │  ├─ include/（v2 + v3 头）
-│  ├─ lib/（导入库）
-│  └─ bin/（DLL + 运行时 DLL + share/poppler + scChatPdf.ini）
+│  ├─ lib/（libscChatPdf_qt65.dll.a 或 scChatPdf_qt65.lib）
+│  ├─ bin/（scChatPdf_qt65.dll + 全部运行时 DLL + share/poppler + scChatPdf.ini）
+│  ├─ scChatPdfConfig.cmake        可重定位配置包：imported target scChatPdf::scChatPdf
+│  └─ scChatPdfConfigVersion.cmake
 └─ scpdf-sdk-electron-win-x64/      Electron 宿主（基于 qt65-msvc 构建）
    ├─ include/                      C 头文件（给自行封装用）
    ├─ lib/                          scChatPdf_qt65.lib
    ├─ bin/                          运行时 DLL + share/poppler + scChatPdf.ini
    ├─ addon/scpdf_addon.node        N-API 插件
-   └─ js/                           @scpdf/pdf-core（index.js / index.d.ts）
-      └─ examples/vue3-viewer/      最小 Vue3 渲染 + overlay 示例（仅供接入参考，产品 UI 在新项目独立仓库）
+   ├─ js/                           @scpdf/pdf-core（index.js / index.d.ts / package.json）
+   │  └─ examples/vue3-viewer/      最小 Vue3 + utilityProcess 示例（main/preload/worker/renderer）
+   ├─ scChatPdfConfig.cmake / scChatPdfConfigVersion.cmake
+   └─ README.md（由 sdk/electron/README.md 拷入）
 ```
+
+### 5.1 Qt 独立宿主 CMake 示例（已用临时独立工程验证）
+
+```cmake
+find_package(scChatPdf CONFIG REQUIRED)  # 指定 scChatPdf_DIR=<sdk> 或拷到 third_party 后加 HINTS
+add_executable(NewApp main.cpp)
+target_link_libraries(NewApp PRIVATE scChatPdf::scChatPdf)
+set_target_properties(NewApp PROPERTIES
+  BUILD_RPATH "${scChatPdf_BIN_DIR}")  # Windows 宿主可改用 POST_BUILD 拷 DLL 或 PATH 指向 bin
+```
+
+配置包变量：`scChatPdf_VERSION`（1.1.0）、`scChatPdf_INCLUDE_DIR`、`scChatPdf_BIN_DIR`、`scChatPdf_LIBRARY`、`scChatPdf_DLL`、
+`scChatPdf_QT_SUFFIX`（qt65/qt515）、`scChatPdf_TOOLCHAIN`（mingw/msvc）；imported target 自动附带 MSVC `/utf-8`
+（公开头含 UTF-8 中文注释）。宿主还需保证运行时能加载 `bin/` 下 `scChatPdf_qtXX.dll` 与 Qt/MuPDF/Poppler DLL（复制或加入 PATH）。
+
+### 5.2 Electron 独立宿主接入（已用 `tests/smoke_electron_sdk.cjs` 验证）
+
+```cmake
+# 重新生成 Electron SDK（需 vcvars64 + Node 头/库）：
+cmake -S . -B build/qt65-msvc -DSC_PDF_BUILD_SDK=ON -DSC_PDF_BUILD_ELECTRON_ADDON=ON
+cmake --build build/qt65-msvc --target scpdf_addon
+```
+
+```js
+// utilityProcess worker 内
+const pdf = require('<sdk>/js');
+const view = await pdf.openView('D:/docs/demo.pdf', '', 0);
+const img = await view.renderPage(0, 800, 1100, 3); // RGBA8888 Buffer
+view.close();
+const edit = await pdf.openEdit('D:/docs/demo.pdf');
+await edit.rotatePage(0, 90);
+await edit.save('D:/docs/out.pdf');
+edit.close();
+```
+
+完整 API/错误码/线程与路径解析见 [sdk/electron/README.md](../sdk/electron/README.md)。
 
 ---
 

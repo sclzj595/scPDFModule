@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>scPdf Vue3 最小示例（M3 原型）</title>
+  <style>
+    html, body { height: 100%; margin: 0; font-family: "Microsoft YaHei", system-ui, sans-serif; background: #2b2d31; color: #e8e8e8; }
+    #app { display: flex; flex-direction: column; height: 100%; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 12px; background: #1f2125; border-bottom: 1px solid #111; }
+    button { padding: 5px 12px; border: 1px solid #555; border-radius: 4px; background: #3a3d44; color: #eee; cursor: pointer; }
+    button:disabled { opacity: .45; cursor: default; }
+    .status { margin-left: auto; font-size: 13px; color: #b9c0cc; }
+    .stage { flex: 1; overflow: auto; display: flex; justify-content: center; align-items: flex-start; padding: 18px; }
+    canvas { background: #fff; box-shadow: 0 4px 18px rgba(0,0,0,.45); max-width: 100%; height: auto; }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div class="toolbar">
+      <button @click="openFile" :disabled="busy">打开 PDF</button>
+      <button @click="prevPage" :disabled="!pageCount || page <= 0">上一页</button>
+      <span>{{ pageCount ? (page + 1) + ' / ' + pageCount : '未打开' }}</span>
+      <button @click="nextPage" :disabled="!pageCount || page >= pageCount - 1">下一页</button>
+      <button @click="rotate" :disabled="!editable || busy">旋转 90°</button>
+      <button @click="removePage" :disabled="!editable || busy || pageCount <= 1">删除当前页</button>
+      <button @click="insertBlank" :disabled="!editable || busy">当前页后插空白页</button>
+      <button @click="undo" :disabled="!editable || busy || !canUndo">撤销</button>
+      <button @click="redo" :disabled="!editable || busy || !canRedo">重做</button>
+      <button @click="saveAs" :disabled="!editable || busy">另存为…</button>
+      <span class="status">{{ status }}</span>
+    </div>
+    <div class="stage">
+      <canvas ref="canvas" v-show="pageCount > 0"></canvas>
+    </div>
+  </div>
+  <script src="../node_modules/vue/dist/vue.global.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

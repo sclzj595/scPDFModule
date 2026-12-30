@@ -1,6 +1,15 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(scChatPdf VERSION 1.0.0 LANGUAGES CXX)
+project(scChatPdf VERSION 1.1.0 LANGUAGES CXX)
+
+# 工具链后缀：SDK 目录名与产物区分（qt65-mingw / qt65-msvc）
+if(MSVC)
+  set(SC_PDF_TOOLCHAIN_SUFFIX "msvc")
+elseif(MINGW)
+  set(SC_PDF_TOOLCHAIN_SUFFIX "mingw")
+else()
+  string(TOLOWER "${CMAKE_CXX_COMPILER_ID}" SC_PDF_TOOLCHAIN_SUFFIX)
+endif()
 
 # 一次配置产出一套。qt514 / qt515 / qt65 用三个独立 build 目录，
 # 产物名从 Qt 版本推导，不在这里写死。
@@ -70,8 +79,12 @@ option(SC_PDF_DEPLOY_QT    "对 scChatPdfViewer 执行 windeployqt" OFF)
 
 # —— v3 编辑 API（docs/EDIT_V3_PLAN.md）——
 option(SC_PDF_ENABLE_EDIT "构建 v3 编辑 API（PdfEdit_*/PdfView_*；MuPDF 缺失时编为桩，统一返回 UNSUPPORTED）" ON)
-option(SC_PDF_BUILD_SDK   "构建后同步 SDK 目录（include/lib/bin，供独立宿主项目消费，不入库）" OFF)
-set(SC_PDF_SDK_DIR "" CACHE PATH "SDK 输出目录；留空时用 <build>/../dist/scChatPdf-sdk-<qtSuffix>")
+option(SC_PDF_BUILD_SDK   "构建后生成 SDK 目录（include/lib/bin + scChatPdfConfig.cmake，供独立宿主项目消费，不入库）" ON)
+set(SC_PDF_SDK_DIR "" CACHE PATH "SDK 输出目录；留空时用 <repo>/dist/scChatPdf-sdk-<qtSuffix>-<toolchain>")
+option(SC_PDF_BUILD_ELECTRON_ADDON "构建 Electron N-API 插件并打包 Electron SDK（仅 Windows MSVC + Qt6）" OFF)
+set(SC_PDF_NODE_INCLUDE_DIR "" CACHE PATH "Node 头文件目录（含 node_api.h）；留空自动探测 node-gyp 缓存")
+set(SC_PDF_NODE_LIB "" CACHE FILEPATH "Node 导入库 node.lib；留空自动探测 node-gyp 缓存")
+set(SC_PDF_ELECTRON_SDK_DIR "" CACHE PATH "Electron SDK 输出目录；留空时用 <repo>/dist/scpdf-sdk-electron-win-x64")
 
 
 # ------------------------------------------------------------------ Qt
@@ -123,7 +136,10 @@ set(_qt_cmake_dir "${Qt${SC_PDF_QT_MAJOR}_DIR}")
 
 # SDK 目录默认值（SC_PDF_BUILD_SDK=ON 且未显式指定时）
 if(SC_PDF_BUILD_SDK AND NOT SC_PDF_SDK_DIR)
-  set(SC_PDF_SDK_DIR "${CMAKE_BINARY_DIR}/../dist/scChatPdf-sdk-${SC_PDF_QT_SUFFIX}")
+  set(SC_PDF_SDK_DIR "${PROJECT_SOURCE_DIR}/dist/scChatPdf-sdk-${SC_PDF_QT_SUFFIX}-${SC_PDF_TOOLCHAIN_SUFFIX}")
+endif()
+if(SC_PDF_BUILD_ELECTRON_ADDON AND NOT SC_PDF_ELECTRON_SDK_DIR)
+  set(SC_PDF_ELECTRON_SDK_DIR "${PROJECT_SOURCE_DIR}/dist/scpdf-sdk-electron-win-x64")
 endif()
 
 # spdlog 的异步线程池用 std::thread；Linux/MinGW 需要 -pthread
@@ -510,6 +526,11 @@ if(SC_PDF_BUILD_VIEWER)
   else()
     message(WARNING "app/main.cpp 不存在，跳过 scChatPdfViewer（SC_PDF_BUILD_VIEWER=OFF 可关闭该提示）")
   endif()
+endif()
+
+# Electron N-API 插件（M3 原型，仅 Windows MSVC + Qt6）
+if(SC_PDF_BUILD_ELECTRON_ADDON)
+  add_subdirectory(sdk/electron)
 endif()
 
 # LTO 对所有产物统一生效

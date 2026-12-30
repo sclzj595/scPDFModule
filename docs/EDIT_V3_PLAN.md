@@ -1,6 +1,6 @@
 # scChatPdf v3 编辑功能设计方案
 
-- 文档状态：方案定稿，实施中（进度以 [docs/EDIT_V3_SCHEDULE.md](EDIT_V3_SCHEDULE.md) 为准；最近同步 2026-12-30：M1、M2 已完成，`tests/smoke_v3_m2.py` 在 qt65-mingw/qt65-msvc 清理重建后 162/162 通过）
+- 文档状态：方案定稿，实施中（进度以 [docs/EDIT_V3_SCHEDULE.md](EDIT_V3_SCHEDULE.md) 为准；最近同步 2026-12-30：M1、M2、M3 已完成，SDK/Electron SDK 雏形/导出符号与冒烟脚本已落地，回归结果见 `tests/README.md`）
 - 冻结基线：git tag `v1.0.0`（commit `93bd832`，`scChatPdf 1.0.0` / C API v2.0.0）
 - 适用范围：`PdfModule` 核心 DLL（增量加入编辑能力） + 新宿主项目（link DLL，负责对接与 UI）
 
@@ -558,15 +558,17 @@ PdfEdit_Close(edit);
 | 选项/变量 | 默认 | 说明 |
 |---|---|---|
 | `SC_PDF_ENABLE_EDIT` | `ON` | 编入编辑 API 与 `src/Edit/`；MuPDF 缺失时编入桩实现 |
-| `SC_PDF_BUILD_SDK` | `ON` | 生成 SDK 发布目录（头/导入库/运行时） |
-| `SC_PDF_SDK_DIR` | `${CMAKE_BINARY_DIR}/../dist/scChatPdf-sdk-<qtSuffix>-<toolchain>` | SDK 输出目录（`dist/` 已忽略不入库；可指向仓库外或独立新项目的 `third_party/`） |
+| `SC_PDF_BUILD_SDK` | `ON` | 生成 SDK 发布目录（头/导入库/运行时/配置包） |
+| `SC_PDF_SDK_DIR` | `${PROJECT_SOURCE_DIR}/dist/scChatPdf-sdk-<qtSuffix>-<toolchain>` | SDK 输出目录（`dist/` 已忽略不入库；可指向仓库外或独立新项目的 `third_party/`） |
+| `SC_PDF_BUILD_ELECTRON_ADDON` | `OFF` | 构建 N-API 插件并打包 Electron SDK（MSVC + Qt6 + Node 头/库） |
+| `SC_PDF_ELECTRON_SDK_DIR` | `${PROJECT_SOURCE_DIR}/dist/scpdf-sdk-electron-win-x64` | Electron SDK 输出目录 |
 | `SC_PDF_EDIT_FONT_FILE` | `resources/fonts/...` | 内置字体路径（可覆盖） |
 | 工程版本 | `1.1.0` | v3 加入后递增，产物名不变 |
 
 ### 5.2 SDK 目录布局
 
 ```
-dist/scChatPdf-sdk-qt65-mingw/        （MSVC 为 -msvc）
+dist/scChatPdf-sdk-qt65-mingw/        （MSVC 为 -msvc；另有 qt515-mingw / qt515-msvc）
 ├─ include/
 │  ├─ scChatPdfApi.h                  （v2 冻结头）
 │  └─ scChatPdfEditApi.h              （v3 新头）
@@ -574,28 +576,28 @@ dist/scChatPdf-sdk-qt65-mingw/        （MSVC 为 -msvc）
 │  └─ libscChatPdf_qt65.dll.a         （MSVC：scChatPdf_qt65.lib）
 ├─ bin/
 │  ├─ scChatPdf_qt65.dll
-│  ├─ libmupdf.dll / libpoppler-*.dll / libz-1.dll / 其它运行时 DLL
+│  ├─ libmupdf.dll / libpoppler-*.dll / libz-1.dll / Qt6 运行时等其它 DLL
 │  ├─ scChatPdf.ini
 │  └─ share/poppler/                  （poppler-data）
-└─ scChatPdfConfig.cmake（可选）      提供 imported target scChatPdf::scChatPdf
+├─ scChatPdfConfig.cmake              imported target scChatPdf::scChatPdf（相对路径可重定位）
+└─ scChatPdfConfigVersion.cmake
 ```
 
-构建后自动生成 SDK 目录与导出清单（`dumpbin /exports` 或 `objdump -p` 校验 v2+v3 符号齐全），同时保持 `SC_PDF_INSTALL_TO` 的原有部署行为。
+构建后自动生成 SDK 目录（`src/CMakeLists.txt` POST_BUILD + `cmake/package_sdk.cmake`）；导出符号门禁用 `tests/check_exports.py`
+（解析 PE 导出表，校验 v2 基线 + v2/v3 声明符号），同时保持 `SC_PDF_INSTALL_TO` 的原有部署行为。
+Electron SDK 雏形输出 `dist/scpdf-sdk-electron-win-x64/`（`include/lib/bin` + `addon/scpdf_addon.node` + `js/@scpdf/pdf-core`
++ `js/examples/vue3-viewer` + `README.md`），由 `SC_PDF_BUILD_ELECTRON_ADDON=ON` 触发，用法见 [sdk/electron/README.md](../sdk/electron/README.md)。
 
 ### 5.3 新项目 link 方式（新项目为独立仓库，不在本仓库下建目录）
 
 ```cmake
-set(SCPDF_SDK "path/to/dist/scChatPdf-sdk-qt65-mingw")
-
-add_library(scChatPdf IMPORTED SHARED)
-set_target_properties(scChatPdf PROPERTIES
-  IMPORTED_IMPLIB "${SCPDF_SDK}/lib/libscChatPdf_qt65.dll.a"   # MSVC: lib/scChatPdf_qt65.lib
-  IMPORTED_LOCATION "${SCPDF_SDK}/bin/scChatPdf_qt65.dll"
-  INTERFACE_INCLUDE_DIRECTORIES "${SCPDF_SDK}/include")
-
-target_link_libraries(NewApp PRIVATE scChatPdf Qt6::Widgets)
-# POST_BUILD 拷贝 ${SCPDF_SDK}/bin 下 DLL、share/poppler、scChatPdf.ini 到 $<TARGET_FILE_DIR:NewApp>
+find_package(scChatPdf CONFIG REQUIRED)  # -DscChatPdf_DIR=<SDK 目录> 或 path/to/dist/scChatPdf-sdk-qt65-mingw
+target_link_libraries(NewApp PRIVATE scChatPdf::scChatPdf Qt6::Widgets)
+# POST_BUILD 拷贝 ${scChatPdf_BIN_DIR} 下 DLL、share/poppler、scChatPdf.ini 到 $<TARGET_FILE_DIR:NewApp>
 ```
+
+配置包内置 imported target `scChatPdf::scChatPdf`（导入库 + DLL + include 目录，MSVC 自动附带 `/utf-8`），
+也保留等价的手工 `IMPORTED SHARED` 写法；变量 `scChatPdf_INCLUDE_DIR` / `scChatPdf_BIN_DIR` / `scChatPdf_LIBRARY` / `scChatPdf_DLL` 可用于部署脚本。
 
 **约束**：新项目必须与 DLL 使用同一 Qt 大/小版本与同一编译器 kit（Qt 6.5.3 MinGW 对 `qt65-mingw`、MSVC 对 `qt65-msvc`，Qt 5.15.2 同理）；不能混用 MSVC 宿主与 MinGW DLL。新项目宿主须有 `QApplication` 与 Qt 事件循环。
 

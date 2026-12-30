@@ -32,11 +32,13 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 
 ## 2. 里程碑明细
 
-> **执行进度**（最近更新 2026-12-30，feat/v3-edit 分支）：
+> **执行进度**（最近更新 2026-12-30，main 分支）：
 > - M0：已完成 —— 基线 tag `v1.0.0` 冻结、默认引擎切 MuPDF、方案/排期文档、分支建立、API 骨架与桩、CMake 选项、符号门禁脚本。
 > - M1：已完成并冒烟通过（commit `6c873b3`）—— 编辑会话/快照撤销/页旋转/元数据/原子保存，qt65-mingw/qt515-mingw 构建零错误，v2 符号完好；收尾项 `PdfEdit_OpenFromMemory` 已在 M2 提交 `039fb6d` 落地。
 > - M2：已完成并冒烟通过（主体 commit `039fb6d`；收尾 2026-12-30）—— `PdfEditPageOps.cpp`（DeletePages/MovePage/InsertBlankPage/InsertPdf/ExtractPages/SetCropBox）、批量事务、`GetPageInfo` 完整字段（含 MediaBox）、引擎层 `IPdfDocument::pageRotation()`（MuPDF/Poppler 已实现）；无窗口视图 `src/View/PdfViewSession` 已接入桥接 `src/api/PdfModuleEditApi.cpp`（原 `PdfModuleViewApi.cpp` 合并删除，`.enable_view` 门控移除），`PdfView_OpenFromMemory` 已补齐，`PdfView_FindText` 改走 `PdfViewSession::findText`；viewer「页面」演示菜单已加（删除/上移/下移/插空白页/插入 PDF/旋转/提取/撤销/重做/批量全页旋转/保存另存为）。测试门禁：新增 `tests/smoke_v3_m2.py`（ctypes，162 项断言），`qt65-mingw` 与 `qt65-msvc` 清理重建后均 162/162 通过；冒烟暴露并修复 MSVC 侧拷贝 `pdf_default_write_options`（MuPDF 导出数据符号）读到垃圾值导致保存报 snapshot 错误的问题（改走 `pdf_init_write_options`）；本轮已同步 PLAN/SCHEDULE/HOST_INTEGRATION 三份文档与 README。
 > - M2 遗留：v2 导出符号 diff 与旧宿主替换 DLL 冒烟归入 M3 全量回归；`PdfEdit_SetPasswords` 仍为 UNSUPPORTED 桩、`maxSnapshotBytes` 未启用。
+> - M3：已完成并回归通过（2026-12-30）—— ① CMake 版本升至 `1.1.0`，`SC_PDF_BUILD_SDK` 默认 ON；`src/CMakeLists.txt` POST_BUILD 打包 `dist/scChatPdf-sdk-<qt>-<toolchain>/`（include/lib/bin + 全部运行时 DLL + `share/poppler` + `scChatPdf.ini` + `scChatPdfConfig.cmake`/Version，配置包提供 `scChatPdf::scChatPdf` imported target，MSVC 自动附带 `/utf-8`）。② Electron SDK 雏形：`sdk/electron/addon/scpdf_addon.cpp`（raw N-API，NAPI_VERSION 8，View/Edit 全 Phase1 导出，统一 0-based 页码）、`sdk/electron/js`（`@scpdf/pdf-core`，`CODE`/`ScPdfError`/`PdfView`/`PdfEdit`）、`sdk/electron/js/examples/vue3-viewer`（Electron utilityProcess + Vue3 canvas 最小示例）及 `sdk/electron/README.md`；`SC_PDF_BUILD_ELECTRON_ADDON=ON` 打包 `dist/scpdf-sdk-electron-win-x64/`。③ 新增 `tests/check_exports.py`（PE 导出表校验 v2 基线 + v2/v3 声明符号）、`tests/smoke_electron_sdk.cjs`（Node 下验证打开/渲染/查找/页面操作/撤销事务/合并/提取/保存/错误码）；修复 MuPDF `open-file` 的 `FZ_ERROR_SYSTEM` 被误映射为 OOM 及 `FZ_ERROR_FORMAT` 未映射为 Corrupt 的问题。④ 文档同步 README / HOST_INTEGRATION / SCHEDULE / tests/README。⑤ 全量回归结果与限制见 `tests/README.md`（四预设全新构建、四套 SDK 162/162 冒烟、97 导出符号校验、Electron SDK 40/40、独立 MSVC/MinGW CMake 消费工程通过；旧宿主桥接 23 个 v2 符号加载与安全路径调用通过，真实窗口 GUI 预览目视冒烟因命令行沙箱无法构造 `QApplication` 留待桌面环境确认）；已于 2026-12-30 合并 `main` 并打 tag `v1.1.0`。
+> - M3 遗留：Electron SDK 为同步 N-API 原型（JS 方法 Promise 形态，须在 utilityProcess 调用）；Vue3 示例未做真实 Electron 自动化回归；`PdfEdit_RenderPage` 仍为桩（M6 落地）；`PdfEdit_SetPasswords` 仍为 UNSUPPORTED 桩、`maxSnapshotBytes` 未启用。
 
 ### M0 地基（已完成）
 
@@ -68,13 +70,14 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 | 进度 | 页面操作/批量事务/MediaBox/pageRotation 已完成（`039fb6d`）；`PdfView_*` 全部实现并委托 `src/View/PdfViewSession`（含 `OpenFromMemory`/`FindText`，桥接在 `PdfModuleEditApi.cpp`）；viewer「页面」演示菜单已完成；`tests/smoke_v3_m2.py` 在 `qt65-mingw`/`qt65-msvc` 清理重建后均 162/162 通过 |
 | 依赖 | M1 完成 |
 
-### M3 Phase 1 收口与发布 `v1.1.0`
+### M3 Phase 1 收口与发布 `v1.1.0`（已完成，已合并 main / tag `v1.1.0`）
 
 | 项 | 内容 |
 |---|---|
-| 任务 | ① SDK 目录最终布局（`include/lib/bin`、`share/poppler`、`scChatPdf.ini`、可选 `scChatPdfConfig.cmake`）；产物输出到 `dist/`（忽略不入库，`SC_PDF_SDK_DIR` 可指向仓库外）② Electron SDK 雏形：N-API 插件（`qt65-msvc`，x64，加载于 `utilityProcess`）+ `@scpdf/pdf-core` TS 类型封装 + Vue3 最小渲染示例（渲染 RGBA 到 canvas、页面操作）③ 更新 README/对接文档（Qt/Electron 两套 link 示例、工具链匹配矩阵、线程约定、**新项目独立仓库消费 SDK 的方式**）④ 全量回归：四预设构建、v2 符号 diff、旧宿主替换 DLL 冒烟、v2 功能冒烟 ⑤ 合并 `feat/v3-edit` 到 `main`，打 tag `v1.1.0` ⑥ 新项目（独立仓库）的 Qt 与 Electron 工程均可按 SDK 对接（先接只读 + Phase 1 编辑能力） |
+| 任务 | ① SDK 目录最终布局（`include/lib/bin`、`share/poppler`、`scChatPdf.ini`、`scChatPdfConfig.cmake`）；产物输出到 `dist/`（忽略不入库，`SC_PDF_SDK_DIR` 可指向仓库外）② Electron SDK 雏形：N-API 插件（`qt65-msvc`，x64，加载于 `utilityProcess`）+ `@scpdf/pdf-core` TS 类型封装 + Vue3 最小渲染示例（渲染 RGBA 到 canvas、页面操作）③ 更新 README/对接文档（Qt/Electron 两套 link 示例、工具链匹配矩阵、线程约定、**新项目独立仓库消费 SDK 的方式**）④ 全量回归：四预设构建、v2 符号 diff、旧宿主替换 DLL 冒烟、v2 功能冒烟 ⑤ 合并 `feat/v3-edit` 到 `main`，打 tag `v1.1.0` ⑥ 新项目（独立仓库）的 Qt 与 Electron 工程均可按 SDK 对接（先接只读 + Phase 1 编辑能力） |
 | 交付物 | Qt SDK 包 + Electron SDK 雏形（插件/TS 封装/Vue3 示例）+ tag `v1.1.0` + 更新文档 |
 | 验收 | Qt 与 Electron 工程仅用对应 SDK 即可 link/加载并跑通打开、渲染、旋转/删页/合并/保存；旧宿主无回归 |
+| 进度 | SDK 打包/配置包、Electron SDK + Vue3 示例、导出符号/Electron 冒烟脚本、README/HOST_INTEGRATION/tests 文档已完成；独立 Qt CMake 消费工程（MSVC/MinGW 均用头文件+配置包编译链接运行）、Node 加载 Electron SDK 跑通打开/渲染/编辑/保存；四预设回归与旧宿主桥接冒烟结果及 GUI 预览限制见 `tests/README.md` |
 | 依赖 | M2 完成 |
 
 ### M4 查找与标注类

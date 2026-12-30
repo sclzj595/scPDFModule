@@ -1,0 +1,27 @@
+# scChatPdf SDK CMake package（构建时生成；可整体拷贝到独立宿主项目 third_party/ 下）
+# 用法：find_package(scChatPdf CONFIG REQUIRED)；target_link_libraries(app PRIVATE scChatPdf::scChatPdf)
+get_filename_component(_scpdf_sdk_root "${CMAKE_CURRENT_LIST_DIR}" ABSOLUTE)
+
+set(scChatPdf_VERSION       "@PROJECT_VERSION@")
+set(scChatPdf_QT_SUFFIX     "@SC_PDF_QT_SUFFIX@")
+set(scChatPdf_TOOLCHAIN     "@SC_PDF_TOOLCHAIN_SUFFIX@")
+set(scChatPdf_INCLUDE_DIR   "${_scpdf_sdk_root}/include")
+set(scChatPdf_BIN_DIR       "${_scpdf_sdk_root}/bin")
+set(scChatPdf_LIBRARY       "${_scpdf_sdk_root}/lib/@SCPDF_IMPLIB_NAME@")
+set(scChatPdf_DLL           "${_scpdf_sdk_root}/bin/@SCPDF_DLL_NAME@")
+
+if(NOT TARGET scChatPdf::scChatPdf)
+  add_library(scChatPdf::scChatPdf SHARED IMPORTED)
+  set_target_properties(scChatPdf::scChatPdf PROPERTIES
+    IMPORTED_IMPLIB "${scChatPdf_LIBRARY}"
+    IMPORTED_LOCATION "${scChatPdf_DLL}"
+    INTERFACE_INCLUDE_DIRECTORIES "${scChatPdf_INCLUDE_DIR}")
+  if(MSVC)
+    # 公开头文件含 UTF-8 中文注释，MSVC 默认代码页(936)可能报 C4819/C4430
+    set_property(TARGET scChatPdf::scChatPdf APPEND PROPERTY INTERFACE_COMPILE_OPTIONS
+      "$<$<COMPILE_LANGUAGE:C>:/utf-8>"
+      "$<$<COMPILE_LANGUAGE:CXX>:/utf-8>")
+  endif()
+endif()
+
+set(scChatPdf_FOUND TRUE)

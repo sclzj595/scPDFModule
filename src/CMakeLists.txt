@@ -117,20 +117,35 @@ if(SC_PDF_BUILD_DLL)
   scpdf_apply_common_options(scChatPdf)
   scpdf_register_deploy(scChatPdf)
 
-  # SDK 目录：头 + 导入库 + DLL（运行时 DLL/共享数据沿用 scpdf_register_deploy 的产物目录，
-  # 宿主按 README「产物与部署」整目录拷贝；M3 再补完整打包与 scChatPdfConfig.cmake）
+  # SDK 目录：include/ + lib/ + bin/（DLL + 引擎/Qt 运行时 + poppler-data + ini）+ scChatPdfConfig.cmake
+  # 运行时部署命令由 scpdf_register_deploy(scChatPdf) 先挂到同一 POST_BUILD 链上，此处按顺序在其后执行。
   if(SC_PDF_BUILD_SDK AND SC_PDF_SDK_DIR)
+    if(MSVC)
+      set(SCPDF_IMPLIB_NAME "scChatPdf_${SC_PDF_QT_SUFFIX}.lib")
+    else()
+      set(SCPDF_IMPLIB_NAME "libscChatPdf_${SC_PDF_QT_SUFFIX}.dll.a")
+    endif()
+    set(SCPDF_DLL_NAME "scChatPdf_${SC_PDF_QT_SUFFIX}.dll")
+    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/sdk")
+    configure_file("${PROJECT_SOURCE_DIR}/cmake/scChatPdfConfig.cmake.in"
+                   "${CMAKE_BINARY_DIR}/sdk/scChatPdfConfig.cmake" @ONLY)
+    configure_file("${PROJECT_SOURCE_DIR}/cmake/scChatPdfConfigVersion.cmake.in"
+                   "${CMAKE_BINARY_DIR}/sdk/scChatPdfConfigVersion.cmake" @ONLY)
+
+    get_filename_component(SCPDF_QT_BIN_DIR "${_qt_cmake_dir}/../../../bin" ABSOLUTE)
     add_custom_command(TARGET scChatPdf POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E make_directory
-              "${SC_PDF_SDK_DIR}/include" "${SC_PDF_SDK_DIR}/lib" "${SC_PDF_SDK_DIR}/bin"
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different
-              "${PROJECT_SOURCE_DIR}/include/scChatPdfApi.h" "${SC_PDF_SDK_DIR}/include/"
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different
-              "${PROJECT_SOURCE_DIR}/include/scChatPdfEditApi.h" "${SC_PDF_SDK_DIR}/include/"
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different
-              "$<TARGET_FILE:scChatPdf>" "${SC_PDF_SDK_DIR}/bin/"
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different
-              "$<TARGET_LINKER_FILE:scChatPdf>" "${SC_PDF_SDK_DIR}/lib/"
-      COMMENT "同步 SDK（头/导入库/DLL）到 ${SC_PDF_SDK_DIR}")
+      COMMAND ${CMAKE_COMMAND}
+              "-DSDK_DIR=${SC_PDF_SDK_DIR}"
+              "-DINCLUDE_SOURCE_DIR=${PROJECT_SOURCE_DIR}/include"
+              "-DDLL_FILE=$<TARGET_FILE:scChatPdf>"
+              "-DIMPLIB_FILE=$<TARGET_LINKER_FILE:scChatPdf>"
+              "-DDLL_NAME=${SCPDF_DLL_NAME}"
+              "-DIMPLIB_NAME=${SCPDF_IMPLIB_NAME}"
+              "-DOUTPUT_DIR=${SC_PDF_OUTPUT_DIR}"
+              "-DQT_BIN_DIR=${SCPDF_QT_BIN_DIR}"
+              "-DCONFIG_FILE=${CMAKE_BINARY_DIR}/sdk/scChatPdfConfig.cmake"
+              "-DCONFIG_VERSION_FILE=${CMAKE_BINARY_DIR}/sdk/scChatPdfConfigVersion.cmake"
+              -P "${PROJECT_SOURCE_DIR}/cmake/package_sdk.cmake"
+      COMMENT "打包 scChatPdf SDK（${SC_PDF_QT_SUFFIX}-${SC_PDF_TOOLCHAIN_SUFFIX}）到 ${SC_PDF_SDK_DIR}")
   endif()
 endif()

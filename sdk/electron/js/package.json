@@ -1,0 +1,12 @@
+{
+  "name": "@scpdf/pdf-core",
+  "version": "1.1.0",
+  "description": "scChatPdf v3 headless view + edit C API N-API bridge (Electron SDK prototype)",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "private": true,
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=18"
+  }
+}

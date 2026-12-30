@@ -2,7 +2,7 @@
 
 面向 Qt 桌面/嵌入端应用的 **PDF 预览与 HTML 导出模块**：以 `C API 动态库（DLL） + 单头文件` 的形式提供给宿主（如 scChat）集成，同时自带一个仅通过 C API 调用的独立预览器 `scChatPdfViewer` 用于联调与验证。
 
-- 当前版本：`scChatPdf 1.0.0`（C API v2.0.0 已冻结）
+- 当前版本：`scChatPdf 1.1.0`（C API v2.0.0 已冻结；v3 `PdfView_*` / `PdfEdit_*` Phase 1 已可用）
 - 语言/标准：C++17（对外为纯 C ABI）
 - 支持矩阵：Qt 5.15.2 / Qt 6.5.3 × MinGW（GCC 8.1 / 11.2）/ MSVC 2019 x64（Windows），Linux 方向预留
 
@@ -37,6 +37,19 @@
 - 通过外部 `wkhtmltopdf` 子进程导出（与库同目录或系统 `PATH` 查找）。
 - 可配置：页尺寸（mm）、四边距（mm）、横竖屏、JS 渲染等待延迟（适配 ECharts 等图表）。
 
+### v3 无窗口视图与编辑（Phase 1，`include/scChatPdfEditApi.h`）
+
+- **无窗口视图 `PdfView_*`**：打开/内存打开、页数/页信息、引擎切换/查询、按目标像素渲染 RGBA8888、
+  全文/单页文本查找（quads 显示坐标），不创建 `QApplication/QWidget`，供 Electron/QML/自绘 UI 使用（页索引 1-based）。
+- **编辑内核 `PdfEdit_*`**（仅 MuPDF）：打开/内存打开（内存工作副本，不改原文件）、旋转/设置旋转、
+  元数据、删除/移动/插入空白页/插入 PDF/提取页面、CropBox、批量事务一步撤销、Undo/Redo、
+  Full/Incremental 保存（备份 `.bak` + 临时文件原子替换）、`ExportBuffer`、AES-256 加密（页索引 0-based）。
+- **SDK 打包**：构建时生成 `dist/scChatPdf-sdk-<qt>-<toolchain>/`（头、导入库、DLL、运行时、`share/poppler`、
+  `scChatPdf.ini`、`scChatPdfConfig.cmake`）；MSVC + Qt6 可额外构建 Electron SDK 雏形
+  `dist/scpdf-sdk-electron-win-x64/`（N-API 插件 + `@scpdf/pdf-core` + Vue3 最小示例，见 `sdk/electron/README.md`）。
+- **回归脚本**：`tests/smoke_v3_m2.py`（C API 冒烟）、`tests/check_exports.py`（导出符号门禁）、
+  `tests/smoke_electron_sdk.cjs`（Electron SDK 冒烟），用法见 `tests/README.md`。
+
 ### 工程能力
 
 - 内置 spdlog 适配层（`src/Logger`，仅一个 TU include spdlog，异步 + 轮转，Release 编译期裁掉低级别日志）；当前预览/导出主路径尚未埋点，接口与宏已预留。
@@ -67,9 +80,10 @@ PdfModule/
 │  ├─ Logger/                    内置日志适配层 + 内置 spdlog 头
 │  └─ PrivateExport.h            库内导出宏
 ├─ app/                          独立预览器 scChatPdfViewer（仅通过 C API 链接使用）
-├─ tests/                        M1/M2 回归冒烟（Python ctypes，用法见 tests/README.md）
+├─ tests/                        M1/M2 C API 冒烟、导出符号门禁、Electron SDK 冒烟（见 tests/README.md）
+├─ sdk/electron/                 Electron SDK 源码：N-API 插件、@scpdf/pdf-core、Vue3 最小示例与说明
 ├─ config/scChatPdf.ini          引擎配置模板（构建时复制到产物目录，不覆盖已有配置）
-├─ cmake/copy_if_absent.cmake    部署辅助脚本
+├─ cmake/                        部署辅助、SDK 打包脚本、scChatPdfConfig.cmake 配置包模板
 ├─ docs/                         v3 方案 / 排期 / 多宿主对接文档
 ├─ CMakeLists.txt / CMakePresets.json
 └─ 3rdparty/                     第三方依赖（不随仓库提交，说明见 3rdparty/README.md）
@@ -185,6 +199,11 @@ MSVC：`-DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DSC_POPPLER_ROOT=.../popp
 | `SC_PDF_COPY_POPPLER_RUNTIME` | `ON` | 构建后同步 poppler 及其依赖 DLL 到产物目录 |
 | `SC_PDF_COPY_MUPDF_RUNTIME` | `ON` | 构建后同步 MuPDF 及其依赖 DLL 到产物目录 |
 | `SC_PDF_COPY_POPPLER_DATA` | `ON` | 构建后同步 poppler-data 到产物 `share/poppler` |
+| `SC_PDF_BUILD_SDK` | `ON` | 构建后生成完整 SDK 目录（头/导入库/DLL/运行时/配置包） |
+| `SC_PDF_SDK_DIR` | `dist/scChatPdf-sdk-<qt>-<toolchain>` | Qt SDK 输出目录（可指向仓库外） |
+| `SC_PDF_BUILD_ELECTRON_ADDON` | `OFF` | 构建 Electron N-API 插件并打包 Electron SDK（需 MSVC + Qt6 + Node 头/库） |
+| `SC_PDF_NODE_INCLUDE_DIR` / `SC_PDF_NODE_LIB` | 自动探测 node-gyp 缓存 | N-API 编译所需 Node 头目录与 `node.lib` |
+| `SC_PDF_ELECTRON_SDK_DIR` | `dist/scpdf-sdk-electron-win-x64` | Electron SDK 输出目录 |
 | `SC_PDF_LTO` | `OFF` | Release 启用 LTO |
 | `SC_PDF_POPPLER_REQUIRED` | `ON` | 找不到 poppler-qt 时中止配置 |
 
@@ -205,9 +224,16 @@ MSVC：`-DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DSC_POPPLER_ROOT=.../popp
 | `share/poppler/` | poppler-data（中文等 CJK 文本正常渲染依赖） |
 | `wkhtmltopdf.exe`（可选） | 放在宿主 exe 同目录即可被导出模块找到 |
 
-集成到宿主时，把 `include/scChatPdfApi.h`、DLL、导入库、运行时 DLL、`share/`、`scChatPdf.ini` 一并拷贝到宿主程序目录（或设置 `SC_PDF_INSTALL_TO=<宿主目录>` 让构建自动同步）。
+集成到宿主时，优先直接使用构建生成的 SDK 目录（`dist/` 不入库，可整体拷贝到宿主 `third_party/`）：
 
-> 依赖细节：host 程序必须已有 Qt `QApplication` 与 Qt 事件循环；`PdfModule_Preview_Attach` 的 `hostWid` 必须是 **Qt 控件**的 `winId()`（内部通过 `QWidget::find` 定位宿主窗口）。
+- **Qt SDK**：`dist/scChatPdf-sdk-qt65-mingw/`、`dist/scChatPdf-sdk-qt65-msvc/`（以及对应的 `qt515-*`），
+  含 `include/ lib/ bin/ share/poppler/ scChatPdf.ini scChatPdfConfig.cmake`。宿主可用
+  `find_package(scChatPdf CONFIG REQUIRED)` + `target_link_libraries(app PRIVATE scChatPdf::scChatPdf)`，
+  或手工拷 `include/scChatPdfApi.h`、导入库、DLL、运行时 DLL、`share/`、`scChatPdf.ini`（也可设置 `SC_PDF_INSTALL_TO=<宿主目录>` 自动同步产物）。
+- **Electron SDK（雏形）**：`dist/scpdf-sdk-electron-win-x64/`，含 `addon/scpdf_addon.node`、`js/@scpdf/pdf-core`（JS + `.d.ts`）与
+  Vue3 示例；基于 `qt65-msvc` + `SC_PDF_BUILD_ELECTRON_ADDON=ON` 生成，说明见 [sdk/electron/README.md](sdk/electron/README.md)。
+
+> 依赖细节：host 程序必须已有 Qt `QApplication` 与 Qt 事件循环；`PdfModule_Preview_Attach` 的 `hostWid` 必须是 **Qt 控件**的 `winId()`（内部通过 `QWidget::find` 定位宿主窗口）。无窗口的 `PdfView_*` / `PdfEdit_*` 不需要 Qt 应用对象。
 
 ---
 
@@ -302,6 +328,8 @@ type=auto
 - 内置 Logger 已编入库，但预览/导出主路径尚未埋点。
 - HTML 导出依赖外部 `wkhtmltopdf`，不随仓库分发，需自行下载放置。
 - HTML 导出存在两处已知问题（v2 冻结暂不改动，v3 一并修复）：① `QProcess::waitForFinished(3000)` 固定 3s 超时，未考虑 `jsDelayMs`（ECharts 等场景配大延迟必超时）；② 超时/失败路径未 kill 子进程，可能残留 wkhtmltopdf 进程。
+- v3 Phase 1 的已知占位：`PdfEdit_RenderPage` 仍为桩（M6 落地直接渲染内存工作副本；Electron SDK 暂用 `ExportBuffer → OpenViewFromMemory → RenderPage` 模拟）；`PdfEdit_SetPasswords` 为 `UNSUPPORTED` 桩；`PdfEdit_SetHistoryLimit` 的 `maxSnapshotBytes` 尚未启用。
+- Electron SDK 为 M3 原型：插件同步调用（JS 方法为 Promise 形态但底层同步，须放 `utilityProcess`）；Vue3 示例未做真实 Electron 自动化回归；N-API 异步化/取消/进度与完整 TS 文档归入 M7。
 - 第三方依赖（MuPDF/Poppler 预编译前缀）不随仓库提交，需按 `3rdparty/README.md` 获取或自编。
 
 **性能关注点**
@@ -325,5 +353,7 @@ type=auto
 - [docs/EDIT_V3_PLAN.md](docs/EDIT_V3_PLAN.md)：v3 编辑功能设计方案（C API v3、架构、模块拆分、迭代路线与验收矩阵；v2 基线已冻结为 tag `v1.0.0`）。
 - [docs/EDIT_V3_SCHEDULE.md](docs/EDIT_V3_SCHEDULE.md)：v3 开发排期（M0~M7 里程碑、任务拆分、并行轨道、验收门禁与风险缓冲）。
 - [docs/HOST_INTEGRATION.md](docs/HOST_INTEGRATION.md)：多技术栈宿主对接方案（Qt 嵌入式预览 / Electron + Vue3 Headless API + N-API/sidecar 桥接、SDK 布局与风险）。
+- [sdk/electron/README.md](sdk/electron/README.md)：Electron SDK 目录结构、构建打包、独立宿主接入、线程模型与 API 约定。
+- [tests/README.md](tests/README.md)：C API 冒烟、导出符号门禁与 Electron SDK 冒烟脚本用法。
 - [3rdparty/README.md](3rdparty/README.md)：第三方依赖目录布局、下载来源、各工具链自编 Poppler/MuPDF 的完整命令与坑点记录。
 - [3rdparty/SHA256SUMS.txt](3rdparty/SHA256SUMS.txt)：依赖包与产物校验值。

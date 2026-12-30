@@ -27,3 +27,58 @@ python tests\smoke_v3_m2.py
 
 - `qt65-mingw`：`cmake --build --preset qt65-mingw-build --clean-first` 通过；冒烟 **162 passed, 0 failed**
 - `qt65-msvc`：`cmake --build --preset qt65-msvc-build --clean-first` 通过；冒烟 **162 passed, 0 failed**
+
+---
+
+## check_exports.py
+
+直接解析 DLL 的 PE 导出表（只用 Python 标准库，不依赖 `dumpbin`/`objdump`），校验 `include/scChatPdfApi.h` +
+`include/scChatPdfEditApi.h` 中所有 `PDF_API` 声明符号都在导出表中；`--baseline-header` 可额外校验 `v1.0.0` 冻结头里的 v2 符号。
+
+```powershell
+# 取 v1.0.0 基线头做对比
+git show v1.0.0:include/scChatPdfApi.h | Set-Content -Encoding UTF8 "$env:TEMP\scChatPdfApi_v100.h"
+python tests\check_exports.py --dll dist\scChatPdf-sdk-qt65-msvc\bin\scChatPdf_qt65.dll --baseline-header "$env:TEMP\scChatPdfApi_v100.h"
+# 可选 --write exports.txt 导出符号清单
+```
+
+## smoke_electron_sdk.cjs
+
+用 Node 加载 Electron SDK 的 `js/@scpdf/pdf-core`（N-API 插件 + `addon/scpdf_addon.node` + `bin/` 运行时），
+不启动 Electron，覆盖：加载/导出键、View 中文路径打开/页信息/渲染 RGBA/非白像素/查找/引擎切换/内存打开、
+Edit 旋转/删页/撤销重做/插空白页/批量事务一步撤销/movePage/insertPdf/extractPages/metadata/exportBuffer/
+工作副本渲染/save 重开保留页序与旋转/关闭句柄错误码/IO/CORRUPT 错误码。
+
+```powershell
+node tests\smoke_electron_sdk.cjs
+# 指定 SDK 目录：
+node tests\smoke_electron_sdk.cjs --sdk dist\scpdf-sdk-electron-win-x64
+```
+
+## M3 全量回归记录（2026-12-30）
+
+> 本轮因 `build/qt65-mingw` 目录 ACL 异常无法删除，四预设回归在全新 `build_m3/` 目录按相同 `CMakePresets.json` 参数
+> 重新 configure + 构建（非增量），SDK 均生成到 `dist/`。验证后 `build_m3/` 临时目录已在本机 `.git/info/exclude` 忽略，不入库，可手动删除。
+
+| 预设 | 全新构建 | SDK 产物 | smoke_v3_m2.py | check_exports.py |
+|---|---|---|---|---|
+| `qt65-mingw` | 通过（38 目标） | `dist/scChatPdf-sdk-qt65-mingw`（含 Qt6/MinGW 运行时 + platforms/qwindows.dll + 配置包） | 162/162 | 97 导出，v2 基线 24/24、声明 24+73 全在 |
+| `qt515-mingw` | 通过（38 目标） | `dist/scChatPdf-sdk-qt515-mingw`（含 Qt5/MinGW 运行时 + 配置包） | 162/162 | 97 导出，v2 基线 24/24、声明 24+73 全在 |
+| `qt65-msvc` | 通过（42 目标，含 `scpdf_addon`） | `dist/scChatPdf-sdk-qt65-msvc`；`dist/scpdf-sdk-electron-win-x64`（addon/js/examples/README/配置包） | 162/162 | 97 导出，v2 基线 24/24、声明 24+73 全在 |
+| `qt515-msvc` | 通过（38 目标） | `dist/scChatPdf-sdk-qt515-msvc`（含 Qt5 运行时 + 配置包） | 162/162 | 97 导出，v2 基线 24/24、声明 24+73 全在 |
+
+- **Electron SDK（`node tests\smoke_electron_sdk.cjs`）**：在全新 `qt65-msvc` 打包产物上 **40 passed, 0 failed**
+  （View 打开/渲染/查找/MuPDF 引擎名、Edit 页面操作/批量撤销/extract/exportBuffer/save 重开保留页序旋转、错误码映射）。
+- **独立 Qt CMake 消费工程**：临时工程只做 `find_package(scChatPdf CONFIG REQUIRED)` + `target_link_libraries(... scChatPdf::scChatPdf)`，
+  用 MSVC 与 MinGW 分别针对 `dist/scChatPdf-sdk-qt65-msvc` / `dist/scChatPdf-sdk-qt65-mingw` 编译、链接并运行：
+  `PdfModule_Create/Destroy` 成功，`PdfEdit_Open` 打开中文测试语料返回 `edit pages=3`。MSVC 侧配置包自动附带 `/utf-8`，
+  无需宿主手动加选项即可编译含中文注释的公开头。
+- **旧宿主替换 DLL 冒烟（`sc-chat2`）**：拷贝旧宿主当前的 `PdfModuleBridge.cpp/.hpp` 与 `scChatPdfApi.h`（与 `v1.0.0` 冻结头一致），
+  用旧宿主 Qt 6.5.3 MinGW 编译桥接代码，在只放新 SDK `bin/`（`v1.1.0` DLL + 运行时）的临时目录中运行：`QLibrary::load`
+  成功，旧宿主桥接表 **23 个 v2 符号全部 resolve 成功**，`PdfModule_Create/Destroy` 正常，未挂载时调用全部 v2 桥接函数
+  走安全返回路径无崩溃（`attach=-1/load=-1/pages=0/currentPage=0/search=false`）。
+  **限制说明**：当前命令行沙箱环境无法构造 `QApplication`（最小 Qt Widgets 工程也会在 `QApplication` 构造阶段挂起，三种 QPA 平台一致），
+  因此需要真实窗口的“挂载预览控件渲染”旧宿主 GUI 冒烟未在自动化中完成；建议用户本人在桌面环境打开 sc-chat2 做一次目视确认。
+- **v2 导出/符号兼容**：v2 导出符号与 `v1.0.0` 基线头 24/24 一致；`include/scChatPdfApi.h` 未改动。
+- **v2 功能冒烟**：受同一 GUI 初始化限制，`PdfModule_Preview_Load/Render` 需真实 `QApplication` 的路径未自动执行；
+  旧宿主桥接安全路径调用与四预设 DLL 构建/导出均通过，v2 头/实现未改。HTML 导出未测（环境无 `wkhtmltopdf`）。
