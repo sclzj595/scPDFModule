@@ -15,9 +15,13 @@ namespace scpdf {
 namespace {
 
 // 把公共 PdfEditSaveOptions 翻译成 MuPDF 的 pdf_write_options
-void fillWriteOptions(const PdfEditSaveOptions &opt, bool incremental, pdf_write_options &wo)
+void fillWriteOptions(fz_context *ctx, const PdfEditSaveOptions &opt, bool incremental, pdf_write_options &wo)
 {
-    wo = pdf_default_write_options;
+    // 不能直接拷贝 pdf_default_write_options：它是 libmupdf.dll 导出的 FZ_DATA 常量，
+    // MSVC 宿主读到的是垃圾值（会意外置位 do_snapshot 导致 "Can't use these options when snapshotting!"）。
+    // 改由 DLL 函数清零初始化，再手动补默认 permissions（同 pdf_default_write_options）。
+    pdf_init_write_options(ctx, &wo);
+    wo.permissions = ~0;
 
     wo.do_incremental = incremental ? 1 : 0;
     wo.do_garbage = incremental ? 0 : opt.garbage;    // 增量不能做 gc
@@ -87,7 +91,7 @@ bool pdfEditSerialize(fz_context *ctx, pdf_document *doc,
         const bool incremental = (attempt == 0 && wantIncremental);
 
         pdf_write_options wo;
-        fillWriteOptions(opt, incremental, wo);
+        fillWriteOptions(ctx, opt, incremental, wo);
 
         fz_buffer *buf = nullptr;
         fz_output *outp = nullptr;
