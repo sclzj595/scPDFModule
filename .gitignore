@@ -20,6 +20,9 @@ Desktop.ini
 *.log
 *.tmp
 
+# AI 工具本地工作目录
+.workbuddy/
+
 # 第三方依赖：仅保留说明与校验清单，二进制/源码包按 3rdparty/README.md 获取
 /3rdparty/*
 !/3rdparty/README.md
