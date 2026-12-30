@@ -28,6 +28,7 @@ target_include_directories(scpdf_core
     ${CMAKE_CURRENT_SOURCE_DIR}/Render   # PdfRenderLimits.h / PdfRenderService.h 等
     ${CMAKE_CURRENT_SOURCE_DIR}/ui       # PdfPreviewWidget.h
     ${CMAKE_CURRENT_SOURCE_DIR}/ui/edit  # PdfEditOverlay.h / PdfEditToolController.h（短名 include）
+    ${CMAKE_CURRENT_SOURCE_DIR}/View     # PdfViewSession.h（短名 include）
     ${CMAKE_CURRENT_SOURCE_DIR}/export   # Html2PdfExporter.h
     ${CMAKE_CURRENT_SOURCE_DIR}/Logger   # LoggerAdapter.h（DLL 侧 PdfModuleApi.cpp 也能直接用短名）
 )
@@ -75,12 +76,7 @@ else()
 endif()
 
 # v3 无窗口视图层（PdfView_*）：PdfViewSession 挂入 scpdf_core
-# [TEMP-DISABLED 渲染修复验证期间排除：View 为 M2 半成品（PdfPageInfo 未定义），验证后恢复]
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.enable_view")
-  add_subdirectory(View)
-else()
-  message(STATUS "View/ 临时排除（M2 半成品），建 .enable_view 文件可恢复")
-endif()
+add_subdirectory(View)
 
 
 # ------------------------------------------------------------------ C API 动态库 scChatPdf
@@ -91,7 +87,6 @@ if(SC_PDF_BUILD_DLL)
   )
   if(SC_PDF_ENABLE_EDIT)
     list(APPEND SC_PDF_DLL_SOURCES api/PdfModuleEditApi.cpp)
-    list(APPEND SC_PDF_DLL_SOURCES api/PdfModuleViewApi.cpp)
   endif()
   set(SC_PDF_DLL_HEADERS
     api/PdfModuleCore.h

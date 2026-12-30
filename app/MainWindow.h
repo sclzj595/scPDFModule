@@ -2,12 +2,15 @@
 #define MAINWINDOW_H
 
 #include <QMainWindow>
+#include <memory>
+#include "scChatPdfEditApi.h"
 #include "scChatPdfApi.h"
 
 class QWidget;
 class QLabel;
 class QLineEdit;
 class QShowEvent;
+class QTemporaryFile;
 
 class MainWindow : public QMainWindow
 {
@@ -29,9 +32,28 @@ private slots:
     // v3 编辑演示：顺时针旋转当前页 90° 并另存为新文件
     void rotateCurrentPageSaveAs();
 
+    // v3 页面管理演示（M2）：作用于内存工作副本，操作后刷新预览，保存另存为才落盘
+    void editDeleteCurrentPage();
+    void editMoveCurrentPageUp();
+    void editMoveCurrentPageDown();
+    void editInsertBlankPage();
+    void editInsertPdf();
+    void editRotateCurrentPage();
+    void editExtractCurrentPage();
+    void editUndo();
+    void editRedo();
+    void editRotateAllPages();
+    void editSaveAs();
+
 private:
     void attachPreview();
     void updatePageInfo();
+    int currentPage0() const;
+    bool reopenEditSession(const QString &path);
+    void closeEditSession();
+    bool ensureEditSession();
+    bool refreshPreviewFromEdit();
+    bool checkEditResult(const QString &what, int rc, const char *err = nullptr);
 
     PdfHandle m_handle = nullptr;
     QWidget *m_host = nullptr;
@@ -39,6 +61,8 @@ private:
     QLineEdit *m_searchEdit = nullptr;
     bool m_attached = false;
     QString m_pdfPath;   // 最近一次打开的 PDF（编辑演示用）
+    PdfEditHandle m_edit = nullptr;                    // v3 编辑会话（内存工作副本）
+    std::unique_ptr<QTemporaryFile> m_previewTemp;     // 刷新预览用的临时 PDF（保留到下次刷新）
 };
 
 #endif // MAINWINDOW_H

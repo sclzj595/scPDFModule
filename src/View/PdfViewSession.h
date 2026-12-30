@@ -10,6 +10,7 @@
 #include "IPdfDocument.h"
 
 #include <QTemporaryFile>
+#include <QVector>
 #include <memory>
 
 namespace scpdf {
@@ -31,7 +32,14 @@ public:
 	void close();
 	bool valid() const { return m_doc != nullptr; }
 	int pageCount() const { return m_doc ? m_doc->pageCount() : 0; }
-	bool getPageInfo(int page, PdfPageInfo &info, QString& err);
+	bool getPageInfo(int page, PdfViewPageInfo &out, QString& err);
+
+	// 文本搜索：page = -1 全部页，否则 0-based 指定页；quads 已按 /Rotate 换算到显示坐标 pt（左上原点）
+	struct TextHit {
+		int page = 0;                    // 0-based
+		QVector<PdfEditQuad> quads;
+	};
+	bool findText(const QString &query, int page, bool caseSensitive, QVector<TextHit> &hits, QString &err);
 
 	// 热重载切换引擎
 	bool setEngine(int engine);

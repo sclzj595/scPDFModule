@@ -18,9 +18,13 @@
 //      回调在该线程派发，回调内禁止同步 Close/Destroy。
 //
 // 实现状态（随排期推进）：
-//   - 已实现：Open/Close/GetPageCount/GetPageInfo/IsModified/LastError/
-//             Undo/Redo/CanUndo/CanRedo/SetHistoryLimit/SetPageRotation/
-//             RotatePage/SetMetadata/Save/ExportBuffer/FreeBuffer
+//   - 已实现（M1）：Open/Close/GetPageCount/GetPageInfo/IsModified/LastError/
+//                   Undo/Redo/CanUndo/CanRedo/SetHistoryLimit/SetPageRotation/
+//                   RotatePage/SetMetadata/Save/ExportBuffer/FreeBuffer
+//   - 已实现（M2）：OpenFromMemory/DeletePages/MovePage/InsertBlankPage/InsertPdf/
+//                   ExtractPages/SetCropBox/BeginBatch/EndBatch/CancelBatch；
+//                   PdfView_*（Open/OpenFromMemory/Close/GetPageCount/GetPageInfo/
+//                   SetEngine/GetEngineName/RenderPage/FreeImage/FindText）
 //   - 其余接口已声明并编入桩，统一返回 PDF_EDIT_ERR_UNSUPPORTED（见排期 M3~M7）。
 //
 //  @author  lzj  2026-12-28（M2 追加 MediaBox 字段与页面操作实现）
@@ -418,6 +422,8 @@ typedef struct {
     double cropWPt, cropHPt;
 } PdfViewPageInfo;
 
+// page 一律 1-based（1..GetPageCount）；PdfView_FindText 的 page 传 -1（或任意 <0）表示全部页；
+// PdfView_GetPageInfo 要求调用方先填 out->h.structSize = sizeof(PdfViewPageInfo)。
 // engine: 0 Auto / 1 Poppler / 2 MuPDF（与 PdfModule_Preview_SetEngine 一致）
 PDF_API int  PdfView_Open(const char* pdfPath, const char* password, int engine,
                           PdfViewHandle* outHandle, char* err, int errLen);

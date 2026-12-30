@@ -33,6 +33,32 @@ int normalizeEngine(int code) {
 	return (code >= 0 && code <= 2) ? code : 0;
 }
 
+// 未旋转 top-left pt 矩形 -> 显示 pt 矩形（/Rotate 顺时针显示；dispW/H = 包含旋转与裁剪的显示尺寸）
+QRectF toDisplayRect(const QRectF &r, int rot, double dispW, double dispH)
+{
+	rot = ((rot % 360) + 360) % 360;
+	if (rot == 0) return r;
+	const bool swap = (rot == 90 || rot == 270);
+	const double wu = swap ? dispH : dispW;   // 未旋转页宽
+	const double hu = swap ? dispW : dispH;   // 未旋转页高
+	switch (rot) {
+	case 90:  return QRectF(hu - r.y() - r.height(), r.x(), r.height(), r.width());
+	case 180: return QRectF(wu - r.x() - r.width(), hu - r.y() - r.height(), r.width(), r.height());
+	case 270: return QRectF(r.y(), wu - r.x() - r.width(), r.height(), r.width());
+	}
+	return r;
+}
+
+PdfEditQuad toQuad(const QRectF &r)
+{
+	PdfEditQuad q{};
+	q.ul.x = r.left();  q.ul.y = r.top();
+	q.ur.x = r.right(); q.ur.y = r.top();
+	q.ll.x = r.left();  q.ll.y = r.bottom();
+	q.lr.x = r.right(); q.lr.y = r.bottom();
+	return q;
+}
+
 } // namespace 
 
 PdfViewSession::PdfViewSession() = default;
@@ -94,9 +120,69 @@ void PdfViewSession::close()
     m_lastMsg.clear();
 }
 
-bool PdfViewSession::getPageInfo(int page, PdfPageInfo &info, QString &err)
+bool PdfViewSession::getPageInfo(int page, PdfViewPageInfo &out, QString &err)
 {
-	return false;
+	if (!m_doc) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("视图未打开"), err);
+    if (page < 0 || page >= m_doc->pageCount()) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("page 越界: %1").arg(page), err);
+
+    out.h.structSize = static_cast<int>(sizeof(PdfViewPageInfo));
+    out.h.version = PDF_EDIT_API_VERSION;
+    out.rotation = m_doc->pageRotation(page);
+    out.widthPt = 0.0;
+    out.heightPt = 0.0;
+    out.cropX = out.cropY = out.cropWPt = out.cropHPt = 0.0;
+
+    QSizeF sizePt;
+    PdfError pe;
+    if (!m_doc->pageSize(page, sizePt, pe)) {
+        const QString msg = pe.message.isEmpty() ? QStringLiteral("读取页面信息失败") : pe.message;
+        return fail(mapEngineErr(pe), msg, err);
+    }
+    out.widthPt = sizePt.width();      // IPdfDocument::pageSize 已含旋转与裁剪的显示尺寸
+    out.heightPt = sizePt.height();
+    // crop 系列 P0 口径：原点固定 0、宽高=显示尺寸（暂不暴露原始 CropBox 偏移）
+    out.cropWPt = sizePt.width();
+    out.cropHPt = sizePt.height();
+    m_lastCode = PDF_EDIT_OK;
+    m_lastMsg.clear();
+    return true;
+}
+
+bool PdfViewSession::findText(const QString &query, int page, bool caseSensitive, QVector<TextHit> &hits, QString &err)
+{
+	hits.clear();
+	if (!m_doc) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("视图未打开"), err);
+	if (page < -1 || page >= m_doc->pageCount()) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("page 越界: %1").arg(page), err);
+
+	PdfError pe;
+	QVector<PdfSearchHit> found;
+	if (!m_doc->search(query, caseSensitive, found, pe)) {
+		// 大小写敏感等引擎不支持的能力不算致命失败：按 0 命中返回
+		if (pe.code == PdfErrorCode::Unsupported) {
+			m_lastCode = PDF_EDIT_OK;
+			m_lastMsg.clear();
+			return true;
+		}
+		const QString msg = pe.message.isEmpty() ? QStringLiteral("搜索失败") : pe.message;
+		return fail(mapEngineErr(pe), msg, err);
+	}
+
+	for (const PdfSearchHit &hit : found) {
+		if (page >= 0 && hit.page != page) continue;
+		TextHit th;
+		th.page = hit.page;
+		const int rot = m_doc->pageRotation(hit.page);
+		QSizeF sz;
+		PdfError szErr;
+		if (!m_doc->pageSize(hit.page, sz, szErr)) sz = QSizeF(0, 0);
+		th.quads.reserve(hit.rectsPt.size());
+		for (const QRectF &r : hit.rectsPt)
+			th.quads.push_back(toQuad(toDisplayRect(r, rot, sz.width(), sz.height())));
+		hits.push_back(th);
+	}
+	m_lastCode = PDF_EDIT_OK;
+	m_lastMsg.clear();
+	return true;
 }
 
 bool PdfViewSession::setEngine(int engine)
@@ -152,9 +238,29 @@ bool PdfViewSession::renderPage(int page, int widthPx, int heightPx, int flags, 
     spec.targetSize = QSize(widthPx, heightPx);
     spec.annotations = (flags & 1) != 0;       // bit0=含注释
     spec.antialias = (flags & 2) != 0;         // bit1=抗锯齿
-    PdfRenderResult result;
+    
+	PdfRenderResult ans;
+	PdfError pe;
+	if (!m_doc->render(spec, ans, pe) || (ans.image.isNull())) {
+		const QString msg = pe.message.isEmpty() ? QStringLiteral("渲染失败") : pe.message;
+		return fail(mapEngineErr(pe), msg, err);
+	}
 
-	return false;
+	// 转 RGBA8888（与 Canvas ImageData 字节序一致），再深拷出纯缓冲
+	const QImage rgba = ans.image.convertToFormat(QImage::Format_RGBA8888);
+    if (rgba.isNull()) return fail(PDF_EDIT_ERR_OOM, QStringLiteral("图像格式转换失败"), err);
+    const int stride = rgba.bytesPerLine();
+    const int bytes = stride * rgba.height();
+    unsigned char *buf = static_cast<unsigned char *>(std::malloc(static_cast<size_t>(bytes)));
+    if (!buf) return fail(PDF_EDIT_ERR_OOM, QStringLiteral("内存不足"), err);
+    std::memcpy(buf, rgba.constBits(), static_cast<size_t>(bytes));
+    *outData = buf;
+    *outStride = stride;
+    *outW = rgba.width();
+    *outH = rgba.height();
+    m_lastCode = PDF_EDIT_OK;
+    m_lastMsg.clear();
+    return true;
 }
 
 bool PdfViewSession::openPath(const QString &path, const QString &password, int engine, QString &err)
@@ -166,7 +272,7 @@ bool PdfViewSession::openPath(const QString &path, const QString &password, int 
 	opts.engine = static_cast<PdfEngineId>(normalizeEngine(engine));
 
 	PdfError pe;
-    std::unique_ptr<IPdfDocument> doc = PdfEngineFactory::open(path, opt, pe);
+    std::unique_ptr<IPdfDocument> doc = PdfEngineFactory::open(path, opts, pe);
     if (!doc) {
         const QString msg = pe.message.isEmpty() ? QStringLiteral("无法打开PDF") : pe.message;
         return fail(mapEngineErr(pe), msg, err);
