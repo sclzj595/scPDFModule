@@ -49,20 +49,28 @@
 
 ```
 PdfModule/
-├─ include/scChatPdfApi.h        对外唯一 C API 头（v2.0.0 冻结）
+├─ include/
+│  ├─ scChatPdfApi.h             对外唯一 C API 头（v2.0.0 冻结）
+│  └─ scChatPdfEditApi.h         v3 编辑 / 无窗口视图 C API 头（随里程碑追加）
 ├─ src/
-│  ├─ api/                       C API 实现（PdfModuleApi）与句柄桥接（PdfModuleCore）
+│  ├─ api/                       C API 实现：PdfModuleApi（v2）/ PdfModuleCore（句柄桥接）
+│  │                             + PdfModuleEditApi（PdfEdit_* / PdfView_* 桥接）
+│  ├─ Edit/                      v3 编辑内核：PdfEditSession / PageOps / Save（其余占位，见 docs/EDIT_V3_SCHEDULE.md）
+│  ├─ View/                      无窗口视图会话 PdfViewSession（PdfView_* 委托层）
 │  ├─ ui/                        PdfPreviewWidget：预览控件（视图模式/缩放/缓存/预渲染/回调）
+│  │  └─ edit/                   v3 编辑工具 overlay / 工具状态机（M6 占位）
 │  ├─ Engine/                    引擎抽象 IPdfDocument + PdfEngineFactory（选择/回退/ini）
 │  │  ├─ poppler/                poppler-qt5 / poppler-qt6 适配
 │  │  └─ muPDF/                  MuPDF 适配
-│  ├─ Render/                    异步渲染线程层骨架（Phase 2 预留，当前未接入预览控件）
+│  ├─ Render/                    渲染线程层骨架 + PdfRenderLimits（渲染尺寸上限常量）
 │  ├─ export/                    Html2PdfExporter（wkhtmltopdf 调用）
 │  ├─ Logger/                    内置日志适配层 + 内置 spdlog 头
 │  └─ PrivateExport.h            库内导出宏
 ├─ app/                          独立预览器 scChatPdfViewer（仅通过 C API 链接使用）
+├─ tests/                        M1/M2 回归冒烟（Python ctypes，用法见 tests/README.md）
 ├─ config/scChatPdf.ini          引擎配置模板（构建时复制到产物目录，不覆盖已有配置）
 ├─ cmake/copy_if_absent.cmake    部署辅助脚本
+├─ docs/                         v3 方案 / 排期 / 多宿主对接文档
 ├─ CMakeLists.txt / CMakePresets.json
 └─ 3rdparty/                     第三方依赖（不随仓库提交，说明见 3rdparty/README.md）
 ```

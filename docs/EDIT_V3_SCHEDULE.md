@@ -32,10 +32,11 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 
 ## 2. 里程碑明细
 
-> **执行进度**：M0、M1 已完成（2026-12-28，feat/v3-edit 分支）。
-> - M0：基线 tag `v1.0.0` 冻结、默认引擎切 MuPDF、方案/排期文档、分支建立、API 骨架与桩、CMake 选项、符号门禁脚本 —— 全部完成。
-> - M1：编辑会话/快照撤销/页旋转/元数据/原子保存已落地并冒烟通过（commit `6c873b3`）；qt65-mingw/qt515-mingw 构建零错误，v2 符号完好。
-> - M1 剩余（顺延到 M2 一并做）：`PdfView_*` 无窗口渲染、`PdfEdit_OpenFromMemory`、加密/中文路径/外部阅读器回归用例补全。
+> **执行进度**（最近更新 2026-12-30，feat/v3-edit 分支）：
+> - M0：已完成 —— 基线 tag `v1.0.0` 冻结、默认引擎切 MuPDF、方案/排期文档、分支建立、API 骨架与桩、CMake 选项、符号门禁脚本。
+> - M1：已完成并冒烟通过（commit `6c873b3`）—— 编辑会话/快照撤销/页旋转/元数据/原子保存，qt65-mingw/qt515-mingw 构建零错误，v2 符号完好；收尾项 `PdfEdit_OpenFromMemory` 已在 M2 提交 `039fb6d` 落地。
+> - M2：已完成并冒烟通过（主体 commit `039fb6d`；收尾 2026-12-30）—— `PdfEditPageOps.cpp`（DeletePages/MovePage/InsertBlankPage/InsertPdf/ExtractPages/SetCropBox）、批量事务、`GetPageInfo` 完整字段（含 MediaBox）、引擎层 `IPdfDocument::pageRotation()`（MuPDF/Poppler 已实现）；无窗口视图 `src/View/PdfViewSession` 已接入桥接 `src/api/PdfModuleEditApi.cpp`（原 `PdfModuleViewApi.cpp` 合并删除，`.enable_view` 门控移除），`PdfView_OpenFromMemory` 已补齐，`PdfView_FindText` 改走 `PdfViewSession::findText`；viewer「页面」演示菜单已加（删除/上移/下移/插空白页/插入 PDF/旋转/提取/撤销/重做/批量全页旋转/保存另存为）。测试门禁：新增 `tests/smoke_v3_m2.py`（ctypes，162 项断言），`qt65-mingw` 与 `qt65-msvc` 清理重建后均 162/162 通过；冒烟暴露并修复 MSVC 侧拷贝 `pdf_default_write_options`（MuPDF 导出数据符号）读到垃圾值导致保存报 snapshot 错误的问题（改走 `pdf_init_write_options`）；本轮已同步 PLAN/SCHEDULE/HOST_INTEGRATION 三份文档与 README。
+> - M2 遗留：v2 导出符号 diff 与旧宿主替换 DLL 冒烟归入 M3 全量回归；`PdfEdit_SetPasswords` 仍为 UNSUPPORTED 桩、`maxSnapshotBytes` 未启用。
 
 ### M0 地基（已完成）
 
@@ -47,7 +48,7 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 | 验收 | 四个预设构建通过；v2 符号与 `v1.0.0` 一致；调任意 v3 接口返回 `PDF_EDIT_ERR_UNSUPPORTED`；旧宿主冒烟通过；无 Qt 应用对象时可产出页面 RGBA 缓冲 |
 | 风险/回滚 | 仅增量文件，不动 v2 实现；出问题可直接放弃 v3 桩文件 |
 
-### M1 编辑会话内核与保存（关键路径）
+### M1 编辑会话内核与保存（已完成）
 
 | 项 | 内容 |
 |---|---|
@@ -57,13 +58,14 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 | 前置 POC | 中文路径 `pdf_save_document`/`fz_output` 行为实测（若需宽路径输出封装在此步完成） |
 | 风险/回滚 | 保存策略与坐标换算是最易出错点：先落测试用例再实现；如增量保存异常，Auto 降级为 Full 作为保底 |
 
-### M2 页面 / 文档级操作
+### M2 页面 / 文档级操作（已完成）
 
 | 项 | 内容 |
 |---|---|
 | 任务 | ① `DeletePages` / `MovePage` / `InsertBlankPage` / `InsertPdf`（含源文件密码/页范围/页树插入）② `SetCropBox`（含重置）③ `ExtractPages`（提取到新文件）④ `BeginBatch/EndBatch/CancelBatch` 接入撤销栈 ⑤ 合并/拆分/提取配方用例 ⑥ `GetPageInfo` 完整字段（旋转、CropBox、MediaBox）⑦ 追加"元数据编辑"补全所有常用 key |
 | 交付物 | 页面/文档操作全部 C API 可调；viewer 加页面管理演示菜单；M1/M2 测试用例集 |
 | 验收 | 删除/插入/移动/旋转/裁剪/提取/合并后页数/顺序/尺寸/旋转正确；提取产物可独立打开；批量事务一步撤销；大页数（数百页）操作与保存无明显卡顿 |
+| 进度 | 页面操作/批量事务/MediaBox/pageRotation 已完成（`039fb6d`）；`PdfView_*` 全部实现并委托 `src/View/PdfViewSession`（含 `OpenFromMemory`/`FindText`，桥接在 `PdfModuleEditApi.cpp`）；viewer「页面」演示菜单已完成；`tests/smoke_v3_m2.py` 在 `qt65-mingw`/`qt65-msvc` 清理重建后均 162/162 通过 |
 | 依赖 | M1 完成 |
 
 ### M3 Phase 1 收口与发布 `v1.1.0`
@@ -121,7 +123,7 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 | B 预览与交互 | Qt 预览内存流重载/脏页刷新/内置 overlay（`src/ui/edit/`）+ Vue3 参考 overlay | M0（接口研究）、M4~M6 |
 | C SDK 与宿主对接 | Qt/Electron SDK 目录、CMake 配置包、导出符号门禁、对接文档、新项目联调支持 | M0、M3、M6、M7 |
 | D 测试与语料 | 测试语料库、单测/集成用例、外部阅读器验收、内存/稳定性回归 | 全里程碑持续 |
-| E Electron 桥接与无窗口视图 | `src/View/` `PdfView_*`、N-API 插件（`qt65-msvc`，x64）、`@scpdf/pdf-core` TS 封装、Vue3 示例 | M0 POC、M1、M3、M4、M6、M7 |
+| E Electron 桥接与无窗口视图 | `src/View/`（`PdfViewSession`）+ `src/api/PdfModuleEditApi.cpp`（`PdfView_*` 桥接）、N-API 插件（`qt65-msvc`，x64）、`@scpdf/pdf-core` TS 封装、Vue3 示例 | M0 POC、M1、M3、M4、M6、M7 |
 
 ---
 

@@ -1,6 +1,6 @@
 # scChatPdf v3 编辑功能设计方案
 
-- 文档状态：方案定稿（待实施）
+- 文档状态：方案定稿，实施中（进度以 [docs/EDIT_V3_SCHEDULE.md](EDIT_V3_SCHEDULE.md) 为准；最近同步 2026-12-30：M1、M2 已完成，`tests/smoke_v3_m2.py` 在 qt65-mingw/qt65-msvc 清理重建后 162/162 通过）
 - 冻结基线：git tag `v1.0.0`（commit `93bd832`，`scChatPdf 1.0.0` / C API v2.0.0）
 - 适用范围：`PdfModule` 核心 DLL（增量加入编辑能力） + 新宿主项目（link DLL，负责对接与 UI）
 
@@ -50,11 +50,12 @@
 ┌───────────────▼──────────────────────────────────────────────┐
 │ scChatPdf_qtXX.dll（本仓库，scpdf_core）                      │
 │  ├─ C API v2（冻结）：PdfModuleApi.cpp                        │
-│  ├─ C API v3（新增）：PdfModuleEditApi.cpp                    │
+│  ├─ C API v3（新增）：PdfModuleEditApi.cpp（PdfEdit_* + PdfView_*）  │
 │  ├─ 预览控件：PdfPreviewWidget（v2 视图 + v3 工具模式/overlay） │
 │  ├─ 编辑内核：src/Edit/                                       │
-│  │   PdfEditSession / PageOps / AnnotOps / ContentOps /        │
-│  │   Save / History / FontProvider / MuPdfEditDoc             │
+│  │   PdfEditSession（快照撤销/批量事务）/ PageOps / Save /     │
+│  │   AnnotOps / ContentOps / Flatten / FontProvider（占位）    │
+│  ├─ 无窗口视图：src/View/PdfViewSession（PdfView_* 会话层）     │
 │  ├─ 引擎层：MuPDF（默认，只读 + 编辑）/ Poppler（只读回退）     │
 │  ├─ 导出：Html2PdfExporter（wkhtmltopdf）                     │
 │  └─ 日志：LoggerAdapter（spdlog）                             │
@@ -67,24 +68,25 @@
 
 ```
 include/scChatPdfEditApi.h        v3 编辑 C API（独立头，内含 v2 头引用或自包含基础类型）
-src/api/PdfModuleEditApi.cpp      C API v3 桥接（句柄校验、错误缓冲、线程调度入口）
+src/api/PdfModuleEditApi.cpp      C API v3 桥接（PdfEdit_* + PdfView_*，句柄校验、错误缓冲）
+src/View/
+  PdfViewSession.h/.cpp           无窗口视图会话封装（open/openFromMemory/findText/renderPage/热切引擎/错误码）
 src/Edit/
-  PdfEditTypes.h                  编辑类型/枚举/错误码/坐标结构（无 Qt 依赖优先）
-  PdfEditSession.h/.cpp           会话生命周期、工作副本、脏页、批量事务、回调分发
-  PdfEditHistory.h/.cpp           撤销/重做（操作日志 + 内存快照）
-  PdfEditPageOps.cpp              删除/插入/移动/旋转/裁剪/提取/元数据
-  PdfEditAnnotOps.cpp             高亮/下划线/删除线/便签/手绘/形状/图片/签名/水印
-  PdfEditContentOps.cpp           文本叠加/表单/脱敏/覆盖改字/查找
-  PdfEditFlatten.cpp              注释/表单展平（POC 后落地）
-  PdfEditSave.cpp                 full/incremental 保存、原子写、备份、加密、压缩、buffer 导出
-  PdfEditFontProvider.h/.cpp      内置中文字体 + 自定义字体加载/子集化
-  MuPdfEditDoc.h/.cpp             pdf_document 封装、页坐标换算（/Rotate、CropBox、原点）
-src/ui/edit/                      （Phase 2）预览控件内的编辑工具模式与 overlay
+  PdfEditSession.h/.cpp           会话生命周期、内存工作副本、快照撤销/重做、批量事务、错误缓冲、页信息
+  PdfEditPageOps.cpp              删除/移动/插空白页/插入 PDF/提取/CropBox + 页坐标换算
+  PdfEditAnnotOps.cpp             高亮/下划线/删除线/便签/手绘/形状/图片/签名/水印（M4/M5 占位）
+  PdfEditContentOps.cpp           文本叠加/表单/脱敏/覆盖改字/查找（M5~M7 占位）
+  PdfEditFlatten.cpp              注释/表单展平（M5 占位）
+  PdfEditSave.cpp                 保存选项归一、full/incremental 序列化、buffer 导出
+  PdfEditFontProvider.h/.cpp      内置中文字体 + 自定义字体加载/子集化（M5 占位）
+src/ui/edit/                      （Phase 2）预览控件内的编辑工具模式与 overlay（M6 占位）
   PdfEditOverlay.h/.cpp           文本选区/框选/拖拽/控制点/文本输入浮层
   PdfEditToolController.h/.cpp    工具状态机 → 调用 PdfEdit 内核
 resources/fonts/                  （Phase 2）内置开源中文字体（OFL）
 docs/EDIT_V3_PLAN.md              本方案
 ```
+
+> 与初稿的差异（2026-12-30 按代码现状核对）：未单独建 `PdfEditTypes.h`、`PdfEditHistory.h/.cpp`（快照撤销内联在 `PdfEditSession`，操作日志重放未做）、`MuPdfEditDoc.h/.cpp`（编辑侧工作副本直接基于 `MuPdfContext + pdf_document*`，只读封装仍为引擎层 `MuPdfDocument`）；新增无窗口视图 `src/View/PdfViewSession`（`PdfView_*` 桥接并入 `PdfModuleEditApi.cpp`，原独立 `PdfModuleViewApi.cpp` 已合并删除）；引擎层 `IPdfDocument` 增补纯虚 `pageRotation(int page)`（MuPDF/Poppler 均已实现）。
 
 ---
 
@@ -98,6 +100,7 @@ docs/EDIT_V3_PLAN.md              本方案
 - 内存：由 DLL 返回的指针必须由对应 `PdfEdit_Free*` 释放；不得跨 CRT 释放。
 - 回调：全部在创建句柄的主线程（GUI 线程）派发；回调内禁止同步调用 `PdfEdit_Close` / `PdfModule_Preview_Detach` / `PdfModule_Destroy`（内部排队或延迟执行）。
 - 结构体：首字段 `int structSize; int version;`，调用方填 `sizeof(结构体)` 与 `PDF_EDIT_API_VERSION`，DLL 按 `structSize` 做兼容读取。
+- 页码：`PdfEdit_*` 一律 0-based（`page = -1` 表示全部页的接口见各自注释）；`PdfView_*` 桥接对外 1-based（`PdfViewSession` 内部 0-based，桥接 ±1；口径见 `docs/HOST_INTEGRATION.md` §2「实现口径」）。
 
 错误码草案：
 
@@ -137,6 +140,7 @@ typedef struct {
     int rotation;          // 0/90/180/270（显示方向抵消后的绝对角度）
     double widthPt, heightPt;
     double cropX, cropY, cropWPt, cropHPt;
+    double mediaX, mediaY, mediaWPt, mediaHPt;   // M2 追加：MediaBox（用户空间坐标）
 } PdfEditPageInfo;
 ```
 
@@ -455,13 +459,12 @@ PdfEdit_Close(edit);
 
 ### 4.2 撤销 / 重做
 
-- MuPDF 没有内建 undo。采用 **操作日志 + 周期快照**：
-  - 每次编辑记录为类型化命令（含参数），用于重放；
-  - 同时按字节预算缓存内存快照（`fz_buffer` 序列化结果），超过上限淘汰最旧快照；
-  - `Undo`：优先恢复最近快照 + 重放少量命令；无快照时从原始打开 buffer 重放。
-  - `Batch`（如批量水印）整体视作一步。
-- 上限默认 `maxSteps=50`、`maxSnapshotBytes=64MB`，可配置；超限仅保留最近步骤。
-- 所有 `Undo/Redo/Save` 互斥，同一时刻仅一个变更操作。
+- MuPDF 没有内建 undo。当前实现（`PdfEditSession`）为 **全量内存快照**：
+  - 每次修改前 `snapshotBeforeMutation` 把当前工作副本序列化为字节快照压入撤销栈（明文、`garbage=0`），并清空重做栈；`Undo`/`Redo` 即换回相邻快照。
+  - 步数上限默认 `maxSteps=20`，由 `PdfEdit_SetHistoryLimit` 调整（超出按 FIFO 淘汰最旧快照）；`maxSnapshotBytes` 参数暂未启用（预留，M7 再补字节预算）。
+  - 事务 `BeginBatch` 时压一份起点快照，事务内修改不再压栈/清重做；失败或 `CancelBatch` 用起点快照整体回滚并复位事务状态，`EndBatch` 提交后事务内全部变更合并为一步撤销。
+  - 初稿设想的"操作日志 + 重放"未实现，后续如体积/性能需要再补。
+- 所有 `Undo/Redo/Save` 互斥，同一时刻仅一个变更操作；`Save` 成功后清空历史并更新基线。
 
 ### 4.3 保存流程
 
@@ -477,7 +480,8 @@ PdfEdit_Close(edit);
 ### 4.4 坐标与页面几何
 
 - 对外统一：显示坐标 pt（左上原点、宽高取 `fz_bound_page` 结果，含旋转与裁剪）。
-- 内部换算：`fz_page_transform`/`fz_bound_page` 得到页面变换矩阵 `page->ctm`，显示坐标 ↔ PDF 用户空间用其逆矩阵；统一封装在 `MuPdfEditDoc::displayToPdf/dto`，所有 Ops 只接受显示坐标。
+- 内部换算：编辑侧用 `pdf_page_obj_transform_box(..., FZ_CROP_BOX)` 取页面变换矩阵，显示坐标 ↔ PDF 用户空间用其逆矩阵；换算统一封装在 `PdfEditSession` / `PdfEditPageOps`，所有 Ops 只接受显示坐标。
+- 只读侧：`IPdfDocument` 已增补 `pageRotation(int page)`（MuPDF/Poppler 均已实现），供 `PdfView_GetPageInfo` 返回 `/Rotate` 与 `PdfView_FindText` 把命中 quad 从"未旋转 top-left pt"换算到显示坐标。
 - 测试用例必须覆盖：A4 常规、`/Rotate 90/180/270`、CropBox 偏移/非零 MediaBox 原点、混合旋转页。
 
 ### 4.5 注释与外观
@@ -649,7 +653,7 @@ target_link_libraries(NewApp PRIVATE scChatPdf Qt6::Widgets)
 
 ### Phase 1：内核 + 文档/页面级（先解决"只能看"）
 
-- `src/Edit/` 骨架：`PdfEditSession / History / Save / PageOps / MuPdfEditDoc / FontProvider(接口预留)`
+- `src/Edit/`：`PdfEditSession / Save / PageOps / AnnotOps(占位) / ContentOps(占位) / Flatten(占位) / FontProvider(占位)`；无窗口视图 `src/View/PdfViewSession`（`PdfView_*` 桥接在 `PdfModuleEditApi.cpp`）
 - 功能：打开（含密码/权限）、保存/另存（原子写+备份）、full/incremental、加密/解密/权限、压缩、元数据、删页/插空白/插入 PDF/移动/旋转/裁剪/提取（合并拆分配方）
 - `include/scChatPdfEditApi.h`、`PdfModuleEditApi.cpp`、SDK 打包、viewer 演示菜单
 - 验收：页面级操作保存后外部阅读器（SumatraPDF/Chrome）显示一致；未授权/损坏/中文路径用例通过；旧宿主替换 DLL 冒烟通过
@@ -697,5 +701,3 @@ target_link_libraries(NewApp PRIVATE scChatPdf Qt6::Widgets)
 1. Electron 桥接优先选 N-API 原生插件（推荐默认，插件跑在 `utilityProcess`）还是 sidecar 本地服务进程（隔离好、便于后续 Web/多端）？
 2. 是否接受随 DLL 分发内置开源中文字体（OFL，约 10MB 级）并可被子集化。
 3. 保存默认策略：默认另存/覆盖时自动 `.bak` 备份 + 原子写。
-3. 是否接受随 DLL 分发内置开源中文字体（OFL，约 10MB 级）并可被子集化。
-4. 保存默认策略：默认另存/覆盖时自动 `.bak` 备份 + 原子写。

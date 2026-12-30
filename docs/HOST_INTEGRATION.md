@@ -51,6 +51,8 @@
 
 用于 Electron / QML / 自绘 UI 的只读预览与编辑态渲染。
 
+**实现状态（2026-12-30，与代码同步）**：`PdfView_*` 桥接位于 `src/api/PdfModuleEditApi.cpp`（`SC_PDF_ENABLE_EDIT=ON` 时编入 `scChatPdf` DLL），委托 `src/View/PdfViewSession`（`scpdf_core` 内，`src/CMakeLists.txt` 的 `.enable_view` 门控已移除，始终参与构建）；会话经 `PdfEngineFactory` / `IPdfDocument` 调 MuPDF / Poppler。`PdfView_OpenFromMemory` 已通过 `QTemporaryFile` 落盘 + `openPath()` 实现，`PdfView_FindText` 走 `PdfViewSession::findText`（复用引擎 `search()` 与 `/Rotate` 换算）。
+
 ```c
 typedef void* PdfViewHandle;
 
@@ -87,16 +89,13 @@ int  PdfView_RenderPage(PdfViewHandle h, int page,
                         PdfImageView* out, char* err, int errLen);
 void PdfView_FreeImage(PdfImageView* view);
 
-// 文本几何（与编辑 API 共用底层实现）
+// 文本几何（与编辑 API 共用底层实现）；返回的 hits 用 PdfEdit_FreeHits(hits, count) 释放
 int  PdfView_FindText(PdfViewHandle h, const char* query, int page /*-1=全部*/,
                       int caseSensitive, PdfEditTextHit** outHits, int* outCount,
                       char* err, int errLen);
-int  PdfView_GetTextQuadsInRects(PdfViewHandle h, int page,
-                                 const PdfEditRect* rects, int rectCount,
-                                 PdfEditQuad** outQuads, int* outCount,
-                                 char* err, int errLen);
+// 注：PdfView_GetTextQuadsInRects 属于 M4 规划，当前头文件尚未声明
 
-// 编辑态渲染（从 PdfEditHandle 的内存工作副本渲染，不落盘）
+// 编辑态渲染（从 PdfEditHandle 的内存工作副本渲染，不落盘；当前为桩，M6 落地）
 int  PdfEdit_RenderPage(PdfEditHandle hEdit, int page,
                         int widthPx, int heightPx, int flags,
                         PdfImageView* out, char* err, int errLen);
@@ -104,9 +103,20 @@ int  PdfEdit_RenderPage(PdfEditHandle hEdit, int page,
 
 约定：
 
-- 尺寸由调用方按"页面显示尺寸 × 缩放 × devicePixelRatio"算好传入，DLL 只做 clamp（复用 MuPDF 渲染带/上限保护）。
+- 尺寸由调用方按"页面显示尺寸 × 缩放 × devicePixelRatio"算好传入；桥接层通过 `PdfViewSession::renderPage` 渲染，已按 `PdfRenderLimits.h` 做上限校验（单边 8192 px、总像素 64M，超限返回 `PDF_EDIT_ERR_INVALID_ARG`）。
 - `PdfViewHandle` 不要求 `QApplication/QWidget`，但需实测 MuPDF/Poppler 渲染路径在无 `QGuiApplication` 环境下可用（见风险项 POC）；如个别路径依赖 Qt GUI 应用对象，优先在 DLL 内去掉该依赖，而不是逼 Electron 创建 Qt 事件循环。
 - 线程：每个句柄同一时刻只在一个工作线程使用；Electron 侧在 `utilityProcess`/worker 内串行调用，渲染与编辑互不阻塞界面线程。
+
+实现口径（`src/api/PdfModuleEditApi.cpp` + `src/View/PdfViewSession`，2026-12-30）：
+
+- **页码**：`PdfView_*` 桥接对外 `page` 一律 **1-based**（`1..GetPageCount()`）；`PdfViewSession` 内部与 `PdfEdit_*` 同为 0-based，桥接做 ±1 换算。`PdfView_FindText` 的 `page` 传 `-1`（或任意 `<0`）表示全部页，返回 `PdfEditTextHit.page` 同为 1-based；传 `0` 返回 0 命中。
+- **结构体头**：`PdfView_GetPageInfo` 与 `PdfEdit_GetPageInfo` 口径一致：调用方先填 `h.structSize = sizeof(PdfViewPageInfo)`（不足返回 `PDF_EDIT_ERR_INVALID_ARG`），DLL 输出时回填 `structSize` 与 `version = PDF_EDIT_API_VERSION`。
+- **页信息**：`rotation = IPdfDocument::pageRotation(page)`；`widthPt/heightPt` 为显示尺寸（含 `/Rotate` 与 CropBox）；`cropX/cropY` 目前固定 0、`cropWPt/cropHPt` 等于显示尺寸（P0 口径，尚未暴露原始 CropBox 偏移）。
+- **渲染**：输出 `QImage::Format_RGBA8888` 字节序（`format=0`，`stride` 可能大于 `width*4`）；缓冲由 `std::malloc` 分配，`PdfView_FreeImage` 释放并清零全部字段。
+- **引擎名**：`PdfView_GetEngineName` 返回 `IPdfDocument::info().engineName` 的 UTF-8 文本（截断至 `bufLen - 1` 并补 `\0`，返回写入字节数）；空句柄/空缓冲返回 0。
+- **引擎切换**：`PdfView_SetEngine` 调 `PdfViewSession::setEngine` 热切换引擎并重开当前文档（失败保留旧文档与原引擎）；`engine` 取值 0 Auto / 1 Poppler / 2 MuPDF，`PdfView_Open` / `PdfView_OpenFromMemory` 对越界值返回 `PDF_EDIT_ERR_INVALID_ARG`。
+- **查找**：`PdfView_FindText` 走 `PdfViewSession::findText` → `IPdfDocument::search()`，命中 quad 从"未旋转 top-left pt"按页 `/Rotate` 换算到显示坐标；`caseSensitive` 遇到引擎返回 `Unsupported` 时按 0 命中返回 `PDF_EDIT_OK`；空 query/空输出指针返回 `PDF_EDIT_ERR_INVALID_ARG`，页码越界返回 `PDF_EDIT_ERR_INVALID_ARG`。
+- **错误码映射**：`PasswordRequired → PASSWORD`、`BadPassword → BAD_PASSWORD`、`OpenFailed/Corrupt → CORRUPT`、`Unsupported → UNSUPPORTED`、`RenderFailed → INTERNAL`、`OutOfMemory → OOM`、`Cancelled → CANCELLED`（前缀均为 `PDF_EDIT_ERR_`）；空句柄统一返回 `PDF_EDIT_ERR_NOT_OPEN`（`GetEngineName` 返回 0，`SetEngine`/`Close`/`FreeImage` 空句柄安全无操作）。
 
 ### 2.1 Electron（Vue3）前端职责
 
@@ -171,6 +181,8 @@ class PdfEdit {
 | 保存/加密/压缩/脱敏/表单 | `PdfEdit_*` | `PdfEdit_*` | `PdfEdit_*` |
 | 交付 SDK | `scChatPdf-sdk-<qt>-<toolchain>` | 同左 | `scpdf-electron/`（MSVC x64） |
 
+> 注：`PdfEdit_RenderPage` 目前仍为桩（返回 `PDF_EDIT_ERR_UNSUPPORTED`，随 M6 工作副本渲染落地）；`PdfView_*` 已全量可用（含 `OpenFromMemory`、`FindText`）。
+
 工具链匹配：
 
 - Qt 宿主：与 DLL 同 Qt 大/小版本 + 同编译器 kit（MinGW ↔ mingw 预设，MSVC ↔ msvc 预设）。
@@ -219,8 +231,8 @@ dist/
 ## 7. 排期影响（并入 `EDIT_V3_SCHEDULE.md`）
 
 - **M0**：增加无窗口渲染 POC（确认不创建 Qt 应用对象能出 RGBA 缓冲）。
-- **M1**：增加 `PdfView_*` 基础无窗口视图 API（打开/页信息/`RenderPage`/释放），与编辑内核并行。
+- **M1**：增加 `PdfView_*` 基础无窗口视图 API（打开/页信息/`RenderPage`/释放），与编辑内核并行（已随 M2 落地：`src/api/PdfModuleEditApi.cpp` 桥接 + `src/View/PdfViewSession`，`OpenFromMemory` 已实现）。
 - **M2/M3**：M3 交付 Electron SDK 雏形（N-API 插件 + `@scpdf/pdf-core` 类型封装 + Vue3 最小渲染示例），让 Electron 新项目可在 M3 就接入只读 + 页面/文档级编辑。
-- **M4**：`FindText/GetTextQuadsInRects` 同时挂到 `PdfView_*` 与 `PdfEdit_*`，供 Vue3 overlay 与 Qt overlay 共用。
+- **M4**：`FindText/GetTextQuadsInRects` 同时挂到 `PdfView_*` 与 `PdfEdit_*`，供 Vue3 overlay 与 Qt overlay 共用（`PdfView_FindText` 已先行落地；`PdfEdit_FindText` / `GetTextQuadsInRects` 仍为桩）。
 - **M6**：Qt 宿主用 DLL 内置 overlay + `BindPreview` 自动刷新；Electron 宿主用 Vue3 overlay + `PdfEdit_RenderPage` 脏页刷新；两者共用回调与编辑内核。
 - **M7**：补齐 Electron SDK 最终版、JS 类型文档与双宿主验收（Vue3 overlay 覆盖高亮/脱敏/文本/签名等）。
