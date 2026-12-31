@@ -5,6 +5,8 @@
 #include <QFile>
 #include <QString>
 
+#include <mupdf/pdf.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -292,10 +294,45 @@ bool PdfEditSession::flattenAnnotations(const int *pages, int pageCount, int fla
 	if (!normalizePageList(pages, pageCount, m_pageCount, pageList, pageErr)) {
 		return fail(PDF_EDIT_ERR_INVALID_ARG, pageErr, err);
 	}
+	if (flags != 0) {
+		return fail(PDF_EDIT_ERR_INVALID_ARG,
+					QStringLiteral("FlattenAnnotations 的 flags 当前仅支持 0（POC）"), err);
+	}
+
+	// 含表单 Widget 的页先拒绝（错误码按头文件契约返回 INVALID_ARG），
+	// 避免整页栅格后删除 /Annots 让 /AcroForm 残留悬空引用
+	fz_context *c = m_ctx.get();
+	bool hasWidget = false;
+	fz_var(hasWidget);
+	fz_try(c) {
+		for (int p : pageList) {
+			pdf_obj *pageObj = pdf_lookup_page_obj(c, m_doc, p);
+			if (!pageObj) continue;
+			pdf_obj *annots = pdf_dict_get(c, pageObj, PDF_NAME(Annots));
+			if (!pdf_is_array(c, annots)) continue;
+			for (int i = 0; i < pdf_array_len(c, annots); ++i) {
+				pdf_obj *a = pdf_array_get(c, annots, i);
+				if (pdf_name_eq(c, pdf_dict_get(c, a, PDF_NAME(Subtype)), PDF_NAME(Widget))) {
+					hasWidget = true;
+					break;
+				}
+			}
+			if (hasWidget) break;
+		}
+	}
+	fz_catch(c) {
+		return fail(PDF_EDIT_ERR_INTERNAL,
+					QStringLiteral("展平前检查表单控件失败: %1").arg(QString::fromUtf8(fz_caught_message(c))),
+					err);
+	}
+	if (hasWidget) {
+		return fail(PDF_EDIT_ERR_INVALID_ARG,
+					QStringLiteral("该页含表单控件，FlattenAnnotations 暂不支持；请先使用 FlattenForm"),
+					err);
+	}
 
 	if (!snapshotBeforeMutation(err)) return false;
 
-	fz_context *c = m_ctx.get();
 	std::string opErr;
 	bool ok = false;
 	fz_var(ok);

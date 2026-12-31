@@ -123,10 +123,10 @@ bool PdfEditSession::textQuadsInRects(int page, const PdfEditRect *rects, int re
 	fz_stext_page *stext = nullptr;
 	bool failed = false;
 	QString msg;
-	QVector<QRectF> lineRects;
+	QVector<PdfEditQuad> lineQuads;
 	fz_var(pg);
 	fz_var(stext);
-	fz_var(lineRects);
+	fz_var(lineQuads);
 
 	fz_try(c) {
 		pg = fz_load_page(c, reinterpret_cast<fz_document *>(m_doc), page);
@@ -139,7 +139,8 @@ bool PdfEditSession::textQuadsInRects(int page, const PdfEditRect *rects, int re
 				if (block->type != FZ_STEXT_BLOCK_TEXT) continue;
 				for (fz_stext_line *line = block->u.t.first_line; line; line = line->next) {
 					bool hitAny = false;
-					float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+					fz_quad first{};
+					fz_quad last{};
 					for (fz_stext_char *ch = line->first_char; ch; ch = ch->next) {
 						const fz_rect cb = geom::quadBounds(ch->quad);
 						if (!selectors.empty()) {
@@ -154,17 +155,21 @@ bool PdfEditSession::textQuadsInRects(int page, const PdfEditRect *rects, int re
 							if (!hit) continue;
 						}
 						if (!hitAny) {
-							x0 = cb.x0; y0 = cb.y0; x1 = cb.x1; y1 = cb.y1;
+							first = ch->quad;
 							hitAny = true;
-						} else {
-							x0 = std::min(x0, cb.x0);
-							y0 = std::min(y0, cb.y0);
-							x1 = std::max(x1, cb.x1);
-							y1 = std::max(y1, cb.y1);
 						}
+						last = ch->quad;
 					}
-					if (hitAny)
-						lineRects.append(QRectF(QPointF(x0, y0), QPointF(x1, y1)));
+					if (hitAny) {
+						// 首字符的 ul/ll + 末字符的 ur/lr 组成定向行四边形，
+						// 保留旋转文字/旋转页的行方向，供下划线等标注沿基线绘制
+						PdfEditQuad q;
+						q.ul = geom::fromFzPoint(first.ul);
+						q.ur = geom::fromFzPoint(last.ur);
+						q.ll = geom::fromFzPoint(first.ll);
+						q.lr = geom::fromFzPoint(last.lr);
+						lineQuads.append(q);
+					}
 				}
 			}
 		}
@@ -183,11 +188,7 @@ bool PdfEditSession::textQuadsInRects(int page, const PdfEditRect *rects, int re
 					msg.isEmpty() ? QStringLiteral("文本几何提取失败") : msg, err);
 	}
 
-	outQuads.reserve(lineRects.size());
-	for (const QRectF &r : lineRects)
-		outQuads.push_back(geom::axisAlignedQuad(
-			static_cast<float>(r.left()), static_cast<float>(r.top()),
-			static_cast<float>(r.right()), static_cast<float>(r.bottom())));
+	outQuads = lineQuads;
 	m_lastCode = PDF_EDIT_OK;
 	m_lastMsg.clear();
 	return true;

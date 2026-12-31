@@ -203,14 +203,22 @@ std::unique_ptr<IPdfDocument> MuPdfDocument::openInternal(const QString &path, c
 		return nullptr;
 	}
 
-	// stream 打开文档   交给MuPDF  不自己drop
+	// fz_open_document_with_stream 只保留自己的引用，调用方必须释放本地 stream 引用；
+	// 成功/失败都在 fz_always 中 drop，避免泄漏 fz_stream 及文件路径下的文件句柄
 	fz_document* doc = nullptr;
 	fz_var(doc);
 	failed = 0;
 
 	fz_try(ctx) {
 		doc = fz_open_document_with_stream(ctx, "application/pdf", stream);
-	} fz_catch(ctx) {
+	}
+	fz_always(ctx) {
+		if (stream) {
+			fz_drop_stream(ctx, stream);
+			stream = nullptr;
+		}
+	}
+	fz_catch(ctx) {
 		failed = 1;
 		err = caughtMuPdfError(ctx, PdfErrorCode::OpenFailed, "open-document");
 	}
@@ -561,7 +569,8 @@ bool MuPdfDocument::search(const QString &query, bool caseSensitive, QVector<Pdf
 	return true;
 }
 
-bool MuPdfDocument::textLineRectsInRects(int page, const QVector<QRectF> &rects, QVector<QRectF> &out, PdfError &err)
+bool MuPdfDocument::textLineQuadsInRects(int page, const QVector<QRectF> &rects,
+										 QVector<PdfTextQuad> &out, PdfError &err)
 {
 #ifdef QT_DEBUG
 	Q_ASSERT(d->ownerThread == QThread::currentThread());
@@ -597,55 +606,63 @@ bool MuPdfDocument::textLineRectsInRects(int page, const QVector<QRectF> &rects,
 	fz_var(stext);
 	fz_try(ctx) {
 		stext = fz_new_stext_page_from_page(ctx, p.get(), nullptr);
-	} fz_catch(ctx) {
-		failed = 1;
-		err = caughtMuPdfError(ctx, PdfErrorCode::RenderFailed, "text-line-rects");
-	}
-	if (failed || !stext) {
-		if (!failed) err = muPdfError(PdfErrorCode::RenderFailed, QStringLiteral("stext 为空"));
-		return false;
-	}
-
-	// 逐文本行聚合：把与选择矩形相交的字符 quad 求并集 bbox，每行输出一个 quad
-	out.reserve(64);
-	for (fz_stext_block *block = stext->first_block; block; block = block->next) {
-		if (block->type != FZ_STEXT_BLOCK_TEXT) continue;
-		for (fz_stext_line *line = block->u.t.first_line; line; line = line->next) {
-			bool hitAny = false;
-			float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
-			for (fz_stext_char *ch = line->first_char; ch; ch = ch->next) {
-				const fz_quad &q = ch->quad;
-				const float cx0 = std::min(std::min(q.ul.x, q.ur.x), std::min(q.ll.x, q.lr.x));
-				const float cy0 = std::min(std::min(q.ul.y, q.ur.y), std::min(q.ll.y, q.lr.y));
-				const float cx1 = std::max(std::max(q.ul.x, q.ur.x), std::max(q.ll.x, q.lr.x));
-				const float cy1 = std::max(std::max(q.ul.y, q.ur.y), std::max(q.ll.y, q.lr.y));
-				if (!selectors.empty()) {
-					bool hit = false;
-					for (const fz_rect &sel : selectors) {
-						if (cx0 < sel.x1 && cx1 > sel.x0 && cy0 < sel.y1 && cy1 > sel.y0) {
-							hit = true;
-							break;
+		if (!stext) {
+			failed = 2;
+		} else {
+			// 逐文本行聚合命中字符：首字符的 ul/ll + 末字符的 ur/lr 组成定向四边形，
+			// 保留旋转文字/旋转页的行方向（不能再退化成轴对齐 bbox）
+			out.reserve(64);
+			for (fz_stext_block *block = stext->first_block; block; block = block->next) {
+				if (block->type != FZ_STEXT_BLOCK_TEXT) continue;
+				for (fz_stext_line *line = block->u.t.first_line; line; line = line->next) {
+					bool hitAny = false;
+					fz_quad first{};
+					fz_quad last{};
+					for (fz_stext_char *ch = line->first_char; ch; ch = ch->next) {
+						const fz_quad &q = ch->quad;
+						const float cx0 = std::min(std::min(q.ul.x, q.ur.x), std::min(q.ll.x, q.lr.x));
+						const float cy0 = std::min(std::min(q.ul.y, q.ur.y), std::min(q.ll.y, q.lr.y));
+						const float cx1 = std::max(std::max(q.ul.x, q.ur.x), std::max(q.ll.x, q.lr.x));
+						const float cy1 = std::max(std::max(q.ul.y, q.ur.y), std::max(q.ll.y, q.lr.y));
+						if (!selectors.empty()) {
+							bool hit = false;
+							for (const fz_rect &sel : selectors) {
+								if (cx0 < sel.x1 && cx1 > sel.x0 && cy0 < sel.y1 && cy1 > sel.y0) {
+									hit = true;
+									break;
+								}
+							}
+							if (!hit) continue;
 						}
+						if (!hitAny) {
+							first = q;
+							hitAny = true;
+						}
+						last = q;
 					}
-					if (!hit) continue;
-				}
-				if (!hitAny) {
-					x0 = cx0; y0 = cy0; x1 = cx1; y1 = cy1;
-					hitAny = true;
-				} else {
-					x0 = std::min(x0, cx0);
-					y0 = std::min(y0, cy0);
-					x1 = std::max(x1, cx1);
-					y1 = std::max(y1, cy1);
+					if (hitAny) {
+						PdfTextQuad tq;
+						tq.ul = QPointF(first.ul.x, first.ul.y);
+						tq.ur = QPointF(last.ur.x, last.ur.y);
+						tq.ll = QPointF(first.ll.x, first.ll.y);
+						tq.lr = QPointF(last.lr.x, last.lr.y);
+						out.append(tq);
+					}
 				}
 			}
-			if (hitAny)
-				out.append(QRectF(QPointF(x0, y0), QPointF(x1, y1)));
 		}
 	}
-
-	fz_drop_stext_page(ctx, stext);
-	return true;
+	fz_always(ctx) {
+		if (stext) fz_drop_stext_page(ctx, stext);
+	}
+	fz_catch(ctx) {
+		failed = 1;
+		err = caughtMuPdfError(ctx, PdfErrorCode::RenderFailed, "text-line-quads");
+	}
+	if (failed == 2 && err.ok()) {
+		err = muPdfError(PdfErrorCode::RenderFailed, QStringLiteral("stext 为空"));
+	}
+	return failed == 0;
 }
 
 void MuPdfDocument::requestCancel()

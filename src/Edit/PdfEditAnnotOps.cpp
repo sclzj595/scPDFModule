@@ -1,5 +1,6 @@
 #include "PdfEditSession.h"
 #include "PdfEditGeometry.h"
+#include "PdfEditOverlayOps.h"
 
 #include "muPDF/MuPdfErrorMap.h"
 
@@ -124,14 +125,6 @@ void applyBorderAndOpacity(fz_context *c, pdf_annot *a, const ResolvedStyle &st)
 		pdf_add_annot_border_dash_item(c, a, 2.0f);
 	}
 	pdf_set_annot_opacity(c, a, st.opacity);
-}
-
-bool textIsAscii(const QString &text)
-{
-	for (const QChar ch : text) {
-		if (ch.unicode() > 0x7f) return false;
-	}
-	return true;
 }
 
 struct RawAnnot {
@@ -271,8 +264,7 @@ bool PdfEditSession::addFreeText(int page, PdfEditRect rect, const QString &text
 
 	const ResolvedStyle st = resolveStyle(style, AnnotPreset::FreeText);
 	const QByteArray utf8 = text.toUtf8();
-	// MuPDF 内置 CJK 字体名 "ChinaS"（不嵌入，M5 换嵌入字体）；ASCII 用 Helv
-	const char *fontName = textIsAscii(text) ? "Helv" : "ChinaS";
+	const std::string utf8Text(utf8.constData(), static_cast<size_t>(utf8.size()));
 	const fz_rect box = geom::toFzRect(rect);
 
 	if (!snapshotBeforeMutation(err)) return false;
@@ -294,7 +286,8 @@ bool PdfEditSession::addFreeText(int page, PdfEditRect rect, const QString &text
 			pdf_set_annot_rect(c, annot, box);
 			pdf_set_annot_contents(c, annot, utf8.constData());
 			float rgb[3] = {st.color[0], st.color[1], st.color[2]};
-			pdf_set_annot_default_appearance(c, annot, fontName, st.fontSize, 3, rgb);
+			// 先用 MuPDF 临时生成基础注解属性（随后由自包含 /AP 覆盖，不再依赖未嵌入的 ChinaS）
+			pdf_set_annot_default_appearance(c, annot, "Helv", st.fontSize, 3, rgb);
 			pdf_set_annot_quadding(c, annot, st.alignment);
 			if (st.hasInterior) {
 				float ic[3] = {st.interior[0], st.interior[1], st.interior[2]};
@@ -312,6 +305,33 @@ bool PdfEditSession::addFreeText(int page, PdfEditRect rect, const QString &text
 			if (st.rotateDeg == 90 || st.rotateDeg == 180 || st.rotateDeg == 270)
 				pdf_dict_put_int(c, pdf_annot_obj(c, annot), PDF_NAME(Rotate), st.rotateDeg);
 			pdf_update_annot(c, annot);
+
+			OverlayRect orect;
+			orect.x = rect.x;
+			orect.y = rect.y;
+			orect.w = rect.w;
+			orect.h = rect.h;
+			OverlayFreeTextStyle fst;
+			fst.fontSizePt = st.fontSize;
+			fst.lineHeight = 1.2;
+			fst.alignment = st.alignment;
+			fst.hasColor = true;
+			fst.colorR = static_cast<unsigned char>(std::lround(std::max(0.0f, std::min(1.0f, st.color[0])) * 255.0f));
+			fst.colorG = static_cast<unsigned char>(std::lround(std::max(0.0f, std::min(1.0f, st.color[1])) * 255.0f));
+			fst.colorB = static_cast<unsigned char>(std::lround(std::max(0.0f, std::min(1.0f, st.color[2])) * 255.0f));
+			fst.hasInterior = st.hasInterior;
+			fst.interiorR = static_cast<unsigned char>(std::lround(std::max(0.0f, std::min(1.0f, st.interior[0])) * 255.0f));
+			fst.interiorG = static_cast<unsigned char>(std::lround(std::max(0.0f, std::min(1.0f, st.interior[1])) * 255.0f));
+			fst.interiorB = static_cast<unsigned char>(std::lround(std::max(0.0f, std::min(1.0f, st.interior[2])) * 255.0f));
+			fst.strokeWidth = st.strokeWidth;
+			fst.dash = st.dash;
+			fst.opacity = st.opacity;
+			fst.rotateDeg = st.rotateDeg;
+			std::string apErr;
+			if (!overlaySetFreeTextAppearance(c, m_doc, page, annot, orect, utf8Text, fst, m_fonts, apErr)) {
+				failed = 1;
+				msg = QString::fromUtf8(apErr.c_str());
+			}
 		}
 	}
 	fz_always(c) {

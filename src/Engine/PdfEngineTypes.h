@@ -2,6 +2,7 @@
 #define PDF_ENGINE_TYPES_H
 
 #include <QImage>
+#include <QPointF>
 #include <QRectF>
 #include <QSizeF>
 #include <QString>
@@ -81,7 +82,17 @@ struct PdfRenderResult {
 
 struct PdfSearchHit {
 	int page = 0;
-	QVector<QRectF> rectsPt;   // 页面坐标、未旋转、top-left 原点
+	// 搜索命中框，top-left 原点；MuPDF 已返回页面显示坐标（含 /Rotate/CropBox），
+	// Poppler 返回未旋转页面坐标，由 View 层按引擎决定是否做显示变换
+	QVector<QRectF> rectsPt;
+};
+
+// 文本行定向四边形（页面显示坐标，四角顺序与 fz_quad 一致：ul->ur 为行方向，ll->lr 为行方向）
+struct PdfTextQuad {
+	QPointF ul;
+	QPointF ur;
+	QPointF ll;
+	QPointF lr;
 };
 
 struct PdfOpenOptions {

@@ -59,6 +59,16 @@ PdfEditQuad toQuad(const QRectF &r)
 	return q;
 }
 
+PdfEditQuad toEditQuad(const PdfTextQuad &q)
+{
+	PdfEditQuad out{};
+	out.ul.x = q.ul.x(); out.ul.y = q.ul.y();
+	out.ur.x = q.ur.x(); out.ur.y = q.ur.y();
+	out.ll.x = q.ll.x(); out.ll.y = q.ll.y();
+	out.lr.x = q.lr.x(); out.lr.y = q.lr.y();
+	return out;
+}
+
 } // namespace
 
 PdfViewSession::PdfViewSession() = default;
@@ -167,6 +177,9 @@ bool PdfViewSession::findText(const QString &query, int page, bool caseSensitive
 		return fail(mapEngineErr(pe), msg, err);
 	}
 
+	// MuPDF 的 fz_search_page 返回 fitz 显示坐标（含 /Rotate/CropBox），不能再做一次
+	// toDisplayRect；Poppler 的 search 返回未旋转页面坐标，沿用原有显示换算
+	const bool alreadyDisplay = (m_doc->info().engine == PdfEngineId::MuPDF);
 	for (const PdfSearchHit &hit : found) {
 		if (page >= 0 && hit.page != page) continue;
 		TextHit th;
@@ -176,8 +189,12 @@ bool PdfViewSession::findText(const QString &query, int page, bool caseSensitive
 		PdfError szErr;
 		if (!m_doc->pageSize(hit.page, sz, szErr)) sz = QSizeF(0, 0);
 		th.quads.reserve(hit.rectsPt.size());
-		for (const QRectF &r : hit.rectsPt)
-			th.quads.push_back(toQuad(toDisplayRect(r, rot, sz.width(), sz.height())));
+		for (const QRectF &r : hit.rectsPt) {
+			if (alreadyDisplay)
+				th.quads.push_back(toQuad(r));
+			else
+				th.quads.push_back(toQuad(toDisplayRect(r, rot, sz.width(), sz.height())));
+		}
 		hits.push_back(th);
 	}
 	m_lastCode = PDF_EDIT_OK;
@@ -202,15 +219,15 @@ bool PdfViewSession::textQuadsInRects(int page, const PdfEditRect *rects, int re
 	}
 
 	PdfError pe;
-	QVector<QRectF> lines;
-	if (!m_doc->textLineRectsInRects(page, sel, lines, pe)) {
+	QVector<PdfTextQuad> lines;
+	if (!m_doc->textLineQuadsInRects(page, sel, lines, pe)) {
 		const QString msg = pe.message.isEmpty() ? QStringLiteral("文本行几何提取失败") : pe.message;
 		return fail(mapEngineErr(pe), msg, err);
 	}
-	// 引擎返回的已是显示坐标（含 /Rotate 与 CropBox），直接 toQuad，不再 toDisplayRect
+	// 引擎返回的已是显示坐标（含 /Rotate 与 CropBox）的定向四边形，直接转换
 	outQuads.reserve(lines.size());
-	for (const QRectF &r : lines)
-		outQuads.push_back(toQuad(r));
+	for (const PdfTextQuad &q : lines)
+		outQuads.push_back(toEditQuad(q));
 	m_lastCode = PDF_EDIT_OK;
 	m_lastMsg.clear();
 	return true;

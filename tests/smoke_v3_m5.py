@@ -7,11 +7,15 @@
 
 默认使用 build/qt65-mingw/bin（也可用环境变量 SCPDF_BIN_DIR 覆盖）。
 覆盖范围:
-  - PdfEdit_ResolveTextFont: 内置/近似/文档嵌入复用/子集缺字 PARTIAL；令牌 @resolved:n
-  - PdfEdit_AddTextBox: 内置字体、@document 复用、@resolved 令牌、缺字整段 fallback、Undo/Redo
-  - PdfEdit_AddImage: 透明 PNG、keepAspect、非法路径/矩形
-  - PdfEdit_AddWatermark: 文字水印全部页、图片水印指定页+平铺、文字/图片互斥校验
-  - PdfEdit_FlattenAnnotations(POC): 注解消失、原文字保留、Undo/Redo 恢复、栅格位图写入
+  - PdfEdit_ResolveTextFont: 内置/近似/文档嵌入复用/跨页扫描/子集缺字 PARTIAL；令牌 @resolved:n
+  - PdfEdit_AddTextBox: 内置字体、@document 复用（本页/跨页空白页）、@resolved 嵌入令牌、
+    缺字整段 fallback、opacity=0 默认语义、Undo/Redo
+  - PdfEdit_AddImage: 透明 PNG、keepAspect、opacity=0、非法路径/矩形
+  - PdfEdit_AddWatermark: 文字水印全部页、图片水印指定页+平铺、opacity=0、文字/图片互斥校验
+  - PdfEdit_AddFreeText: 中文使用嵌入/内置字体写自包含 AP，产物无 ChinaS 未嵌入字体；
+    旋转 90°+CropBox 页与 AddTextBox 一并验证显示坐标落位
+  - PdfEdit_FlattenAnnotations(POC): 注解消失、原文字保留、Undo/Redo 恢复、栅格位图写入；
+    flags!=0 与含 Widget 表单页返回 INVALID_ARG
   - Save/ExportBuffer 字体子集化: 产物明显小于完整 11MB 字体、重开后文本可搜索
   - 异常输入: 空句柄/空指针/structSize/页码/矩形/水印互斥等
 """
@@ -137,13 +141,24 @@ def make_pdf(pages):
             esc = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
             parts.append(f"BT /F1 {size} Tf {x} {y} Td ({esc}) Tj ET")
         content = "\n".join(parts).encode("latin-1")
+        rot = pg.get("rotate", 0)
+        crop = pg.get("crop")
         page_obj = (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] "
                     f"/Resources << /Font << /F1 {font_id} 0 R >> >> "
-                    f"/Contents {3 + i * 2 + 1} 0 R >>")
+                    f"/Contents {3 + i * 2 + 1} 0 R")
+        if crop is not None:
+            page_obj += " /CropBox [{} {} {} {}]".format(*crop)
+        if rot:
+            page_obj += f" /Rotate {rot}"
+        page_obj += " >>"
         objs.append(page_obj.encode())
         objs.append(b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n"
                     + content + b"\nendstream")
     objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    return build_pdf(objs)
+
+
+def build_pdf(objs):
     out = bytearray(b"%PDF-1.4\n")
     offsets = []
     for idx, body in enumerate(objs, start=1):
@@ -157,6 +172,24 @@ def make_pdf(pages):
     out += (f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\n"
             f"startxref\n{xref}\n%%EOF\n").encode()
     return bytes(out)
+
+
+def make_widget_pdf():
+    """含一个 AcroForm 文本域 Widget 的单页 PDF，用于校验 FlattenAnnotations 拒绝路径。"""
+    content = b"BT /F1 16 Tf 60 720 Td (Widget page) Tj ET"
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+         b"/Resources << /Font << /F1 6 0 R >> >> /Contents 7 0 R /Annots [4 0 R] >>"),
+        (b"<< /Type /Annot /Subtype /Widget /P 3 0 R /Rect [60 120 300 160] "
+         b"/FT /Tx /T (field1) /V () /DA (/Helv 0 Tf 0 g) /AP << /N 8 0 R >> >>"),
+        b"<< /Fields [4 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 6 0 R >> >> >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"\nendstream",
+        b"<< /Type /XObject /Subtype /Form /BBox [0 0 240 40] /Length 0 >>\nstream\n\nendstream",
+    ]
+    return build_pdf(objs)
 
 
 def make_png(path):
@@ -242,6 +275,8 @@ def bind(dll):
     fn("PdfEdit_FreeAnnotations", None, [ctypes.POINTER(AnnotInfo), ctypes.c_int])
     fn("PdfEdit_AddTextBox", ctypes.c_int,
        [H, ctypes.c_int, EditRect, ctypes.c_char_p, ctypes.POINTER(TextStyle)])
+    fn("PdfEdit_AddFreeText", ctypes.c_int,
+       [H, ctypes.c_int, EditRect, ctypes.c_char_p, ctypes.POINTER(AnnotStyle)])
     fn("PdfEdit_ResolveTextFont", ctypes.c_int,
        [H, ctypes.c_int, ctypes.POINTER(EditRect), ctypes.c_char_p, ctypes.c_char_p,
         ctypes.POINTER(FontMatchInfo)])
@@ -359,6 +394,23 @@ def make_wm_style(**kw):
     return st
 
 
+def make_annot_style(**kw):
+    st = AnnotStyle()
+    st.h.structSize = ctypes.sizeof(AnnotStyle)
+    st.h.version = 3
+    st.color = Color(220, 40, 40, 255)
+    st.interiorColor = Color(255, 240, 200, 255)
+    st.strokeWidthPt = 1.5
+    st.opacity = 1.0
+    st.dash = 0
+    st.fontSizePt = 14.0
+    st.alignment = 0
+    st.rotationDeg = 0.0
+    for k, v in kw.items():
+        setattr(st, k, v)
+    return st
+
+
 def resolve_font(api, h, page, rect, req, text):
     m = FontMatchInfo()
     m.h.structSize = ctypes.sizeof(FontMatchInfo)
@@ -450,6 +502,33 @@ def test_font_and_textbox(api, pdf_path, tmpdir):
     check(decode_fixed(m_emb.message).find("完全匹配") >= 0,
           f"embedded message={decode_fixed(m_emb.message)}")
 
+    # 4.1) @document 跨页扫描：第 2 页只有未嵌入 Helvetica，仍应复用第 1 页嵌入中文字体
+    rc, m_page1 = resolve_font(api, h2, 1, None, "@document", "M5文本框测试")
+    expect_eq(rc, OK, "ResolveTextFont @document page1 rc")
+    expect_eq(m_page1.status, 0, "page1 @document scans doc embedded font -> EMBEDDED(0)")
+    expect_eq(m_page1.embedded, 1, "page1 embedded flag=1")
+    expect_eq(m_page1.coversAll, 1, "page1 embedded covers all requested chars")
+    check("来源第" in decode_fixed(m_page1.message),
+          f"cross-page message mentions 来源第: {decode_fixed(m_page1.message)}")
+
+    # 4.2) 嵌入复用实际绘制：@resolved 令牌（同页本地字体字典）+ @document（跨页复制字体）
+    emb_token = decode_fixed(m_emb.token).encode("utf-8")
+    emb_style = make_text_style(font=emb_token)
+    rc = api["PdfEdit_AddTextBox"](h2, 0, EditRect(60, 380, 300, 50),
+                                   "M5文本框测试".encode("utf-8"), ctypes.byref(emb_style))
+    expect_eq(rc, OK, "AddTextBox with embedded @resolved token rc")
+
+    page1_style = make_text_style(font=b"@document")
+    rc = api["PdfEdit_AddTextBox"](h2, 1, EditRect(60, 100, 300, 50),
+                                   "M5文本框测试".encode("utf-8"), ctypes.byref(page1_style))
+    expect_eq(rc, OK, "AddTextBox page1 @document reuses embedded font cross-page rc")
+
+    # 4.3) opacity=0 沿用默认（1.0）语义，不报错
+    st_op0 = make_text_style(font=None, opacity=0.0)
+    rc = api["PdfEdit_AddTextBox"](h2, 0, EditRect(60, 450, 260, 40),
+                                   "零透明文本框".encode("utf-8"), ctypes.byref(st_op0))
+    expect_eq(rc, OK, "AddTextBox opacity=0 uses default OK")
+
     rc, m_part = resolve_font(api, h2, 0, (60, 100, 320, 80), "@document", "M5文本框测试你好龘靐")
     expect_eq(rc, OK, "ResolveTextFont partial rc")
     expect_eq(m_part.status, 1, "missing chars -> PARTIAL(1)")
@@ -471,6 +550,11 @@ def test_font_and_textbox(api, pdf_path, tmpdir):
     check(rc == OK, f"reopen fallback PDF rc={rc} err={err}")
     rc, hits, err = edit_find(api, h3, "龘靐", 0, 1)
     check(len(hits) >= 1, f"fallback text 龘靐 searchable after save (hits={len(hits)})")
+    rc, hits, err = edit_find(api, h3, "M5文本框测试", -1, 1)
+    check(any(p == 0 for p, _ in hits), "embedded reuse @resolved text searchable on page0")
+    check(any(p == 1 for p, _ in hits), f"cross-page @document reuse text searchable on page1 (hits={len(hits)})")
+    rc, hits, err = edit_find(api, h3, "零透明", -1, 1)
+    check(len(hits) >= 1, f"opacity=0 default textbox saved/searched (hits={len(hits)})")
     api["PdfEdit_Close"](h3)
 
     # 5) Undo / Redo / ExportBuffer / OpenFromMemory
@@ -506,6 +590,8 @@ def test_image_watermark(api, pdf_path, png_path, tmpdir):
     rc = api["PdfEdit_AddImage"](h, 0, EditRect(60, 260, 120, 120), png_path.encode("utf-8"), 0.8, 1)
     expect_eq(rc, OK, "AddImage transparent PNG rc")
     expect_eq(api["PdfEdit_IsModified"](h), 1, "AddImage marks modified")
+    rc = api["PdfEdit_AddImage"](h, 0, EditRect(200, 260, 100, 100), png_path.encode("utf-8"), 0.0, 1)
+    expect_eq(rc, OK, "AddImage opacity=0 uses default OK")
 
     rc_missing = api["PdfEdit_AddImage"](h, 0, EditRect(60, 260, 120, 120),
                                          os.path.join(tmpdir, "no_such_image.png").encode("utf-8"), 1.0, 1)
@@ -516,6 +602,9 @@ def test_image_watermark(api, pdf_path, png_path, tmpdir):
     wm_text = make_wm_style(text="水印M5测试".encode("utf-8"))
     expect_eq(api["PdfEdit_AddWatermark"](h, ctypes.byref(wm_text), None, 0), OK,
               "AddWatermark text all pages rc")
+    wm_op0 = make_wm_style(text="零透明水印".encode("utf-8"), opacity=0.0)
+    expect_eq(api["PdfEdit_AddWatermark"](h, ctypes.byref(wm_op0), None, 0), OK,
+              "AddWatermark opacity=0 uses default OK")
 
     page0 = ctypes.c_int(0)
     wm_img = make_wm_style(imgPath=png_path.encode("utf-8"), opacity=0.4, rotationDeg=20.0,
@@ -567,8 +656,12 @@ def test_flatten(api, pdf_path, tmpdir):
               "AddShape rect on page0")
     rc, n = list_annots(api, h, 0)
     expect_eq((rc, n), (OK, 1), "page0 has 1 annotation before flatten")
-
     p0 = ctypes.c_int(0)
+    expect_eq(api["PdfEdit_FlattenAnnotations"](h, ctypes.byref(p0), 1, 1), INVALID_ARG,
+              "FlattenAnnotations flags=1 -> INVALID_ARG")
+    rc, n = list_annots(api, h, 0)
+    expect_eq((rc, n), (OK, 1), "rejected flags=1 leaves annotation intact")
+
     expect_eq(api["PdfEdit_FlattenAnnotations"](h, ctypes.byref(p0), 1, 0), OK,
               "FlattenAnnotations page0 rc")
     rc, n = list_annots(api, h, 0)
@@ -611,6 +704,87 @@ def test_flatten(api, pdf_path, tmpdir):
     rc, hits, err = edit_find(api, h2, "Embedded", 0, 1)
     check(len(hits) >= 1, "reopened flattened PDF original text searchable")
     api["PdfEdit_Close"](h2)
+
+
+def test_freetext_embedded(api, pdf_path, tmpdir):
+    print("== test_freetext_embedded ==")
+    rc, h, err = open_edit(api, pdf_path)
+    check(rc == OK, f"open for freetext rc={rc} err={err}")
+    st = make_annot_style(fontSizePt=14.0, opacity=1.0)
+    rc = api["PdfEdit_AddFreeText"](h, 0, EditRect(60, 120, 240, 60),
+                                    "中文FreeText嵌入测试".encode("utf-8"), ctypes.byref(st))
+    expect_eq(rc, OK, "AddFreeText Chinese with embedded/builtin font AP rc")
+    rc, n = list_annots(api, h, 0)
+    expect_eq((rc, n), (OK, 1), "FreeText created")
+
+    saved = os.path.join(tmpdir, "m5_freetext_embedded.pdf")
+    errbuf = ctypes.create_string_buffer(ERR_BUF)
+    rc = api["PdfEdit_Save"](h, saved.encode("utf-8"), None, errbuf, ERR_BUF)
+    expect_eq(rc, OK, f"Save FreeText PDF rc (err={errbuf.value.decode('utf-8','replace')})")
+    with open(saved, "rb") as f:
+        raw = f.read()
+    check(b"/FontFile2" in raw, "FreeText PDF embeds TrueType font subset (/FontFile2)")
+    check(b"/ChinaS" not in raw, "FreeText PDF does not fall back to unembedded ChinaS")
+    check(b"/FScM5_" in raw, "FreeText AP uses embedded font resource /FScM5_")
+    api["PdfEdit_Close"](h)
+
+    rc, h2, err = open_edit(api, saved)
+    check(rc == OK, f"reopen FreeText PDF rc={rc} err={err}")
+    rc, n = list_annots(api, h2, 0)
+    expect_eq((rc, n), (OK, 1), "reopened FreeText annotation exists")
+    api["PdfEdit_Close"](h2)
+
+    # 旋转 90° + CropBox 页：FreeText 自定义 AP 与 AddTextBox 都应落在显示坐标矩形内
+    rot_pdf = os.path.join(tmpdir, "m5_rot_doc.pdf")
+    with open(rot_pdf, "wb") as f:
+        f.write(make_pdf([{"lines": [("Rotated original", 60, 400, 20)],
+                           "width": 612, "height": 792, "rotate": 90,
+                           "crop": (20, 30, 380, 570)}]))
+    rc, hr, err = open_edit(api, rot_pdf)
+    check(rc == OK, f"open rotated PDF rc={rc} err={err}")
+    st_rot = make_annot_style(fontSizePt=14.0, opacity=1.0)
+    rc = api["PdfEdit_AddFreeText"](hr, 0, EditRect(80, 60, 240, 60),
+                                    "旋转页中文FreeText".encode("utf-8"), ctypes.byref(st_rot))
+    expect_eq(rc, OK, "AddFreeText on rotated/cropped page rc")
+    st_tb = make_text_style(font=None, fontSizePt=16.0)
+    rc = api["PdfEdit_AddTextBox"](hr, 0, EditRect(60, 200, 260, 60),
+                                   "旋转页文本框ABC".encode("utf-8"), ctypes.byref(st_tb))
+    expect_eq(rc, OK, "AddTextBox on rotated/cropped page rc")
+    rot_saved = os.path.join(tmpdir, "m5_rot_saved.pdf")
+    errbuf = ctypes.create_string_buffer(ERR_BUF)
+    expect_eq(api["PdfEdit_Save"](hr, rot_saved.encode("utf-8"), None, errbuf, ERR_BUF), OK,
+              f"Save rotated FreeText/textbox PDF (err={errbuf.value.decode('utf-8','replace')})")
+    with open(rot_saved, "rb") as f:
+        raw_rot = f.read()
+    check(b"/FontFile2" in raw_rot, "rotated FreeText/textbox embeds TrueType font subset")
+    check(b"/ChinaS" not in raw_rot, "rotated FreeText does not use unembedded ChinaS")
+    api["PdfEdit_Close"](hr)
+    rc, hr2, err = open_edit(api, rot_saved)
+    check(rc == OK, f"reopen rotated saved PDF rc={rc} err={err}")
+    rc, n = list_annots(api, hr2, 0)
+    expect_eq((rc, n), (OK, 1), "rotated PDF still has 1 FreeText annotation")
+    rc, hits, err = edit_find(api, hr2, "旋转页文本框", 0, 1)
+    check(len(hits) >= 1, f"rotated page textbox text searchable (hits={len(hits)})")
+    api["PdfEdit_Close"](hr2)
+
+
+def test_flatten_widget_guard(api, tmpdir):
+    print("== test_flatten_widget_guard ==")
+    widget_path = os.path.join(tmpdir, "m5_widget_guard.pdf")
+    with open(widget_path, "wb") as f:
+        f.write(make_widget_pdf())
+    rc, h, err = open_edit(api, widget_path)
+    check(rc == OK, f"open widget PDF rc={rc} err={err}")
+    p0 = ctypes.c_int(0)
+    errbuf = ctypes.create_string_buffer(ERR_BUF)
+    rc = api["PdfEdit_FlattenAnnotations"](h, ctypes.byref(p0), 1, 0)
+    expect_eq(rc, INVALID_ARG, "FlattenAnnotations page with Widget -> INVALID_ARG")
+    rc = api["PdfEdit_LastError"](h, errbuf, ERR_BUF)
+    msg = errbuf.value.decode("utf-8", "replace")
+    check("Widget" in msg or "表单" in msg or "FlattenForm" in msg,
+          f"widget rejection message useful: {msg}")
+    expect_eq(api["PdfEdit_IsModified"](h), 0, "widget rejection does not mark modified")
+    api["PdfEdit_Close"](h)
 
 
 def test_errors(api, pdf_path):
@@ -656,7 +830,9 @@ def main():
     tmpdir = os.path.join(tempfile.gettempdir(), "scpdf_测试语料_m5")
     os.makedirs(tmpdir, exist_ok=True)
     for name in ("m5_corpus.pdf", "m5_alpha.png", "m5_font_saved.pdf",
-                 "m5_reuse_fallback.pdf", "m5_content_saved.pdf", "m5_flatten_saved.pdf"):
+                 "m5_reuse_fallback.pdf", "m5_content_saved.pdf", "m5_flatten_saved.pdf",
+                 "m5_freetext_embedded.pdf", "m5_widget_guard.pdf",
+                 "m5_rot_doc.pdf", "m5_rot_saved.pdf"):
         p = os.path.join(tmpdir, name)
         if os.path.exists(p):
             os.remove(p)
@@ -672,7 +848,9 @@ def main():
 
     test_font_and_textbox(api, pdf_path, tmpdir)
     test_image_watermark(api, pdf_path, png_path, tmpdir)
+    test_freetext_embedded(api, pdf_path, tmpdir)
     test_flatten(api, pdf_path, tmpdir)
+    test_flatten_widget_guard(api, tmpdir)
     test_errors(api, pdf_path)
 
     print(f"\n{PASS_COUNT} passed, {FAIL_COUNT} failed")

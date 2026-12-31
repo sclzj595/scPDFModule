@@ -205,6 +205,8 @@ def bind(dll):
     fn("PdfView_Close", None, [H])
     fn("PdfView_GetTextQuadsInRects", ctypes.c_int,
        [H, ctypes.c_int, ctypes.POINTER(EditRect), ctypes.c_int, ctypes.POINTER(qptr), ctypes.POINTER(ctypes.c_int), errp, ctypes.c_int])
+    fn("PdfView_FindText", ctypes.c_int,
+       [H, ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(hitptr), ctypes.POINTER(ctypes.c_int), errp, ctypes.c_int])
     fn("PdfView_RenderPage", ctypes.c_int,
        [H, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ImageView), errp, ctypes.c_int])
     fn("PdfView_FreeImage", None, [ctypes.POINTER(ImageView)])
@@ -317,6 +319,58 @@ def view_quads_for_rects(api, h, page, rects):
     return rc, result, err.value.decode("utf-8", "replace")
 
 
+def full_quads(api, h, page, rects, view=False):
+    """返回每个文本行完整的 4 角 [(ul,ur,ll,lr), ...]，用于校验定向 quad。"""
+    err = ctypes.create_string_buffer(ERR_BUF)
+    out = ctypes.POINTER(Quad)()
+    count = ctypes.c_int(0)
+    if rects is None:
+        arr = None
+        n = 0
+    else:
+        arr = (EditRect * len(rects))(*[EditRect(*r) for r in rects])
+        n = len(rects)
+    key = "PdfView_GetTextQuadsInRects" if view else "PdfEdit_GetTextQuadsInRects"
+    rc = api[key](h, page, arr, n, ctypes.byref(out), ctypes.byref(count), err, ERR_BUF)
+    result = []
+    if rc == OK and count.value > 0:
+        for i in range(count.value):
+            q = out[i]
+            result.append(((q.ul.x, q.ul.y), (q.ur.x, q.ur.y),
+                           (q.ll.x, q.ll.y), (q.lr.x, q.lr.y)))
+        api["PdfEdit_FreeQuads"](out)
+    return rc, result, err.value.decode("utf-8", "replace")
+
+
+def quad_bbox(points):
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def view_find(api, h, query, page=-1, case_sensitive=0):
+    """PdfView_FindText：page 为 1-based（-1 全部页）。"""
+    err = ctypes.create_string_buffer(ERR_BUF)
+    hits = ctypes.POINTER(TextHit)()
+    count = ctypes.c_int(0)
+    qbytes = query.encode("utf-8") if query is not None else None
+    rc = api["PdfView_FindText"](h, qbytes, page, case_sensitive,
+                                 ctypes.byref(hits), ctypes.byref(count), err, ERR_BUF)
+    result = []
+    if rc == OK and count.value > 0:
+        for i in range(count.value):
+            quads = []
+            for q in range(hits[i].quadCount):
+                quad = hits[i].quads[q]
+                quads.append({
+                    "ul": (quad.ul.x, quad.ul.y), "ur": (quad.ur.x, quad.ur.y),
+                    "ll": (quad.ll.x, quad.ll.y), "lr": (quad.lr.x, quad.lr.y),
+                })
+            result.append((hits[i].page, quads))
+        api["PdfEdit_FreeHits"](hits, count.value)
+    return rc, result, err.value.decode("utf-8", "replace")
+
+
 def list_annots(api, h, page=-1):
     out = ctypes.POINTER(AnnotInfo)()
     count = ctypes.c_int(0)
@@ -421,15 +475,20 @@ def test_text_quads(api, pdf_path):
         x0, y0, x1, y1 = quads[0]
         check(45 <= y0 and y1 <= 95, f"sub-rect quad y in selection: {y0:.1f}..{y1:.1f}")
 
-    # 旋转页：竖向文本行 w < h
-    rc, quads, err = quads_for_rects(api, h, 1, None)
+    # 旋转页：文本行 quad 应保留行方向（竖向），且四角都落在 540x360 显示范围内
+    rc, fquads, err = full_quads(api, h, 1, None)
     expect_eq(rc, OK, f"GetTextQuadsInRects rotated page rc={rc} err={err}")
-    expect_eq(len(quads), 1, "rotated page one text line")
-    if quads:
-        x0, y0, x1, y1 = quads[0]
+    expect_eq(len(fquads), 1, "rotated page one text line")
+    if fquads:
+        ul, ur, ll, lr = fquads[0]
+        x0, y0, x1, y1 = quad_bbox(fquads[0])
         check(0 <= x0 and x1 <= 540 and 0 <= y0 and y1 <= 360,
-              f"rotated line quad in 540x360: {quads[0]}")
-        check((x1 - x0) < (y1 - y0), f"rotated line quad is vertical: w={x1-x0:.1f} h={y1-y0:.1f}")
+              f"rotated line quad in 540x360: {fquads[0]}")
+        # ul->ur 为行方向；旋转 90° 后行方向应接近竖直（|dy| > |dx|）
+        check(abs(ur[1] - ul[1]) > abs(ur[0] - ul[0]),
+              f"rotated line oriented along vertical: ul={ul} ur={ur}")
+        check(abs(lr[1] - ll[1]) > abs(lr[0] - ll[0]),
+              f"rotated line ll->lr oriented vertical: ll={ll} lr={lr}")
 
     rc, quads, err = quads_for_rects(api, h, 2, None)
     expect_eq(rc, OK, "blank page rc")
@@ -455,6 +514,27 @@ def test_text_quads(api, pdf_path):
     vrc, vquads, _ = view_quads_for_rects(api, vh, 2, None)
     expect_eq(vrc, OK, "PdfView_GetTextQuadsInRects rotated page rc")
     expect_eq(len(vquads), 1, "PdfView_GetTextQuadsInRects rotated page one line")
+    # 旋转页 View/Edit 都应返回同一条定向四边形，且落在 540x360 显示范围内
+    vrc, vfquads, verr = full_quads(api, vh, 2, None, view=True)
+    expect_eq(vrc, OK, f"PdfView rotated full quad rc={vrc} err={verr}")
+    if vfquads and fquads:
+        vx0, vy0, vx1, vy1 = quad_bbox(vfquads[0])
+        check(0 <= vx0 and vx1 <= 540 and 0 <= vy0 and vy1 <= 360,
+              f"View rotated quad in 540x360: {vfquads[0]}")
+        same = all(abs(a[0] - b[0]) < 0.01 and abs(a[1] - b[1]) < 0.01
+                   for qa, qb in zip(vfquads[0], fquads[0])
+                   for a, b in zip(qa, qb))
+        check(same, f"View/Edit rotated oriented quads match: view={vfquads[0]} edit={fquads[0]}")
+
+    # PdfView_FindText 旋转页不能二次旋转（坐标不应越出页面显示范围）
+    vrc, vhits, verr = view_find(api, vh, "Hello", 2, 1)
+    expect_eq(vrc, OK, f"PdfView_FindText rotated page rc={vrc} err={verr}")
+    expect_eq(len(vhits), 1, "PdfView_FindText rotated page one hit")
+    if vhits and vhits[0][1]:
+        fx0, fy0, fx1, fy1 = bbox_of_quads(vhits[0][1])
+        check(0 <= fx0 < fx1 <= 540 and 0 <= fy0 < fy1 <= 360,
+              f"PdfView_FindText rotated quad in 540x360: ({fx0:.1f},{fy0:.1f})-({fx1:.1f},{fy1:.1f})")
+
     vrc, vquads, _ = view_quads_for_rects(api, vh, 0, None)
     expect_eq(vrc, INVALID_ARG, "PdfView page=0 -> INVALID_ARG")
     vrc, vquads, _ = view_quads_for_rects(api, vh, 4, None)

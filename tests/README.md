@@ -36,8 +36,9 @@ v3 编辑内核 M4（查找与标注类）冒烟（Windows，Python 3 标准库 
 脚本会在 `%TEMP%\scpdf_测试语料_m4` 下自动生成 3 页临时 PDF 语料（普通页两行文本、`/Rotate 90` + `/CropBox` 页、空白页），覆盖：
 
 - `PdfEdit_FindText`：全部页/指定页、忽略大小写/大小写敏感、空 query 0 命中、0-based 页码越界、quad 落在显示尺寸内（含旋转页 540×360）
-- `PdfEdit_GetTextQuadsInRects`：整页按文本行聚合（2 行）、子矩形只命中第一行、旋转页竖向文本行、空白页 0 结果、宽高非法/页码越界
-- `PdfView_GetTextQuadsInRects`：1-based 页码、与 Edit API 结果一致、page=0/越界返回 `INVALID_ARG`
+- `PdfEdit_GetTextQuadsInRects`：整页按文本行聚合（2 行）、子矩形只命中第一行、旋转页竖向定向四边形（完整四角且 `ul->ur` 沿行方向）、空白页 0 结果、宽高非法/页码越界
+- `PdfView_GetTextQuadsInRects`：1-based 页码、与 Edit API 结果一致（含旋转页定向四角逐点比对）、page=0/越界返回 `INVALID_ARG`
+- `PdfView_FindText`：旋转 90°+CropBox 页命中 quad 落在 540×360 显示范围内（不二次旋转）
 - 标注：`AddTextMarkup` 四种 kind → annotType `[8,9,11,10]`、`AddTextAnnot`（中文内容往返、20×20 便签）、`AddFreeText`（中文 + 字号）、`AddInk`（两笔画）、`AddShape` 0..3 → annotType `[3,3,4,5]`
 - `ListAnnotations`（单页/全部页）、`DeleteAnnotation` + Undo/Redo、`BeginBatch/EndBatch` 后一次 Undo 全部消除、Redo 恢复
 - `Save` 重开后注解仍在且内容保留、产物含 `/AP` 与 `/QuadPoints`、保存后 `PdfView_Open` + `RenderPage(flags=3)` 可渲染
@@ -68,11 +69,12 @@ python tests\smoke_v3_m4.py
 v3 编辑内核 M5（文本框/图片/水印/字体解析/展平 POC/子集化）冒烟（Windows，Python 3 标准库 + ctypes，无需安装第三方包）。
 脚本在 `%TEMP%\scpdf_测试语料_m5` 下自动生成 2 页临时 PDF 与透明 PNG，覆盖：
 
-- `PdfEdit_ResolveTextFont`：`NULL` 内置（status=5）、未知字体名近似（status=3）、未嵌入 `@document` 走系统/近似、重开保存产物后 `@document` 复用嵌入字体（status=0, embedded=1）、含缺字文本触发 `PARTIAL`（status=1, missing>=2）与“部分可用”提示、`token` 令牌格式
-- `PdfEdit_AddTextBox`：内置字体、`@resolved:n` 令牌、`@document` 缺字整段 fallback、NULL 样式默认值、Save 重开后中文可 `FindText`、Undo/Redo/ExportBuffer/OpenFromMemory 恢复；非法 rect/空文本/越界/structSize 返回 `INVALID_ARG`
-- `PdfEdit_AddImage`：透明 PNG（含 SMask）、keepAspect、opacity；缺失图片返回 `IO(-7)`；非法矩形返回 `INVALID_ARG`
-- `PdfEdit_AddWatermark`：文字水印全部页（重开后两页均可搜索）、图片水印指定页平铺；文字/图片互斥、style=NULL、structSize 不足、页码越界返回 `INVALID_ARG`
-- `PdfEdit_FlattenAnnotations`：注解移除、原文字仍可搜索、Undo/Redo 恢复注解、无注解页跳过、越界/空指针校验；保存产物含 `/ImScM5_` 栅格位图
+- `PdfEdit_ResolveTextFont`：`NULL` 内置（status=5）、未知字体名近似（status=3）、未嵌入 `@document` 走系统/近似、重开保存产物后 `@document` 复用嵌入字体（status=0, embedded=1）、第 2 页（仅未嵌入 Helvetica）`@document` 全文档扫描并提示来源页、含缺字文本触发 `PARTIAL`（status=1, missing>=2）与“部分可用”提示、`token` 令牌格式
+- `PdfEdit_AddTextBox`：内置字体、`@resolved:n` 令牌、嵌入字体 `@resolved` 同页实际绘制、`@document` 跨页复用嵌入字体绘制、缺字整段 fallback、`opacity=0` 默认 1.0 语义、NULL 样式默认值、Save 重开后中文可 `FindText`（含跨页文本）、Undo/Redo/ExportBuffer/OpenFromMemory 恢复；非法 rect/空文本/越界/structSize 返回 `INVALID_ARG`
+- `PdfEdit_AddImage`：透明 PNG（含 SMask）、keepAspect、opacity、`opacity=0` 默认语义；缺失图片返回 `IO(-7)`；非法矩形返回 `INVALID_ARG`
+- `PdfEdit_AddWatermark`：文字水印全部页（重开后两页均可搜索）、图片水印指定页平铺、`opacity=0` 默认语义；文字/图片互斥、style=NULL、structSize 不足、页码越界返回 `INVALID_ARG`
+- `PdfEdit_AddFreeText`：中文 FreeText 使用嵌入/内置字体写自包含 AP，保存产物含 `/FontFile2` 与 `/FScM5_` 且不含未嵌入 `ChinaS`；旋转 90°+CropBox 页 FreeText 与 AddTextBox 显示坐标落位，重开注解与文本可检索
+- `PdfEdit_FlattenAnnotations`：注解移除、原文字仍可搜索、Undo/Redo 恢复注解、无注解页跳过、越界/空指针校验、`flags!=0` 返回 `INVALID_ARG` 且不破坏注解、含 Widget 表单页返回 `INVALID_ARG` 且不标脏；保存产物含 `/ImScM5_` 栅格位图
 - 保存/导出子集化：`m5_font_saved.pdf` < 3MB（完整字体 11MB）、产物含 `/FScM5_`、`m5_content_saved.pdf` 含 `/ImScM5_` 与 `/FScM5_`
 - 空句柄统一返回 `NOT_OPEN`
 
@@ -92,7 +94,7 @@ python tests\smoke_v3_m5.py
 
 ### 门禁记录（待补）
 
-- 2026-12-31 改动在云主机落地（无 Qt 开发包，未本地构建）；待 Windows 端四预设清理重建后运行 `smoke_v3_m5.py` 并补充通过数，同时跑 `check_exports.py` 确认新增 `PdfEdit_ResolveTextFont` 等符号均已导出（脚本动态解析头文件，无需硬编码数量）。
+- 2026-12-31 改动在云主机落地（无 Qt 开发包，未本地构建）；纯 MuPDF harness 覆盖 `@document` 本页/跨页/无字体页扫描、PARTIAL 缺字数、嵌入复用绘制、旋转页 FreeText/AddTextBox 渲染落位、Flatten flags/Widget 拒绝，36 项通过并用 PyMuPDF 1.28.2 独立复核保存产物；待 Windows 端四预设清理重建后运行 `smoke_v3_m5.py` 并补充通过数，同时跑 `check_exports.py` 确认新增 `PdfEdit_ResolveTextFont` 等符号均已导出（脚本动态解析头文件，无需硬编码数量）。
 
 ---
 

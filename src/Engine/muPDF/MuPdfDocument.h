@@ -26,7 +26,8 @@ public:
 	bool render(const PdfRenderSpec &spec, PdfRenderResult &out, PdfError &err) override;
 	bool extractText(int page, QString &text, PdfError &err) override;
 	bool search(const QString &query, bool caseSensitive, QVector<PdfSearchHit> &hits, PdfError &err) override;
-	bool textLineRectsInRects(int page, const QVector<QRectF> &rects, QVector<QRectF> &out, PdfError &err) override;
+	bool textLineQuadsInRects(int page, const QVector<QRectF> &rects,
+							  QVector<PdfTextQuad> &out, PdfError &err) override;
 
 	void requestCancel() override;
 	void resetCancel() override;

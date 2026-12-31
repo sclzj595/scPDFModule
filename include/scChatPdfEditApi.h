@@ -143,7 +143,7 @@ typedef struct {
 	PdfEditColor color;              // 线/填充主色
 	PdfEditColor interiorColor;      // 形状填充（a=0 不填充）
 	double strokeWidthPt;            // <=0 用默认
-	double opacity;                  // 0~1，默认 1
+	double opacity;                  // 0=用预设默认（高亮 0.5，其余 1.0）；(0,1] 为实际透明度
 	int    dash;                     // 0 实线 1 虚线
 	double fontSizePt;               // 便签/FreeText 字号
 	int    alignment;                // 0 左 1 中 2 右
@@ -152,13 +152,13 @@ typedef struct {
 
 typedef struct {
 	PdfEditHeader h;
-	const char* fontPath;            // NULL = 内置中文字体；可指定 TTF/OTF/TTC
+	const char* fontPath;            // NULL=内置中文字体；@document；@name:xxx；@resolved:n；或 TTF/OTF/TTC 路径
 	double fontSizePt;
 	PdfEditColor color;
 	int    bold;                     // 依赖字体（内置字体为 Regular）
 	int    alignment;                // 0 左 1 中 2 右
 	double lineHeight;               // 行高倍数，默认 1.2
-	double opacity;                  // 0~1
+	double opacity;                  // 0=用默认 1.0；(0,1] 为实际透明度
 	int    autoWrap;                 // 1 自动换行
 	int    backgroundRgb;            // -1 无背景；否则 0xRRGGBB
 } PdfEditTextStyle;
@@ -169,7 +169,7 @@ typedef struct {
 	const char* imgPath;             // 图片水印（PNG 透明/JPG）
 	double fontSizePt;
 	PdfEditColor color;
-	double opacity;                  // 0~1
+	double opacity;                  // 0=用默认 0.3；(0,1] 为实际透明度
 	double rotationDeg;              // 默认 -45
 	int    tile;                     // 0 居中单个 1 平铺
 	double scale;                    // 图片水印缩放
@@ -367,13 +367,14 @@ PDF_API int  PdfEdit_AddInk(PdfEditHandle h, int page,
 PDF_API int  PdfEdit_AddShape(PdfEditHandle h, int page, int shape,
 							  PdfEditRect rect, const PdfEditAnnotStyle* style);
 PDF_API int  PdfEdit_AddImage(PdfEditHandle h, int page, PdfEditRect rect,
-							  const char* imgPath, double opacity, int keepAspect);
+							  const char* imgPath, double opacity, int keepAspect); // opacity<=0 用默认 1.0
 PDF_API int  PdfEdit_AddWatermark(PdfEditHandle h, const PdfEditWatermarkStyle* style,
 								  const int* pages, int pageCount); // pages=NULL/count=0 全部页
 PDF_API int  PdfEdit_ListAnnotations(PdfEditHandle h, int page,
 									 PdfEditAnnotInfo** out, int* count); // page=-1 全部页
 PDF_API void PdfEdit_FreeAnnotations(PdfEditAnnotInfo* list, int count);
 PDF_API int  PdfEdit_DeleteAnnotation(PdfEditHandle h, int page, int annotIndex);
+// 展平 POC：整页 2x 栅格化后删除 /Annots；含表单 widget 的页会报 INVALID_ARG，flags 当前仅支持 0
 PDF_API int  PdfEdit_FlattenAnnotations(PdfEditHandle h, const int* pages, int pageCount, int flags);
 
 // ---------------------------------------------------------------------------
@@ -385,7 +386,8 @@ PDF_API int  PdfEdit_AddTextBox(PdfEditHandle h, int page, PdfEditRect rect,
 // 解析“和原文一样”的字体：fontRequest = NULL/"" 内置；"@document" 复用原文字体；
 // "@name:<字体名>" 按名字找（文档嵌入→系统同名→近似）；也可传 TTF/OTF/TTC 路径。
 // rect 可选（用于定位原文字体所在区域，NULL 时取页面首段文字）；text 用于字符覆盖检查。
-// 返回结果中的 token 可直接作为后续 PdfEditTextStyle.fontPath 传入，避免重复解析。
+// 返回结果中的 token 记录原始字体请求，可直接作为后续 PdfEditTextStyle.fontPath 传入；
+// 令牌在当前文档版本内有效（undo/redo/replaceDoc 后失效），绘制时仍会按目标页与实际文字重新校验覆盖。
 PDF_API int  PdfEdit_ResolveTextFont(PdfEditHandle h, int page, const PdfEditRect* rect,
 									 const char* fontRequest, const char* text,
 									 PdfEditFontMatchInfo* out);

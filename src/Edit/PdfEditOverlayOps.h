@@ -22,6 +22,7 @@
 
 struct fz_context;
 struct pdf_document;
+struct pdf_annot;
 
 namespace scpdf {
 
@@ -62,6 +63,24 @@ struct OverlayWatermarkStyle {
 	int behindContent = 0;
 };
 
+struct OverlayFreeTextStyle {
+	double fontSizePt = 12.0;
+	double lineHeight = 1.2;
+	int alignment = 0;
+	bool hasColor = false;
+	unsigned char colorR = 0;
+	unsigned char colorG = 0;
+	unsigned char colorB = 0;
+	bool hasInterior = false;
+	unsigned char interiorR = 255;
+	unsigned char interiorG = 255;
+	unsigned char interiorB = 255;
+	double strokeWidth = 0.0;
+	bool dash = false;
+	double opacity = 1.0;
+	int rotateDeg = 0;
+};
+
 // 文本框：rect 为页面显示坐标；text 为 UTF-8。
 // 字体先按 style.fontRequest 走 PdfEditFontProvider 解析；若解析到复用嵌入字体，
 // 但实际绘制时发现缺字，会整段切内置黑体兜底。
@@ -69,6 +88,15 @@ bool overlayAddTextBox(fz_context *ctx, pdf_document *doc, int page,
 					   const OverlayRect &rect, const std::string &utf8Text,
 					   const OverlayTextStyle &style, PdfEditFontProvider &fonts,
 					   std::string &err);
+
+// FreeText 注解：丢弃 MuPDF 内置未嵌入的 ChinaS/Helv 外观，改用手写 /AP 外观流 +
+// PdfEditFontProvider 解析出的字体资源（优先复用文档嵌入字体，否则内置 OFL 字体），
+// 保证中文 FreeText 保存后字体自包含。annot 需已设置 Rect/Contents，函数只覆盖 /AP 与 /DA。
+bool overlaySetFreeTextAppearance(fz_context *ctx, pdf_document *doc, int page,
+								  struct pdf_annot *annot, const OverlayRect &rect,
+								  const std::string &utf8Text,
+								  const OverlayFreeTextStyle &style,
+								  PdfEditFontProvider &fonts, std::string &err);
 
 // 图片：imgBytes 为 PNG/JPG/JPEG2000 原始字节（宿主用 QFile 读入，规避 Windows 中文路径）。
 bool overlayAddImage(fz_context *ctx, pdf_document *doc, int page,
@@ -84,7 +112,8 @@ bool overlayAddWatermark(fz_context *ctx, pdf_document *doc,
 
 // 展平 POC：对目标页整页 2x 栅格化（含现有注解外观，白底不透明位图）叠加到页面
 // 内容流顶部，然后删除 /Annots；原页面内容流保留（文字仍可提取/搜索），视觉上
-// 以栅格页为准；无注解页跳过。
+// 以栅格页为准；无注解页跳过；含表单 widget 的页面会被拒绝，避免破坏 /AcroForm。
+// flags 为保留参数，当前 POC 未使用（要求传 0）。
 bool overlayFlattenAnnotations(fz_context *ctx, pdf_document *doc,
 							   const std::vector<int> &pages, int flags,
 							   std::string &err);

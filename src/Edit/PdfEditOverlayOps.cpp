@@ -180,6 +180,11 @@ bool openPage(fz_context *ctx, pdf_document *doc, int page, PageAccess &pa, std:
 				pa.top = matFromFz(fz_invert_matrix(ctm));
 				if (!cloneResourcesToPage(ctx, doc, pg, pa.pageObj, &pa.resources, msg)) {
 					failed = 1;
+				} else {
+					// 只读挂接目标页原有字体字典，供嵌入字体复用查找；
+					// 真正写入新字体前必须再 ensureLocalSubdict() 克隆，避免改到共享子字典
+					pa.fonts = pdf_dict_get(ctx, pa.resources, PDF_NAME(Font));
+					if (!pdf_is_dict(ctx, pa.fonts)) pa.fonts = nullptr;
 				}
 			}
 		}
@@ -417,8 +422,9 @@ bool prepareDrawFont(fz_context *ctx, pdf_document *doc, int page, PageAccess &p
 	if (resolved.embeddedReuse) {
 		std::string chosenName;
 		pdf_obj *fontObj = nullptr;
-		// 先看目标页（本地字体字典）
-		if (pa.fonts) {
+		// 先看目标页（本地字体字典）；若解析结果来自其它页则直接去来源页找，
+		// 避免同名但子集不同的本页字体抢先匹配导致缺字
+		if (pa.fonts && (resolved.embedPage < 0 || resolved.embedPage == page)) {
 			const std::string wantBase = cleanBaseName(resolved.fontName);
 			const int n = pdf_dict_len(ctx, pa.fonts);
 			for (int pass = 0; pass < 2 && !fontObj; ++pass) {
@@ -443,28 +449,38 @@ bool prepareDrawFont(fz_context *ctx, pdf_document *doc, int page, PageAccess &p
 			}
 		}
 		if (!fontObj) {
-			// 目标页没有：从文档其它页找同名字体资源，复制到目标页字体字典
+			// 目标页没有：优先查解析结果记录的来源页，再从文档其它页找同名字体资源，复制到目标页字体字典
 			const int pageCount = pdf_count_pages(ctx, doc);
-			for (int p = 0; p < pageCount && !fontObj; ++p) {
-				if (p == page) continue;
+			auto copyFromPage = [&](int p) -> bool {
 				pdf_obj *srcObj = nullptr;
 				std::string srcName;
-				if (findEmbeddedResourceOnPage(ctx, doc, p, resolved.embedResource,
+				if (!findEmbeddedResourceOnPage(ctx, doc, p, resolved.embedResource,
 												resolved.fontName, &srcObj, srcName)) {
-					if (!pa.fonts) pa.fonts = ensureLocalSubdict(ctx, doc, pa, PDF_NAME(Font), err);
-					if (!pa.fonts) return false;
-					chosenName = uniqueResName(ctx, pa.fonts, "FScM5_e");
-					int failed = 0;
-					fz_try(ctx) {
-						pdf_dict_puts(ctx, pa.fonts, chosenName.c_str(), srcObj);
-					}
-					fz_catch(ctx) {
-						failed = 1;
-						err = fz_caught_message(ctx);
-					}
-					if (failed) return false;
-					fontObj = pdf_dict_gets(ctx, pa.fonts, chosenName.c_str());
+					return false;
 				}
+				// 写入前无条件克隆字体子字典，pa.fonts 可能是只读挂接的原页字体字典
+				pa.fonts = ensureLocalSubdict(ctx, doc, pa, PDF_NAME(Font), err);
+				if (!pa.fonts) return false;
+				chosenName = uniqueResName(ctx, pa.fonts, "FScM5_e");
+				int failed = 0;
+				fz_try(ctx) {
+					pdf_dict_puts(ctx, pa.fonts, chosenName.c_str(), srcObj);
+				}
+				fz_catch(ctx) {
+					failed = 1;
+					err = fz_caught_message(ctx);
+				}
+				if (failed) return false;
+				fontObj = pdf_dict_gets(ctx, pa.fonts, chosenName.c_str());
+				return fontObj != nullptr;
+			};
+			if (resolved.embedPage >= 0 && resolved.embedPage != page &&
+				resolved.embedPage < pageCount && !fontObj) {
+				copyFromPage(resolved.embedPage);
+			}
+			for (int p = 0; p < pageCount && !fontObj; ++p) {
+				if (p == page || p == resolved.embedPage) continue;
+				copyFromPage(p);
 			}
 		}
 		if (!fontObj) {
@@ -558,7 +574,8 @@ bool prepareDrawFont(fz_context *ctx, pdf_document *doc, int page, PageAccess &p
 		err = fontErr;
 		return false;
 	}
-	if (!pa.fonts) pa.fonts = ensureLocalSubdict(ctx, doc, pa, PDF_NAME(Font), err);
+	// pa.fonts 可能是 openPage() 只读挂接的原页字体字典，写入前必须克隆
+	pa.fonts = ensureLocalSubdict(ctx, doc, pa, PDF_NAME(Font), err);
 	if (!pa.fonts) return false;
 	const std::string name = uniqueResName(ctx, pa.fonts, "FScM5_");
 	int failed = 0;
@@ -878,6 +895,173 @@ bool overlayAddTextBox(fz_context *ctx, pdf_document *doc, int page,
 	return true;
 }
 
+bool overlaySetFreeTextAppearance(fz_context *ctx, pdf_document *doc, int page,
+								  struct pdf_annot *annot, const OverlayRect &rect,
+								  const std::string &utf8Text,
+								  const OverlayFreeTextStyle &styleIn,
+								  PdfEditFontProvider &fonts, std::string &err)
+{
+	if (!ctx || !doc || !annot) {
+		err = "FreeText 参数为空";
+		return false;
+	}
+	if (utf8Text.empty()) {
+		err = "FreeText 内容为空";
+		return false;
+	}
+	OverlayFreeTextStyle style = styleIn;
+	if (!std::isfinite(style.fontSizePt) || style.fontSizePt <= 0.0) style.fontSizePt = 12.0;
+	style.fontSizePt = std::max(4.0, std::min(300.0, style.fontSizePt));
+	if (!std::isfinite(style.lineHeight) || style.lineHeight <= 0.0) style.lineHeight = 1.2;
+	style.lineHeight = std::max(0.8, std::min(5.0, style.lineHeight));
+	if (style.alignment < 0) style.alignment = 0;
+	if (style.alignment > 2) style.alignment = 2;
+	if (!std::isfinite(style.strokeWidth) || style.strokeWidth < 0.0) style.strokeWidth = 0.0;
+	style.strokeWidth = std::max(0.0, std::min(20.0, style.strokeWidth));
+
+	PageAccess pa;
+	if (!openPage(ctx, doc, page, pa, err)) return false;
+
+	const double area[4] = {rect.x, rect.y, rect.w, rect.h};
+	PdfEditResolvedFont resolved;
+	if (!fonts.resolveForDraw(ctx, doc, page, area, "@document", utf8Text, resolved, err)) return false;
+	DrawFont df;
+	if (!prepareDrawFont(ctx, doc, page, pa, resolved, utf8Text, fonts, df, err)) return false;
+	if (!pa.fonts) {
+		releaseDrawFont(ctx, df);
+		err = "FreeText 字体资源未写入页面";
+		return false;
+	}
+	pdf_obj *fontObj = pdf_dict_gets(ctx, pa.fonts, df.resName.c_str());
+	if (!fontObj) {
+		releaseDrawFont(ctx, df);
+		err = "FreeText 字体资源查找失败: " + df.resName;
+		return false;
+	}
+
+	// FreeText /Rect 为页面用户空间坐标，作为 AP /BBox；外观流内容需按页面显示坐标
+	// 排版后用 pa.top 映回页面用户空间（与 AddTextBox 共用同一套旋转/CropBox 坐标变换）。
+	// 否则在 /Rotate 90/270 或裁剪页上，直接把 /Rect 当普通横向矩形会得到竖排/错位外观。
+	pdf_obj *rectObj = pdf_dict_get(ctx, pdf_annot_obj(ctx, annot), PDF_NAME(Rect));
+	if (!pdf_is_array(ctx, rectObj) || pdf_array_len(ctx, rectObj) < 4) {
+		releaseDrawFont(ctx, df);
+		err = "FreeText 注解缺少有效 /Rect";
+		return false;
+	}
+	const double x0 = pdf_to_real(ctx, pdf_array_get(ctx, rectObj, 0));
+	const double y0 = pdf_to_real(ctx, pdf_array_get(ctx, rectObj, 1));
+	const double x1 = pdf_to_real(ctx, pdf_array_get(ctx, rectObj, 2));
+	const double y1 = pdf_to_real(ctx, pdf_array_get(ctx, rectObj, 3));
+	if (!(x1 > x0) || !(y1 > y0)) {
+		releaseDrawFont(ctx, df);
+		err = "FreeText 注解 /Rect 非法";
+		return false;
+	}
+	fz_rect dispBox = pdf_annot_rect(ctx, annot);
+	if (!(dispBox.x1 > dispBox.x0) || !(dispBox.y1 > dispBox.y0)) {
+		dispBox = fz_make_rect(static_cast<float>(rect.x), static_cast<float>(rect.y),
+							   static_cast<float>(rect.x + rect.w),
+							   static_cast<float>(rect.y + rect.h));
+	}
+	const double dx0 = dispBox.x0;
+	const double dy0 = dispBox.y0;
+	const double bw = dispBox.x1 - dispBox.x0;
+	const double bh = dispBox.y1 - dispBox.y0;
+	if (!(bw > 0.0) || !(bh > 0.0)) {
+		releaseDrawFont(ctx, df);
+		err = "FreeText 显示矩形非法";
+		return false;
+	}
+	const double fontSize = style.fontSizePt;
+	const double lineHeight = style.lineHeight;
+	const double pad = 4.0;
+	const double maxWidth = std::max(1.0, bw - pad * 2.0);
+	const std::vector<std::vector<unsigned int>> lines =
+		layoutLines(ctx, df, utf8Text, fontSize, lineHeight, maxWidth, true);
+
+	const double cr = style.hasColor ? style.colorR / 255.0 : 0.0;
+	const double cg = style.hasColor ? style.colorG / 255.0 : 0.0;
+	const double cb = style.hasColor ? style.colorB / 255.0 : 0.0;
+	const double ir = style.interiorR / 255.0;
+	const double ig = style.interiorG / 255.0;
+	const double ib = style.interiorB / 255.0;
+
+	std::string ops = "q\n";
+	ops += matStr(pa.top) + " cm\n";
+	ops += fmtNum(dx0) + " " + fmtNum(dy0) + " " + fmtNum(bw) + " " + fmtNum(bh) + " re W n\n";
+	if (style.hasInterior) {
+		ops += fmtNum(ir) + " " + fmtNum(ig) + " " + fmtNum(ib) + " rg\n";
+		ops += fmtNum(dx0) + " " + fmtNum(dy0) + " " + fmtNum(bw) + " " + fmtNum(bh) + " re f\n";
+	}
+	if (style.strokeWidth > 0.0) {
+		const double sw = style.strokeWidth;
+		const double inset = sw * 0.5;
+		ops += "q\n" + fmtNum(cr) + " " + fmtNum(cg) + " " + fmtNum(cb) + " RG\n" +
+			   fmtNum(sw) + " w\n";
+		if (style.dash) ops += "[3 2] 0 d\n";
+		ops += fmtNum(dx0 + inset) + " " + fmtNum(dy0 + inset) + " " +
+			   fmtNum(std::max(0.0, bw - sw)) + " " + fmtNum(std::max(0.0, bh - sw)) + " re S\nQ\n";
+	}
+	ops += "BT\n";
+	ops += fmtNum(cr) + " " + fmtNum(cg) + " " + fmtNum(cb) + " rg\n";
+	ops += "/" + df.resName + " " + fmtNum(fontSize) + " Tf\n";
+	const double ascent = 0.88;
+	for (size_t i = 0; i < lines.size(); ++i) {
+		const double lineW = measureLineWidth(ctx, df, lines[i], fontSize);
+		double x = dx0 + pad;
+		if (style.alignment == 1) x = dx0 + (bw - lineW) * 0.5;
+		else if (style.alignment == 2) x = dx0 + bw - pad - lineW;
+		if (x < dx0 + pad) x = dx0 + pad;
+		const double baseline = dy0 + pad + fontSize * ascent +
+								static_cast<double>(i) * fontSize * lineHeight;
+		const Mat tm = matMul(matTranslate(x, baseline), matScale(1.0, -1.0));
+		ops += matStr(tm) + " Tm <" + buildTextRunOps(ctx, df, lines[i], fontSize) + "> Tj\n";
+	}
+	ops += "ET\nQ\n";
+
+	pdf_obj *res = nullptr;
+	pdf_obj *fontDict = nullptr;
+	fz_buffer *buf = nullptr;
+	fz_var(res);
+	fz_var(fontDict);
+	fz_var(buf);
+	int failed = 0;
+	std::string msg;
+	fz_try(ctx) {
+		buf = fz_new_buffer_from_copied_data(ctx,
+											 reinterpret_cast<const unsigned char *>(ops.data()),
+											 ops.size());
+		res = pdf_new_dict(ctx, doc, 2);
+		fontDict = pdf_new_dict(ctx, doc, 2);
+		pdf_dict_puts(ctx, fontDict, df.resName.c_str(), fontObj);
+		pdf_dict_put(ctx, res, PDF_NAME(Font), fontDict);
+		pdf_drop_obj(ctx, fontDict);
+		fontDict = nullptr;
+		const fz_rect bbox = fz_make_rect(static_cast<float>(x0), static_cast<float>(y0),
+										  static_cast<float>(x1), static_cast<float>(y1));
+		pdf_set_annot_appearance(ctx, annot, "N", nullptr, fz_identity, bbox, res, buf);
+		// /DA 也指向页面已注册的字体资源，外部编辑器重新生成外观时不会退回未嵌入的 ChinaS/Helv
+		std::string da = "/" + df.resName + " " + fmtNum(fontSize) + " Tf " +
+						 fmtNum(cr) + " " + fmtNum(cg) + " " + fmtNum(cb) + " rg";
+		pdf_dict_put_text_string(ctx, pdf_annot_obj(ctx, annot), PDF_NAME(DA), da.c_str());
+	}
+	fz_always(ctx) {
+		if (fontDict) pdf_drop_obj(ctx, fontDict);
+		if (res) pdf_drop_obj(ctx, res);
+		if (buf) fz_drop_buffer(ctx, buf);
+	}
+	fz_catch(ctx) {
+		failed = 1;
+		msg = fz_caught_message(ctx);
+	}
+	releaseDrawFont(ctx, df);
+	if (failed) {
+		err = msg.empty() ? "生成 FreeText 外观流失败" : msg;
+		return false;
+	}
+	return true;
+}
+
 bool overlayAddImage(fz_context *ctx, pdf_document *doc, int page,
 					 const OverlayRect &rect, const std::string &imgBytes,
 					 double opacity, int keepAspect, std::string &err)
@@ -1102,9 +1286,12 @@ bool overlayFlattenAnnotations(fz_context *ctx, pdf_document *doc,
 							   const std::vector<int> &pagesIn, int flags,
 							   std::string &err)
 {
-	(void)flags;
 	if (!ctx || !doc) {
 		err = "文档未打开";
+		return false;
+	}
+	if (flags != 0) {
+		err = "FlattenAnnotations 的 flags 当前仅支持 0（POC）";
 		return false;
 	}
 	const int pageCount = pdf_count_pages(ctx, doc);
@@ -1125,6 +1312,15 @@ bool overlayFlattenAnnotations(fz_context *ctx, pdf_document *doc,
 		if (!openPage(ctx, doc, page, pa, err)) return false;
 		pdf_obj *annots = pdf_dict_get(ctx, pa.pageObj, PDF_NAME(Annots));
 		if (!pdf_is_array(ctx, annots) || pdf_array_len(ctx, annots) <= 0) continue;
+		// 含表单控件的页面不能直接删除 /Annots：/AcroForm /Fields 仍引用 widget，
+		// 会造成表单结构残留悬空引用；需先 FlattenForm 或跳过该页
+		for (int i = 0; i < pdf_array_len(ctx, annots); ++i) {
+			pdf_obj *a = pdf_array_get(ctx, annots, i);
+			if (pdf_name_eq(ctx, pdf_dict_get(ctx, a, PDF_NAME(Subtype)), PDF_NAME(Widget))) {
+				err = "该页含表单控件，FlattenAnnotations 暂不支持；请先使用 FlattenForm";
+				return false;
+			}
+		}
 
 		// 1. POC：整页 2x 栅格化（含注解外观，白底不透明）叠加到页面上，
 		//    原页面内容流保留（文字仍可提取/搜索），视觉上以栅格页为准。
