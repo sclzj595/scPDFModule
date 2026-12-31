@@ -97,6 +97,7 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 | 任务 | ① `PdfEditFontProvider` + 内置 OFL 中文字体打包（构建后随 DLL 资产分发，支持 `fontPath` 覆盖）② `AddTextBox`（排版、自动换行、对齐、行高、颜色、透明度、背景）③ 保存前 `pdf_subset_fonts` 子集化与体积验证 ④ `AddImage`（PNG 透明/JPG、保持比例、透明度）⑤ `AddWatermark`（文字/图片、旋转、平铺、居中、内容上下层）⑥ 展平 POC：`fz_new_pdf_device` 重绘页面验证注释/表单展平保真度，决定 `FlattenAnnotations/FlattenForm` 实现策略与限制 ⑦ 字体/水印/签名测试（中文、多页、大图） |
 | 交付物 | 字体资产 + 文本框/图片/签名/水印/展平 API + 测试与限制说明 |
 | 验收 | 中文文本与中文水印外部阅读器无乱码、字体已子集化；透明 PNG 签名显示正确；多页水印位置/旋转一致；文档体积增长可控 |
+| 进度 | 2026-12-31 工作区落地（未提交，待 Windows 端构建验证）：`resources/fonts/SCPDFSansSC-Regular.ttf`（11MB）+ `SCPDFSerifSC-Regular.ttf`（15MB）+ `OFL.txt`；`PdfEditFontProvider.h/.cpp`（嵌入复用→系统同名→近似→内置 OFL 链、`@document`/`@name:`/`@resolved:n`、字符覆盖与空轮廓检查）；`PdfEditOverlayOps.h/.cpp` + `PdfEditOverlaySession.cpp`（手写内容流文本框/图片/水印/整页栅格化展平 POC、旋转/裁剪页坐标、撤销快照与失败回滚）；C API 实现 `PdfEdit_AddTextBox/AddImage/AddWatermark/FlattenAnnotations/ResolveTextFont`，`PdfEdit_Save/ExportBuffer` 接入临时文档 `pdf_subset_fonts` 子集化（保留原加密时跳过；失败自动回退）；公开头追加 `PdfEditFontMatchInfo` 与 `PdfEdit_ResolveTextFont`（只追加）；CMake 编译宏 `SCPDF_FONT_SOURCE_DIR`、产物/SDK/Electron 包复制 `bin/resources/fonts/`；viewer 新增「内容」演示菜单；新增 `tests/smoke_v3_m5.py`；文档同步。限制：展平 POC 为整页 2x 栅格化（原文字仍可提取但视觉变栅格，612×792 约 6MB），`FlattenForm` 留 M6 |
 | 依赖 | M4（标注对象/外观流经验复用）；字体与展平 POC 可在 M4 期间提前启动 |
 
 ### M6 表单 / 预览联动 / 编辑工具模式

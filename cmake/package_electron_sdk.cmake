@@ -63,6 +63,14 @@ endif()
 if(EXISTS "${_out_dir}/share")
   file(COPY "${_out_dir}/share" DESTINATION "${SDK_DIR}/bin")
 endif()
+# M5：内置 OFL 中文字体
+if(FONT_DIR AND EXISTS "${FONT_DIR}/SCPDFSansSC-Regular.ttf")
+  file(MAKE_DIRECTORY "${SDK_DIR}/bin/resources/fonts")
+  file(COPY "${FONT_DIR}/" DESTINATION "${SDK_DIR}/bin/resources/fonts")
+elseif(EXISTS "${PROJECT_SOURCE_DIR}/resources/fonts/SCPDFSansSC-Regular.ttf")
+  file(MAKE_DIRECTORY "${SDK_DIR}/bin/resources/fonts")
+  file(COPY "${PROJECT_SOURCE_DIR}/resources/fonts/" DESTINATION "${SDK_DIR}/bin/resources/fonts")
+endif()
 
 # @scpdf/pdf-core + Vue3 示例（保持 js/ 目录结构；示例中依赖 file:../.. 指回本包）
 file(COPY "${PROJECT_SOURCE_DIR}/sdk/electron/js" DESTINATION "${SDK_DIR}")

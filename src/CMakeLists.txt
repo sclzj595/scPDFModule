@@ -37,6 +37,10 @@ target_include_directories(scpdf_core
 target_compile_definitions(scpdf_core PUBLIC
   SC_PDF_VERSION="${PROJECT_VERSION}"
 )
+# M5：源码树内的内置字体回退目录（部署后优先用 <exe>/resources/fonts）
+target_compile_definitions(scpdf_core PRIVATE
+  SCPDF_FONT_SOURCE_DIR="${SCPDF_FONT_RESOURCE_DIR_CMAKE}"
+)
 if(_poppler_ok)
   target_compile_definitions(scpdf_core PUBLIC SCPDF_HAS_POPPLER=1)
 else()
@@ -145,6 +149,7 @@ if(SC_PDF_BUILD_DLL)
               "-DQT_BIN_DIR=${SCPDF_QT_BIN_DIR}"
               "-DCONFIG_FILE=${CMAKE_BINARY_DIR}/sdk/scChatPdfConfig.cmake"
               "-DCONFIG_VERSION_FILE=${CMAKE_BINARY_DIR}/sdk/scChatPdfConfigVersion.cmake"
+              "-DFONT_DIR=${SCPDF_FONT_RESOURCE_DIR_CMAKE}"
               -P "${PROJECT_SOURCE_DIR}/cmake/package_sdk.cmake"
       COMMENT "打包 scChatPdf SDK（${SC_PDF_QT_SUFFIX}-${SC_PDF_TOOLCHAIN_SUFFIX}）到 ${SC_PDF_SDK_DIR}")
   endif()

@@ -13,7 +13,9 @@
 //   - 已实现（M4）：PdfEdit_FindText/GetTextQuadsInRects/AddTextMarkup/AddTextAnnot/
 //                   AddFreeText/AddInk/AddShape/ListAnnotations/DeleteAnnotation；
 //                   PdfView_GetTextQuadsInRects
-//   - 其余为桩：统一返回 PDF_EDIT_ERR_UNSUPPORTED，随 M5~M7 逐步落地。
+//   - 已实现（M5）：PdfEdit_AddTextBox/AddImage/AddWatermark/FlattenAnnotations(POC)/
+//                   ResolveTextFont（字体解析状态返回 + 保存/导出子集化）
+//   - 其余为桩：统一返回 PDF_EDIT_ERR_UNSUPPORTED，随 M6~M7 逐步落地。
 // ============================================================================
 
 #include "scChatPdfEditApi.h"
@@ -81,6 +83,40 @@ bool normalizeAnnotStyle(const PdfEditAnnotStyle *in, PdfEditAnnotStyle &out)
 	if (in->h.structSize < static_cast<int>(sizeof(PdfEditAnnotStyle))) return false;
 	out = *in;
 	out.h.structSize = static_cast<int>(sizeof(PdfEditAnnotStyle));
+	out.h.version = PDF_EDIT_API_VERSION;
+	return true;
+}
+
+// M5 文本框样式归一化：NULL → 内置字体默认样式；非 NULL 但 structSize 太短 → 失败
+bool normalizeTextStyle(const PdfEditTextStyle *in, PdfEditTextStyle &out)
+{
+	out = PdfEditTextStyle{};
+	out.h.structSize = static_cast<int>(sizeof(PdfEditTextStyle));
+	out.h.version = PDF_EDIT_API_VERSION;
+	out.fontPath = nullptr;
+	out.fontSizePt = 12.0;
+	out.color = {0, 0, 0, 0};       // a==0 = 未指定，由会话按默认黑色处理
+	out.bold = 0;
+	out.alignment = 0;
+	out.lineHeight = 1.2;
+	out.opacity = 1.0;
+	out.autoWrap = 1;
+	out.backgroundRgb = -1;
+	if (!in) return true;
+	if (in->h.structSize < static_cast<int>(sizeof(PdfEditTextStyle))) return false;
+	out = *in;
+	out.h.structSize = static_cast<int>(sizeof(PdfEditTextStyle));
+	out.h.version = PDF_EDIT_API_VERSION;
+	return true;
+}
+
+// M5 水印样式归一化：style 必填；structSize 不足返回 false
+bool normalizeWatermarkStyle(const PdfEditWatermarkStyle *in, PdfEditWatermarkStyle &out)
+{
+	if (!in) return false;
+	if (in->h.structSize < static_cast<int>(sizeof(PdfEditWatermarkStyle))) return false;
+	out = *in;
+	out.h.structSize = static_cast<int>(sizeof(PdfEditWatermarkStyle));
 	out.h.version = PDF_EDIT_API_VERSION;
 	return true;
 }
@@ -380,7 +416,7 @@ PDF_API int PdfEdit_ExportBuffer(PdfEditHandle h, const PdfEditSaveOptions *opt,
 
 	QByteArray data;
 	QString e;
-	if (!s->serializeCurrent(normalizeOpt(opt), data, e)) {
+	if (!s->serializeCurrent(normalizeOpt(opt), data, e, /*subsetFonts=*/true)) {
 		setErr(err, errLen, s->lastErrorMessage().toUtf8().constData());
 		return s->lastErrorCode();
 	}
@@ -766,15 +802,35 @@ PDF_API int PdfEdit_AddShape(PdfEditHandle h, int page, int shape,
 PDF_API int PdfEdit_AddImage(PdfEditHandle h, int page, PdfEditRect rect,
 							 const char *imgPath, double opacity, int keepAspect)
 {
+#if SCPDF_HAS_EDIT
+	scpdf::PdfEditSession *s = session(h);
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	if (!imgPath || !imgPath[0]) return PDF_EDIT_ERR_INVALID_ARG;
+	QString e;
+	if (!s->addImage(page, rect, QString::fromUtf8(imgPath), opacity, keepAspect, e)) return s->lastErrorCode();
+	return PDF_EDIT_OK;
+#else
 	(void)h; (void)page; (void)rect; (void)imgPath; (void)opacity; (void)keepAspect;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_AddWatermark(PdfEditHandle h, const PdfEditWatermarkStyle *style,
 								 const int *pages, int pageCount)
 {
+#if SCPDF_HAS_EDIT
+	scpdf::PdfEditSession *s = session(h);
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	if (pageCount < 0 || (pageCount > 0 && !pages)) return PDF_EDIT_ERR_INVALID_ARG;
+	PdfEditWatermarkStyle st;
+	if (!normalizeWatermarkStyle(style, st)) return PDF_EDIT_ERR_INVALID_ARG;
+	QString e;
+	if (!s->addWatermark(&st, pages, pageCount, e)) return s->lastErrorCode();
+	return PDF_EDIT_OK;
+#else
 	(void)h; (void)style; (void)pages; (void)pageCount;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_ListAnnotations(PdfEditHandle h, int page,
@@ -851,8 +907,17 @@ PDF_API int PdfEdit_DeleteAnnotation(PdfEditHandle h, int page, int annotIndex)
 
 PDF_API int PdfEdit_FlattenAnnotations(PdfEditHandle h, const int *pages, int pageCount, int flags)
 {
+#if SCPDF_HAS_EDIT
+	scpdf::PdfEditSession *s = session(h);
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	if (pageCount < 0 || (pageCount > 0 && !pages)) return PDF_EDIT_ERR_INVALID_ARG;
+	QString e;
+	if (!s->flattenAnnotations(pages, pageCount, flags, e)) return s->lastErrorCode();
+	return PDF_EDIT_OK;
+#else
 	(void)h; (void)pages; (void)pageCount; (void)flags;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -862,8 +927,41 @@ PDF_API int PdfEdit_FlattenAnnotations(PdfEditHandle h, const int *pages, int pa
 PDF_API int PdfEdit_AddTextBox(PdfEditHandle h, int page, PdfEditRect rect,
 							   const char *text, const PdfEditTextStyle *style)
 {
+#if SCPDF_HAS_EDIT
+	scpdf::PdfEditSession *s = session(h);
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	if (!text) return PDF_EDIT_ERR_INVALID_ARG;
+	PdfEditTextStyle st;
+	if (!normalizeTextStyle(style, st)) return PDF_EDIT_ERR_INVALID_ARG;
+	QString e;
+	if (!s->addTextBox(page, rect, QString::fromUtf8(text), &st, e)) return s->lastErrorCode();
+	return PDF_EDIT_OK;
+#else
 	(void)h; (void)page; (void)rect; (void)text; (void)style;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
+}
+
+PDF_API int PdfEdit_ResolveTextFont(PdfEditHandle h, int page, const PdfEditRect *rect,
+									 const char *fontRequest, const char *text,
+									 PdfEditFontMatchInfo *out)
+{
+#if SCPDF_HAS_EDIT
+	scpdf::PdfEditSession *s = session(h);
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	if (!out || out->h.structSize < static_cast<int>(sizeof(PdfEditFontMatchInfo))) {
+		return PDF_EDIT_ERR_INVALID_ARG;
+	}
+	if (!text) return PDF_EDIT_ERR_INVALID_ARG;
+	QString e;
+	if (!s->resolveTextFont(page, rect, fontRequest, QString::fromUtf8(text), *out, e)) {
+		return s->lastErrorCode();
+	}
+	return PDF_EDIT_OK;
+#else
+	(void)h; (void)page; (void)rect; (void)fontRequest; (void)text; (void)out;
+	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_ListFormFields(PdfEditHandle h, PdfEditFormFieldInfo **out, int *count)

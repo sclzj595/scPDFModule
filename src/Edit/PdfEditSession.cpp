@@ -47,6 +47,8 @@ bool PdfEditSession::fail(int code, const QString &msg, QString &err)
 void PdfEditSession::closeDoc()
 {
 	if (m_doc) {
+		// M5：字体缓存持有 pdf_obj*，必须先于 pdf_document 释放
+		m_fonts.resetDocument(m_ctx.get());
 		fz_drop_document(m_ctx.get(), reinterpret_cast<fz_document *>(m_doc));
 		m_doc = nullptr;
 	}
@@ -66,6 +68,7 @@ void PdfEditSession::close()
 	m_redo.clear();
 	m_inBatch = false;
 	m_modified = false;
+	m_documentEncrypted = false;
 	m_baseline = QByteArray();
 	m_lastCode = PDF_EDIT_OK;
 	m_lastMsg.clear();
@@ -158,6 +161,8 @@ bool PdfEditSession::replaceDocFromData(const QByteArray &data, bool needAuth, Q
 			fz_drop_stream(c, stm);
 			return fail(PDF_EDIT_ERR_PERMISSION, QStringLiteral("文档权限不允许编辑"), err);
 		}
+		// M5：记录原 PDF 是否加密（即使空密码可打开，pdf_needs_password 也为 1）
+		m_documentEncrypted = (needs != 0);
 	}
 
 	// 接管：文档内部另持有流的引用，这份 m_stream 引用最后释放
@@ -379,12 +384,78 @@ bool PdfEditSession::setMetadata(const QString &key, const QString &value, QStri
 	return true;
 }
 
-bool PdfEditSession::serializeCurrent(const PdfEditSaveOptions &opt, QByteArray &out, QString &err)
+bool PdfEditSession::serializeCurrent(const PdfEditSaveOptions &opt, QByteArray &out, QString &err, bool subsetFonts)
 {
 	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
 	// M4：保存/快照前对有注解的页统一生成/刷新 appearance（pdf_update_page）
 	if (!updateAnnotationAppearances(err)) return false;
-	if (!pdfEditSerialize(m_ctx.get(), m_doc, opt, out, err)) return fail(PDF_EDIT_ERR_INTERNAL, err, err);
+	fz_context *c = m_ctx.get();
+	if (subsetFonts) {
+		// M5：保存/导出时对字体做子集化。
+		// 不直接在工作文档上裁字体（undo/redo 还要继续编辑），而是：
+		//   1) 明文序列化工作文档 → 临时 pdf_document（不触及原工作副本）
+		//   2) pdf_subset_fonts 扫描全篇（原文字 + 新增文字）重新生成合并子集
+		//   3) 用调用方原始 opt 从临时文档写出最终字节
+		// 保留原加密（encryptMode==0 且原文加密）时跳过：明文重开会丢原密码/权限。
+		const bool keepEncrypted = (opt.encryptMode == 0 && m_documentEncrypted);
+		if (!keepEncrypted) {
+			PdfEditSaveOptions midOpt = pdfEditDefaultSaveOptions();
+			midOpt.mode = 1;            // 中间文档统一全量，避免 Incremental 依赖原文件
+			midOpt.garbage = 0;         // 忠实保留对象，供二次写出
+			midOpt.compress = 1;
+			midOpt.compressImages = 0;
+			midOpt.compressFonts = 0;
+			midOpt.makeBackup = 0;
+			midOpt.encryptMode = 1;     // 明文：无需密码即可重开
+			midOpt.preserveMetadata = 1;
+
+			QByteArray mid;
+			QString midErr;
+			bool subsetOk = false;
+			if (pdfEditSerialize(c, m_doc, midOpt, mid, midErr)) {
+				fz_stream *stm = nullptr;
+				pdf_document *tmp = nullptr;
+				int failed = 0;
+				fz_var(stm);
+				fz_var(tmp);
+				fz_var(failed);
+				fz_try(c) {
+					stm = fz_open_memory(c, reinterpret_cast<const unsigned char *>(mid.constData()),
+										 static_cast<size_t>(mid.size()));
+					tmp = pdf_open_document_with_stream(c, stm);
+					if (tmp) {
+						pdf_subset_fonts(c, tmp, 0, nullptr);
+					} else {
+						failed = 1;
+					}
+				}
+				fz_catch(c) {
+					failed = 1;
+				}
+				if (!failed && tmp) {
+					PdfEditSaveOptions finalOpt = opt;
+					if (finalOpt.mode == 2) {
+						finalOpt.mode = 1;   // 子集化重写后的临时文档不走增量
+					}
+					QByteArray subsetOut;
+					QString subsetErr;
+					if (pdfEditSerialize(c, tmp, finalOpt, subsetOut, subsetErr)) {
+						out = subsetOut;
+						subsetOk = true;
+					}
+				}
+				if (tmp) fz_drop_document(c, reinterpret_cast<fz_document *>(tmp));
+				if (stm) fz_drop_stream(c, stm);
+			}
+			if (subsetOk) {
+				err.clear();
+				return true;
+			}
+			// 子集化失败（例如损坏字体/特殊结构）自动回退直接序列化，保证保存不失败
+		}
+	}
+	err.clear();
+	if (!pdfEditSerialize(c, m_doc, opt, out, err)) return fail(PDF_EDIT_ERR_INTERNAL, err, err);
 	return true;
 }
 
@@ -393,7 +464,7 @@ bool PdfEditSession::saveToFile(const QString &path, const PdfEditSaveOptions &o
 	// 事务进行中禁止保存：Save 会清空撤销栈，与未提交事务冲突
 	if (m_inBatch) return fail(PDF_EDIT_ERR_BUSY, QStringLiteral("事务进行中，请先 EndBatch 或 CancelBatch"), err);
 	QByteArray data;
-	if (!serializeCurrent(opt, data, err)) return false;
+	if (!serializeCurrent(opt, data, err, /*subsetFonts=*/true)) return false;
 	if (!pdfEditAtomicWrite(path, data, opt.makeBackup != 0, err)) return fail(PDF_EDIT_ERR_IO, err, err);
 	// 保存成功：历史重置、基线更新（保存后的状态即新基线）
 	m_undo.clear();

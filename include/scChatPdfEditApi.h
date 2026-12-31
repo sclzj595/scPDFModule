@@ -29,10 +29,13 @@
 //                   AddTextMarkup/AddTextAnnot/AddFreeText/AddInk/AddShape/
 //                   ListAnnotations/FreeAnnotations/DeleteAnnotation；
 //                   PdfView_GetTextQuadsInRects（文本行几何仅 MuPDF 引擎实现）
-//   - 其余接口已声明并编入桩，统一返回 PDF_EDIT_ERR_UNSUPPORTED（见排期 M5~M7）。
+//   - 已实现（M5）：PdfEdit_AddTextBox/AddImage/AddWatermark/FlattenAnnotations(POC)/
+//                   ResolveTextFont（字体复用/近似/兜底状态 + 保存时子集化）；
+//                   其余接口仍为桩，返回 PDF_EDIT_ERR_UNSUPPORTED（见排期 M6~M7）。
 //
 //  @author  lzj  2026-12-28（M2 追加 MediaBox 字段与页面操作实现）
 //  @author  lzj  2026-12-31（M4 实现查找/文本几何/标注，追加 PdfView_GetTextQuadsInRects 声明）
+//  @author  lzj  2026-12-31（M5 实现文本框/图片/水印/展平 POC，追加 PdfEditFontMatchInfo 与 ResolveTextFont）
 // ============================================================================
 
 #include "scChatPdfApi.h"
@@ -166,6 +169,21 @@ typedef struct {
 	double scale;                    // 图片水印缩放
 	int    behindContent;            // 0 内容之上 1 内容之下
 } PdfEditWatermarkStyle;
+
+// 字体解析结果（M5，PdfEdit_ResolveTextFont 输出；调用前填 h.structSize = sizeof）
+// status: 0 完全匹配(复用嵌入) 1 部分可用(嵌入子集缺字，整段 fallback)
+//         2 外部匹配(本机同名字体) 3 近似替换(OFL 内置) 4 自定义字体文件 5 内置字体
+typedef struct {
+	PdfEditHeader h;
+	int    status;
+	int    coversAll;                // 1 = 请求文字全部字符都有字形
+	int    embedded;                 // 1 = 直接复用文档内嵌入字体
+	int    missingGlyphCount;        // 缺字数（status=1 时为原嵌入子集缺字数）
+	double matchScore;               // 0~1，粗略匹配度，供 UI 排序/提示
+	char   fontName[128];            // 命中字体名（UTF-8）
+	char   token[64];                // 传给 PdfEditTextStyle.fontPath 的令牌 "@resolved:<n>"
+	char   message[512];             // UI 提示（UTF-8）
+} PdfEditFontMatchInfo;
 
 // 脱敏选项（真实移除内容）
 typedef struct {
@@ -358,6 +376,13 @@ PDF_API int  PdfEdit_FlattenAnnotations(PdfEditHandle h, const int* pages, int p
 
 PDF_API int  PdfEdit_AddTextBox(PdfEditHandle h, int page, PdfEditRect rect,
 								const char* text, const PdfEditTextStyle* style);
+// 解析“和原文一样”的字体：fontRequest = NULL/"" 内置；"@document" 复用原文字体；
+// "@name:<字体名>" 按名字找（文档嵌入→系统同名→近似）；也可传 TTF/OTF/TTC 路径。
+// rect 可选（用于定位原文字体所在区域，NULL 时取页面首段文字）；text 用于字符覆盖检查。
+// 返回结果中的 token 可直接作为后续 PdfEditTextStyle.fontPath 传入，避免重复解析。
+PDF_API int  PdfEdit_ResolveTextFont(PdfEditHandle h, int page, const PdfEditRect* rect,
+									 const char* fontRequest, const char* text,
+									 PdfEditFontMatchInfo* out);
 PDF_API int  PdfEdit_ListFormFields(PdfEditHandle h, PdfEditFormFieldInfo** out, int* count);
 PDF_API void PdfEdit_FreeFormFields(PdfEditFormFieldInfo* fields, int count);
 PDF_API int  PdfEdit_SetFormFieldValue(PdfEditHandle h, const char* fieldName, const char* value);

@@ -97,6 +97,21 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 	annotMenu->addSeparator();
 	addAnnotAction(QStringLiteral("列出当前页注解"), [this] { editListAnnotations(); });
 	addAnnotAction(QStringLiteral("删除当前页最后一个注解"), [this] { editDeleteLastAnnotation(); });
+
+	// v3 内容叠加演示菜单（M5 验证入口）：作用于内存工作副本，操作后刷新预览
+	QMenu *contentMenu = menuBar()->addMenu(QStringLiteral("内容"));
+	auto addContentAction = [this, contentMenu](const QString &text, auto &&fn) {
+		QAction *a = contentMenu->addAction(text);
+		connect(a, &QAction::triggered, this, fn);
+	};
+	addContentAction(QStringLiteral("插入文本框（当前页，沿用原文字体）"), [this] { editAddTextBox(); });
+	addContentAction(QStringLiteral("插入图片（当前页）…"), [this] { editAddImage(); });
+	contentMenu->addSeparator();
+	addContentAction(QStringLiteral("添加文字水印（全部页）"), [this] { editAddWatermarkText(); });
+	addContentAction(QStringLiteral("添加图片水印（全部页）…"), [this] { editAddWatermarkImage(); });
+	contentMenu->addSeparator();
+	addContentAction(QStringLiteral("展平当前页注解（POC，整页栅格化）"), [this] { editFlattenAnnotations(); });
+	addContentAction(QStringLiteral("查看当前页原文字体匹配状态"), [this] { editResolveFontInfo(); });
 }
 
 MainWindow::~MainWindow()
@@ -694,4 +709,131 @@ void MainWindow::editDeleteLastAnnotation()
 	const int rc = PdfEdit_DeleteAnnotation(m_edit, page, count - 1);
 	if (!checkEditResult(QStringLiteral("删除注解"), rc)) return;
 	refreshPreviewFromEdit();
+}
+
+void MainWindow::editAddTextBox()
+{
+	if (!ensureEditSession()) return;
+	const int page = currentPage0();
+	PdfEditPageInfo info = {};
+	info.h.structSize = static_cast<int>(sizeof(PdfEditPageInfo));
+	info.h.version = PDF_EDIT_API_VERSION;
+	if (PdfEdit_GetPageInfo(m_edit, page, &info) != PDF_EDIT_OK) {
+		info.widthPt = 595.0;
+		info.heightPt = 842.0;
+	}
+	const QString text = m_searchEdit->text().trimmed().isEmpty()
+							 ? QStringLiteral("M5文本框：你好，scPdfCraft")
+							 : m_searchEdit->text().trimmed();
+	const double w = qMin(320.0, qMax(120.0, info.widthPt - 96.0));
+	PdfEditRect rect{48.0, 96.0, w, 72.0};
+	PdfEditTextStyle st = {};
+	st.h.structSize = static_cast<int>(sizeof(PdfEditTextStyle));
+	st.h.version = PDF_EDIT_API_VERSION;
+	st.fontPath = "@document";   // 优先复用文档嵌入字体，缺字/未嵌入自动走系统/近似/内置兜底
+	st.fontSizePt = 16.0;
+	st.color = {20, 20, 20, 255};
+	st.alignment = 0;
+	st.lineHeight = 1.3;
+	st.opacity = 1.0;
+	st.autoWrap = 1;
+	st.backgroundRgb = -1;
+	const int rc = PdfEdit_AddTextBox(m_edit, page, rect, text.toUtf8().constData(), &st);
+	if (!checkEditResult(QStringLiteral("添加文本框"), rc)) return;
+	refreshPreviewFromEdit();
+	statusBar()->showMessage(QStringLiteral("第 %1 页已插入文本框").arg(page + 1), 3000);
+}
+
+void MainWindow::editAddImage()
+{
+	if (!ensureEditSession()) return;
+	const QString path = QFileDialog::getOpenFileName(
+		this, QStringLiteral("选择图片"), QString(),
+		QStringLiteral("图片 (*.png *.jpg *.jpeg *.jp2);;所有文件 (*)"));
+	if (path.isEmpty()) return;
+	const int page = currentPage0();
+	const QByteArray utf8 = path.toUtf8();
+	const PdfEditRect rect{48.0, 200.0, 180.0, 140.0};
+	const int rc = PdfEdit_AddImage(m_edit, page, rect, utf8.constData(), 1.0, 1);
+	if (!checkEditResult(QStringLiteral("添加图片"), rc)) return;
+	refreshPreviewFromEdit();
+	statusBar()->showMessage(QStringLiteral("第 %1 页已插入图片").arg(page + 1), 3000);
+}
+
+void MainWindow::editAddWatermarkText()
+{
+	if (!ensureEditSession()) return;
+	PdfEditWatermarkStyle st = {};
+	st.h.structSize = static_cast<int>(sizeof(PdfEditWatermarkStyle));
+	st.h.version = PDF_EDIT_API_VERSION;
+	st.text = "内部资料 禁止外传";
+	st.fontSizePt = 30.0;
+	st.color = {120, 120, 120, 255};
+	st.opacity = 0.3;
+	st.rotationDeg = -45.0;
+	st.tile = 0;
+	st.scale = 0.35;
+	st.behindContent = 0;
+	const int rc = PdfEdit_AddWatermark(m_edit, &st, nullptr, 0);
+	if (!checkEditResult(QStringLiteral("添加文字水印"), rc)) return;
+	refreshPreviewFromEdit();
+	statusBar()->showMessage(QStringLiteral("已添加文字水印（全部页）"), 3000);
+}
+
+void MainWindow::editAddWatermarkImage()
+{
+	if (!ensureEditSession()) return;
+	const QString path = QFileDialog::getOpenFileName(
+		this, QStringLiteral("选择水印图片"), QString(),
+		QStringLiteral("图片 (*.png *.jpg *.jpeg *.jp2);;所有文件 (*)"));
+	if (path.isEmpty()) return;
+	const QByteArray utf8 = path.toUtf8();
+	PdfEditWatermarkStyle st = {};
+	st.h.structSize = static_cast<int>(sizeof(PdfEditWatermarkStyle));
+	st.h.version = PDF_EDIT_API_VERSION;
+	st.imgPath = utf8.constData();
+	st.opacity = 0.35;
+	st.rotationDeg = 0.0;
+	st.tile = 0;
+	st.scale = 0.25;
+	st.behindContent = 0;
+	const int rc = PdfEdit_AddWatermark(m_edit, &st, nullptr, 0);
+	if (!checkEditResult(QStringLiteral("添加图片水印"), rc)) return;
+	refreshPreviewFromEdit();
+	statusBar()->showMessage(QStringLiteral("已添加图片水印（全部页）"), 3000);
+}
+
+void MainWindow::editFlattenAnnotations()
+{
+	if (!ensureEditSession()) return;
+	const int page = currentPage0();
+	const int rc = PdfEdit_FlattenAnnotations(m_edit, &page, 1, 0);
+	if (!checkEditResult(QStringLiteral("展平注解"), rc)) return;
+	refreshPreviewFromEdit();
+	statusBar()->showMessage(
+		QStringLiteral("第 %1 页注解已烘焙进页面（POC 整页栅格化）").arg(page + 1), 3000);
+}
+
+void MainWindow::editResolveFontInfo()
+{
+	if (!ensureEditSession()) return;
+	const int page = currentPage0();
+	const QString text = m_searchEdit->text().trimmed().isEmpty()
+							 ? QStringLiteral("测试文本 ABC 123")
+							 : m_searchEdit->text().trimmed();
+	PdfEditFontMatchInfo m = {};
+	m.h.structSize = static_cast<int>(sizeof(PdfEditFontMatchInfo));
+	m.h.version = PDF_EDIT_API_VERSION;
+	const int rc = PdfEdit_ResolveTextFont(m_edit, page, nullptr, "@document",
+										   text.toUtf8().constData(), &m);
+	if (!checkEditResult(QStringLiteral("解析原文字体"), rc)) return;
+	const QString msg = QStringLiteral("status=%1（0嵌入 1部分 2系统 3近似 4自定义 5内置）\n"
+									   "coversAll=%2 embedded=%3 missing=%4 score=%5\n"
+									   "font=%6\n token=%7\n %8")
+							.arg(m.status).arg(m.coversAll).arg(m.embedded)
+							.arg(m.missingGlyphCount).arg(m.matchScore, 0, 'f', 2)
+							.arg(QString::fromUtf8(m.fontName))
+							.arg(QString::fromUtf8(m.token))
+							.arg(QString::fromUtf8(m.message));
+	QMessageBox::information(this, QStringLiteral("字体解析结果"), msg);
 }

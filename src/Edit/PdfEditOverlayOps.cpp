@@ -1,0 +1,1207 @@
+#include "PdfEditOverlayOps.h"
+
+#include <mupdf/fitz.h>
+#include <mupdf/pdf.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <sstream>
+#include <unordered_map>
+
+namespace scpdf {
+
+namespace {
+
+struct Mat {
+	double a = 1.0, b = 0.0, c = 0.0, d = 1.0, e = 0.0, f = 0.0;
+};
+
+Mat matTranslate(double tx, double ty)
+{
+	Mat m;
+	m.e = tx;
+	m.f = ty;
+	return m;
+}
+
+Mat matScale(double sx, double sy)
+{
+	Mat m;
+	m.a = sx;
+	m.d = sy;
+	return m;
+}
+
+Mat matRotateDeg(double deg)
+{
+	const double rad = deg * 3.14159265358979323846 / 180.0;
+	Mat m;
+	m.a = std::cos(rad);
+	m.b = std::sin(rad);
+	m.c = -std::sin(rad);
+	m.d = std::cos(rad);
+	return m;
+}
+
+// 组合矩阵：先应用 rhs，再应用 lhs（PDF 列向量约定）
+Mat matMul(const Mat &lhs, const Mat &rhs)
+{
+	Mat r;
+	r.a = lhs.a * rhs.a + lhs.c * rhs.b;
+	r.b = lhs.b * rhs.a + lhs.d * rhs.b;
+	r.c = lhs.a * rhs.c + lhs.c * rhs.d;
+	r.d = lhs.b * rhs.c + lhs.d * rhs.d;
+	r.e = lhs.a * rhs.e + lhs.c * rhs.f + lhs.e;
+	r.f = lhs.b * rhs.e + lhs.d * rhs.f + lhs.f;
+	return r;
+}
+
+Mat matFromFz(fz_matrix m)
+{
+	Mat r;
+	r.a = m.a; r.b = m.b; r.c = m.c; r.d = m.d; r.e = m.e; r.f = m.f;
+	return r;
+}
+
+std::string fmtNum(double v)
+{
+	if (!std::isfinite(v)) v = 0.0;
+	if (std::fabs(v) < 1e-9) v = 0.0;
+	char buf[64];
+	std::snprintf(buf, sizeof(buf), "%.4f", v);
+	return std::string(buf);
+}
+
+std::string matStr(const Mat &m)
+{
+	return fmtNum(m.a) + " " + fmtNum(m.b) + " " + fmtNum(m.c) + " " +
+		   fmtNum(m.d) + " " + fmtNum(m.e) + " " + fmtNum(m.f);
+}
+
+std::string hex4(int v)
+{
+	char buf[8];
+	std::snprintf(buf, sizeof(buf), "%04X", v & 0xFFFF);
+	return std::string(buf);
+}
+
+std::vector<unsigned int> decodeUtf8(const std::string &s)
+{
+	std::vector<unsigned int> out;
+	const unsigned char *p = reinterpret_cast<const unsigned char *>(s.data());
+	const size_t n = s.size();
+	size_t i = 0;
+	while (i < n) {
+		unsigned int cp = p[i++];
+		if (cp < 0x80) {
+		} else if ((cp & 0xE0) == 0xC0 && i < n) {
+			cp = ((cp & 0x1F) << 6) | (p[i++] & 0x3F);
+		} else if ((cp & 0xF0) == 0xE0 && i + 1 < n) {
+			cp = ((cp & 0x0F) << 12) | ((p[i] & 0x3F) << 6) | (p[i + 1] & 0x3F);
+			i += 2;
+		} else if ((cp & 0xF8) == 0xF0 && i + 2 < n) {
+			cp = ((cp & 0x07) << 18) | ((p[i] & 0x3F) << 12) |
+				 ((p[i + 1] & 0x3F) << 6) | (p[i + 2] & 0x3F);
+			i += 3;
+		} else {
+			cp = 0xFFFD;
+		}
+		out.push_back(cp);
+	}
+	return out;
+}
+
+bool isSpaceCp(unsigned int cp)
+{
+	return cp == ' ' || cp == '\t' || cp == 0xA0 || cp == 0x3000;
+}
+
+struct PageAccess {
+	pdf_obj *pageObj = nullptr;
+	pdf_obj *resources = nullptr;
+	pdf_obj *fonts = nullptr;
+	pdf_obj *xobjects = nullptr;
+	pdf_obj *extg = nullptr;
+	fz_rect displayRect = fz_empty_rect;
+	Mat top;
+};
+
+bool cloneResourcesToPage(fz_context *ctx, pdf_document *doc, pdf_page *pg, pdf_obj *pageObj,
+						  pdf_obj **outRes, std::string &err)
+{
+	*outRes = nullptr;
+	pdf_obj *fresh = nullptr;
+	int failed = 0;
+	std::string msg;
+	fz_try(ctx) {
+		fresh = pdf_new_dict(ctx, doc, 8);
+		pdf_obj *old = pdf_page_resources(ctx, pg);
+		if (pdf_is_dict(ctx, old)) {
+			const int n = pdf_dict_len(ctx, old);
+			for (int i = 0; i < n; ++i) {
+				pdf_dict_put(ctx, fresh, pdf_dict_get_key(ctx, old, i), pdf_dict_get_val(ctx, old, i));
+			}
+		}
+		pdf_dict_put_drop(ctx, pageObj, PDF_NAME(Resources), fresh);
+	}
+	fz_catch(ctx) {
+		failed = 1;
+		msg = fz_caught_message(ctx);
+	}
+	if (failed) {
+		err = msg.empty() ? "复制页面资源字典失败" : msg;
+		return false;
+	}
+	*outRes = pdf_dict_get(ctx, pageObj, PDF_NAME(Resources));
+	return true;
+}
+
+bool openPage(fz_context *ctx, pdf_document *doc, int page, PageAccess &pa, std::string &err)
+{
+	pa = PageAccess{};
+	pdf_page *pg = nullptr;
+	int failed = 0;
+	std::string msg;
+	fz_try(ctx) {
+		pa.pageObj = pdf_lookup_page_obj(ctx, doc, page);
+		if (!pa.pageObj) {
+			failed = 2;
+		} else {
+			pg = pdf_load_page(ctx, doc, page);
+			if (!pg) {
+				failed = 2;
+			} else {
+				pa.displayRect = fz_bound_page(ctx, reinterpret_cast<fz_page *>(pg));
+				fz_matrix ctm = fz_identity;
+				pdf_page_transform(ctx, pg, nullptr, &ctm);
+				pa.top = matFromFz(fz_invert_matrix(ctm));
+				if (!cloneResourcesToPage(ctx, doc, pg, pa.pageObj, &pa.resources, msg)) {
+					failed = 1;
+				}
+			}
+		}
+	}
+	fz_always(ctx) {
+		if (pg) pdf_drop_page(ctx, pg);
+	}
+	fz_catch(ctx) {
+		failed = 1;
+		if (msg.empty()) msg = fz_caught_message(ctx);
+	}
+	if (failed) {
+		err = msg.empty() ? "页面资源准备失败" : msg;
+		return false;
+	}
+	return true;
+}
+
+pdf_obj *ensureLocalSubdict(fz_context *ctx, pdf_document *doc, PageAccess &pa, pdf_obj *key,
+							std::string &err)
+{
+	pdf_obj *fresh = nullptr;
+	int failed = 0;
+	std::string msg;
+	fz_try(ctx) {
+		fresh = pdf_new_dict(ctx, doc, 8);
+		pdf_obj *old = pdf_dict_get(ctx, pa.resources, key);
+		if (pdf_is_dict(ctx, old)) {
+			const int n = pdf_dict_len(ctx, old);
+			for (int i = 0; i < n; ++i) {
+				pdf_dict_put(ctx, fresh, pdf_dict_get_key(ctx, old, i), pdf_dict_get_val(ctx, old, i));
+			}
+		}
+		pdf_dict_put_drop(ctx, pa.resources, key, fresh);
+	}
+	fz_catch(ctx) {
+		failed = 1;
+		msg = fz_caught_message(ctx);
+	}
+	if (failed) {
+		err = msg.empty() ? "准备页面资源子字典失败" : msg;
+		return nullptr;
+	}
+	return pdf_dict_get(ctx, pa.resources, key);
+}
+
+std::string uniqueResName(fz_context *ctx, pdf_obj *dict, const char *prefix)
+{
+	for (int i = 1; i < 100000; ++i) {
+		std::string name = std::string(prefix) + std::to_string(i);
+		if (!pdf_dict_gets(ctx, dict, name.c_str())) return name;
+	}
+	return std::string(prefix) + "X";
+}
+
+std::string baseFontOf(fz_context *ctx, pdf_obj *fontObj)
+{
+	pdf_obj *base = pdf_dict_get(ctx, fontObj, PDF_NAME(BaseFont));
+	if (pdf_is_name(ctx, base)) return std::string(pdf_to_name(ctx, base));
+	return std::string();
+}
+
+std::string cleanBaseName(std::string name)
+{
+	const size_t plus = name.find('+');
+	if (plus == 6 && name.size() > 7) name = name.substr(7);
+	const size_t comma = name.find(',');
+	if (comma != std::string::npos) name = name.substr(0, comma);
+	return name;
+}
+
+std::string ensureExtGState(fz_context *ctx, pdf_document *doc, PageAccess &pa, double opacity,
+							std::string &err)
+{
+	if (opacity >= 0.999) return std::string();
+	if (!pa.extg) pa.extg = ensureLocalSubdict(ctx, doc, pa, PDF_NAME(ExtGState), err);
+	if (!pa.extg) return std::string();
+	const std::string name = uniqueResName(ctx, pa.extg, "GScM5_");
+	const float a = static_cast<float>(std::max(0.0, std::min(1.0, opacity)));
+	int failed = 0;
+	std::string msg;
+	fz_try(ctx) {
+		pdf_obj *gs = pdf_new_dict(ctx, doc, 4);
+		pdf_dict_put(ctx, gs, PDF_NAME(Type), PDF_NAME(ExtGState));
+		pdf_dict_put_real(ctx, gs, PDF_NAME(ca), a);
+		pdf_dict_put_real(ctx, gs, PDF_NAME(CA), a);
+		pdf_dict_puts_drop(ctx, pa.extg, name.c_str(), gs);
+	}
+	fz_catch(ctx) {
+		failed = 1;
+		msg = fz_caught_message(ctx);
+	}
+	if (failed) {
+		err = msg.empty() ? "写入透明度 ExtGState 失败" : msg;
+		return std::string();
+	}
+	return name;
+}
+
+bool appendPageContent(fz_context *ctx, pdf_document *doc, pdf_obj *pageObj,
+					   const std::string &ops, bool behind, std::string &err)
+{
+	if (ops.empty()) return true;
+	fz_buffer *buf = nullptr;
+	pdf_obj *stream = nullptr;
+	pdf_obj *arr = nullptr;
+	int failed = 0;
+	std::string msg;
+	fz_try(ctx) {
+		buf = fz_new_buffer_from_copied_data(ctx,
+											reinterpret_cast<const unsigned char *>(ops.data()),
+											ops.size());
+		stream = pdf_add_stream(ctx, doc, buf, nullptr, 1);
+		const int n = pdf_array_len(ctx, pdf_dict_get(ctx, pageObj, PDF_NAME(Contents)));
+		arr = pdf_new_array(ctx, doc, n + 2);
+		if (behind) {
+			pdf_array_push_drop(ctx, arr, stream);
+			stream = nullptr;   // 已被 array 接管
+			pdf_obj *old = pdf_dict_get(ctx, pageObj, PDF_NAME(Contents));
+			if (pdf_is_array(ctx, old)) {
+				const int m = pdf_array_len(ctx, old);
+				for (int i = 0; i < m; ++i) pdf_array_push(ctx, arr, pdf_array_get(ctx, old, i));
+			} else if (old) {
+				pdf_array_push(ctx, arr, old);
+			}
+		} else {
+			pdf_obj *old = pdf_dict_get(ctx, pageObj, PDF_NAME(Contents));
+			if (pdf_is_array(ctx, old)) {
+				const int m = pdf_array_len(ctx, old);
+				for (int i = 0; i < m; ++i) pdf_array_push(ctx, arr, pdf_array_get(ctx, old, i));
+			} else if (old) {
+				pdf_array_push(ctx, arr, old);
+			}
+			pdf_array_push_drop(ctx, arr, stream);
+			stream = nullptr;
+		}
+		pdf_dict_put_drop(ctx, pageObj, PDF_NAME(Contents), arr);
+		arr = nullptr;
+	}
+	fz_always(ctx) {
+		if (stream) pdf_drop_obj(ctx, stream);
+		if (arr) pdf_drop_obj(ctx, arr);
+		if (buf) fz_drop_buffer(ctx, buf);
+	}
+	fz_catch(ctx) {
+		failed = 1;
+		msg = fz_caught_message(ctx);
+	}
+	if (failed) {
+		err = msg.empty() ? "追加页面内容流失败" : msg;
+		return false;
+	}
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// 字体绘制准备：嵌入复用（手动 CID）或新建 CID 字体
+// ---------------------------------------------------------------------------
+
+struct DrawFont {
+	enum Mode { Embedded, File } mode = File;
+	std::string resName;
+	pdf_font_desc *fd = nullptr;
+	fz_font *fzFont = nullptr;           // File 模式借用 Provider 缓存
+	bool bold = false;
+	float ascent = 0.88f;
+	std::unordered_map<unsigned int, int> rev;   // Embedded: U+ -> CID
+};
+
+void releaseDrawFont(fz_context *ctx, DrawFont &df)
+{
+	if (df.fd) {
+		pdf_drop_font(ctx, df.fd);
+		df.fd = nullptr;
+	}
+}
+
+bool findEmbeddedResourceOnPage(fz_context *ctx, pdf_document *doc, int page,
+								const std::string &wantRes, const std::string &wantBase,
+								pdf_obj **outObj, std::string &outName)
+{
+	pdf_page *pg = nullptr;
+	fz_try(ctx) {
+		pg = pdf_load_page(ctx, doc, page);
+		if (pg) {
+			pdf_obj *fonts = pdf_dict_get(ctx, pdf_page_resources(ctx, pg), PDF_NAME(Font));
+			if (pdf_is_dict(ctx, fonts)) {
+				const int n = pdf_dict_len(ctx, fonts);
+				const std::string wantClean = cleanBaseName(wantBase);
+				// 第一优先：资源名 + BaseFont 同时匹配
+				for (int pass = 0; pass < 3 && !*outObj; ++pass) {
+					for (int i = 0; i < n; ++i) {
+						pdf_obj *k = pdf_dict_get_key(ctx, fonts, i);
+						pdf_obj *v = pdf_dict_get_val(ctx, fonts, i);
+						if (!k || !v) continue;
+						const std::string rn = pdf_to_name(ctx, k);
+						const std::string bn = baseFontOf(ctx, v);
+						const std::string bc = cleanBaseName(bn);
+						bool match = false;
+						if (pass == 0) {
+							match = (!wantRes.empty() && rn == wantRes &&
+									 (wantBase.empty() || bc == wantClean || bn == wantBase));
+						} else if (pass == 1) {
+							match = (!wantClean.empty() && bc == wantClean);
+						} else {
+							match = (!wantRes.empty() && rn == wantRes);
+						}
+						if (match) {
+							*outObj = v;
+							outName = rn;
+							break;
+						}
+					}
+				}
+			}
+		}
+	}
+	fz_always(ctx) {
+		if (pg) pdf_drop_page(ctx, pg);
+	}
+	fz_catch(ctx) {
+		*outObj = nullptr;
+	}
+	return *outObj != nullptr;
+}
+
+bool prepareDrawFont(fz_context *ctx, pdf_document *doc, int page, PageAccess &pa,
+					 const PdfEditResolvedFont &resolved, const std::string &utf8Text,
+					 PdfEditFontProvider &fonts, DrawFont &df, std::string &err)
+{
+	releaseDrawFont(ctx, df);
+	df = DrawFont{};
+	const std::vector<unsigned int> cps = decodeUtf8(utf8Text);
+
+	if (resolved.embeddedReuse) {
+		std::string chosenName;
+		pdf_obj *fontObj = nullptr;
+		// 先看目标页（本地字体字典）
+		if (pa.fonts) {
+			const std::string wantBase = cleanBaseName(resolved.fontName);
+			const int n = pdf_dict_len(ctx, pa.fonts);
+			for (int pass = 0; pass < 2 && !fontObj; ++pass) {
+				for (int i = 0; i < n; ++i) {
+					pdf_obj *k = pdf_dict_get_key(ctx, pa.fonts, i);
+					pdf_obj *v = pdf_dict_get_val(ctx, pa.fonts, i);
+					if (!k || !v) continue;
+					const std::string rn = pdf_to_name(ctx, k);
+					const std::string bn = baseFontOf(ctx, v);
+					if (pass == 0 && rn == resolved.embedResource &&
+						(wantBase.empty() || cleanBaseName(bn) == wantBase)) {
+						fontObj = v;
+						chosenName = rn;
+						break;
+					}
+					if (pass == 1 && !wantBase.empty() && cleanBaseName(bn) == wantBase) {
+						fontObj = v;
+						chosenName = rn;
+						break;
+					}
+				}
+			}
+		}
+		if (!fontObj) {
+			// 目标页没有：从文档其它页找同名字体资源，复制到目标页字体字典
+			const int pageCount = pdf_count_pages(ctx, doc);
+			for (int p = 0; p < pageCount && !fontObj; ++p) {
+				if (p == page) continue;
+				pdf_obj *srcObj = nullptr;
+				std::string srcName;
+				if (findEmbeddedResourceOnPage(ctx, doc, p, resolved.embedResource,
+												resolved.fontName, &srcObj, srcName)) {
+					if (!pa.fonts) pa.fonts = ensureLocalSubdict(ctx, doc, pa, PDF_NAME(Font), err);
+					if (!pa.fonts) return false;
+					chosenName = uniqueResName(ctx, pa.fonts, "FScM5_e");
+					int failed = 0;
+					fz_try(ctx) {
+						pdf_dict_puts(ctx, pa.fonts, chosenName.c_str(), srcObj);
+					}
+					fz_catch(ctx) {
+						failed = 1;
+						err = fz_caught_message(ctx);
+					}
+					if (failed) return false;
+					fontObj = pdf_dict_gets(ctx, pa.fonts, chosenName.c_str());
+				}
+			}
+		}
+		if (!fontObj) {
+			err = "文档内未找到可复用的嵌入字体资源: " + resolved.embedResource;
+			return false;
+		}
+
+		int failed = 0;
+		std::string msg;
+		fz_try(ctx) {
+			df.fd = pdf_load_font(ctx, doc, nullptr, fontObj);
+		}
+		fz_catch(ctx) {
+			failed = 1;
+			msg = fz_caught_message(ctx);
+		}
+		if (failed || !df.fd) {
+			err = "加载嵌入字体失败: " + (msg.empty() ? resolved.embedResource : msg);
+			return false;
+		}
+		df.mode = DrawFont::Embedded;
+		df.resName = chosenName;
+		df.bold = false;   // 复用嵌入字体不做描边伪粗，避免破坏原字形
+
+		// 按 ToUnicode 建 U+→CID 反查；逐个实际字符确认字形轮廓非空
+		int lookupFailed = 0;
+		fz_try(ctx) {
+			if (!df.fd->to_unicode) lookupFailed = 2;
+			for (int cid = 0; cid <= 0xFFFF; ++cid) {
+				const int u = pdf_lookup_cmap(df.fd->to_unicode, cid);
+				if (u >= 0 && u <= 0x10FFFF) df.rev.emplace(static_cast<unsigned int>(u), cid);
+			}
+		}
+		fz_catch(ctx) {
+			lookupFailed = 1;
+		}
+		bool missing = (lookupFailed != 0);
+		if (!missing) {
+			for (unsigned int cp : cps) {
+				if (cp == '\n' || cp == '\r') continue;
+				unsigned int need = isSpaceCp(cp) ? ' ' : cp;
+				auto it = df.rev.find(need);
+				if (need == ' ' && it == df.rev.end()) it = df.rev.find(0xA0);
+				if (it == df.rev.end()) {
+					missing = true;
+					break;
+				}
+				if (!isSpaceCp(cp)) {
+					const int cid = it->second;
+					int gid = 0;
+					fz_rect gb = fz_empty_rect;
+					int bfail = 0;
+					fz_try(ctx) {
+						gid = pdf_font_cid_to_gid(ctx, df.fd, cid);
+						if (gid != 0) gb = fz_bound_glyph(ctx, df.fd->font, gid, fz_identity);
+					}
+					fz_catch(ctx) {
+						bfail = 1;
+					}
+					if (bfail || gid == 0 || (gb.x1 - gb.x0) <= 1e-4f || (gb.y1 - gb.y0) <= 1e-4f) {
+						missing = true;
+						break;
+					}
+				}
+			}
+		}
+		if (missing) {
+			// 绘制期才发现缺字（例如令牌解析后文字变了）：整段切内置黑体兜底
+			releaseDrawFont(ctx, df);
+			PdfEditResolvedFont fb;
+			std::string fbErr;
+			if (!fonts.resolveForDraw(ctx, doc, page, nullptr, "", utf8Text, fb, fbErr)) {
+				err = "嵌入字体缺字，且内置兜底字体解析失败: " + fbErr;
+				return false;
+			}
+			return prepareDrawFont(ctx, doc, page, pa, fb, utf8Text, fonts, df, err);
+		}
+		df.ascent = 0.88f;
+		return true;
+	}
+
+	// 新建 CID 字体（内置/系统/自定义文件）
+	if (!resolved.fileBacked || resolved.filePath.empty()) {
+		err = "字体解析结果既不是嵌入复用也不是可用字体文件";
+		return false;
+	}
+	fz_font *fzFont = nullptr;
+	pdf_obj *fontObj = nullptr;
+	std::string fontErr;
+	if (!fonts.getFileFont(ctx, doc, resolved.filePath, resolved.alias, &fzFont, &fontObj, fontErr)) {
+		err = fontErr;
+		return false;
+	}
+	if (!pa.fonts) pa.fonts = ensureLocalSubdict(ctx, doc, pa, PDF_NAME(Font), err);
+	if (!pa.fonts) return false;
+	const std::string name = uniqueResName(ctx, pa.fonts, "FScM5_");
+	int failed = 0;
+	std::string msg;
+	fz_try(ctx) {
+		pdf_dict_puts(ctx, pa.fonts, name.c_str(), fontObj);
+		df.fd = pdf_load_font(ctx, doc, nullptr, fontObj);
+	}
+	fz_catch(ctx) {
+		failed = 1;
+		msg = fz_caught_message(ctx);
+	}
+	if (failed || !df.fd) {
+		err = "注册新建字体资源失败: " + (msg.empty() ? resolved.alias : msg);
+		return false;
+	}
+	df.mode = DrawFont::File;
+	df.resName = name;
+	df.fzFont = fzFont;
+	df.bold = false;
+	const float asc = fz_font_ascender(ctx, fzFont);
+	if (std::isfinite(asc) && asc > 0.65f && asc < 1.5f) {
+		df.ascent = std::min(1.0f, asc);
+	}
+	return true;
+}
+
+bool glyphForDraw(fz_context *ctx, DrawFont &df, unsigned int cp, int &cid, double &widthEm)
+{
+	unsigned int need = cp;
+	if (cp == '\t' || cp == '\r') return false;
+	if (need == ' ') need = ' ';
+	if (df.mode == DrawFont::Embedded) {
+		auto it = df.rev.find(need);
+		if (it == df.rev.end() && need == ' ') it = df.rev.find(0xA0);
+		if (it == df.rev.end()) return false;
+		cid = it->second;
+		const pdf_hmtx h = pdf_lookup_hmtx(ctx, df.fd, cid);
+		widthEm = h.w > 0 ? static_cast<double>(h.w) / 1000.0 : 0.5;
+		return true;
+	}
+	int gid = 0;
+	int failed = 0;
+	fz_try(ctx) {
+		gid = fz_encode_character(ctx, df.fzFont, static_cast<int>(need));
+	}
+	fz_catch(ctx) {
+		failed = 1;
+	}
+	if (failed || gid <= 0) return false;
+	cid = gid;
+	const pdf_hmtx h = pdf_lookup_hmtx(ctx, df.fd, cid);
+	widthEm = h.w > 0 ? static_cast<double>(h.w) / 1000.0 : 0.5;
+	return true;
+}
+
+// 把一段 UTF-8 排成多行（每行是 codepoint 列表）
+std::vector<std::vector<unsigned int>> layoutLines(fz_context *ctx, DrawFont &df,
+												   const std::string &utf8Text,
+												   double fontSize, double lineHeight,
+												   double maxWidth, bool autoWrap)
+{
+	std::vector<std::vector<unsigned int>> lines;
+	const std::vector<unsigned int> cps = decodeUtf8(utf8Text);
+	std::vector<std::vector<unsigned int>> paragraphs(1);
+	for (unsigned int cp : cps) {
+		if (cp == '\r') continue;
+		if (cp == '\n') {
+			paragraphs.emplace_back();
+			continue;
+		}
+		paragraphs.back().push_back(cp);
+	}
+	(void)lineHeight;
+	const double maxW = maxWidth > 0.0 ? maxWidth : 1e9;
+	for (const std::vector<unsigned int> &para : paragraphs) {
+		if (!autoWrap) {
+			lines.push_back(para);
+			continue;
+		}
+		std::vector<unsigned int> cur;
+		double curW = 0.0;
+		for (unsigned int cp : para) {
+			const unsigned int layoutCp = (cp == '\t') ? ' ' : cp;
+			int cid = 0;
+			double wEm = 0.5;
+			if (!glyphForDraw(ctx, df, layoutCp, cid, wEm)) {
+				// 绘制阶段兜底把缺字换成方框：仍占位不丢字符
+				wEm = 0.5;
+			}
+			const double cw = wEm * fontSize;
+			if (!cur.empty() && curW + cw > maxW + 1e-6) {
+				lines.push_back(cur);
+				cur.clear();
+				curW = 0.0;
+				if (isSpaceCp(layoutCp)) continue;   // 行首吞掉折行空格
+			}
+			cur.push_back(layoutCp);
+			curW += cw;
+		}
+		lines.push_back(cur);
+	}
+	if (lines.empty()) lines.emplace_back();
+	return lines;
+}
+
+std::string buildTextRunOps(fz_context *ctx, DrawFont &df, const std::vector<unsigned int> &cps,
+							double fontSize)
+{
+	(void)fontSize;
+	std::ostringstream hex;
+	for (unsigned int cp : cps) {
+		int cid = 0;
+		double wEm = 0.5;
+		if (!glyphForDraw(ctx, df, cp, cid, wEm)) cid = 0;   // .notdef 占位
+		hex << hex4(cid);
+	}
+	return hex.str();
+}
+
+double measureLineWidth(fz_context *ctx, DrawFont &df, const std::vector<unsigned int> &cps, double fontSize)
+{
+	double total = 0.0;
+	for (unsigned int cp : cps) {
+		int cid = 0;
+		double wEm = 0.5;
+		if (glyphForDraw(ctx, df, (cp == '\t') ? ' ' : cp, cid, wEm)) total += wEm * fontSize;
+		else total += 0.5 * fontSize;
+	}
+	return total;
+}
+
+// ---------------------------------------------------------------------------
+// 图片
+// ---------------------------------------------------------------------------
+
+bool loadImageFromBytes(fz_context *ctx, const std::string &bytes, fz_image **out, std::string &err)
+{
+	*out = nullptr;
+	fz_buffer *buf = nullptr;
+	fz_image *img = nullptr;
+	int failed = 0;
+	std::string msg;
+	fz_try(ctx) {
+		buf = fz_new_buffer_from_copied_data(ctx,
+											 reinterpret_cast<const unsigned char *>(bytes.data()),
+											 bytes.size());
+		img = fz_new_image_from_buffer(ctx, buf);
+	}
+	fz_always(ctx) {
+		if (buf) fz_drop_buffer(ctx, buf);
+	}
+	fz_catch(ctx) {
+		failed = 1;
+		msg = fz_caught_message(ctx);
+	}
+	if (failed || !img) {
+		err = "图片解码失败: " + (msg.empty() ? std::string("不支持的图片格式") : msg);
+		return false;
+	}
+	*out = img;
+	return true;
+}
+
+bool addImageResource(fz_context *ctx, pdf_document *doc, PageAccess &pa, pdf_obj *imObj,
+					  std::string &resName, std::string &err)
+{
+	if (!pa.xobjects) pa.xobjects = ensureLocalSubdict(ctx, doc, pa, PDF_NAME(XObject), err);
+	if (!pa.xobjects) return false;
+	resName = uniqueResName(ctx, pa.xobjects, "ImScM5_");
+	int failed = 0;
+	std::string msg;
+	fz_try(ctx) {
+		pdf_dict_puts(ctx, pa.xobjects, resName.c_str(), imObj);
+	}
+	fz_catch(ctx) {
+		failed = 1;
+		msg = fz_caught_message(ctx);
+	}
+	if (failed) {
+		err = msg.empty() ? "写入图片 XObject 资源失败" : msg;
+		return false;
+	}
+	return true;
+}
+
+std::string imageDrawOps(PageAccess &pa, const Mat &imgMatrix, const std::string &imgResName,
+						 const std::string &gsName)
+{
+	std::string ops = "q\n";
+	ops += matStr(pa.top) + " cm\n";
+	if (!gsName.empty()) ops += "/" + gsName + " gs\n";
+	ops += matStr(imgMatrix) + " cm\n";
+	ops += "/" + imgResName + " Do\nQ\n";
+	return ops;
+}
+
+void fitImageRect(double imgW, double imgH, const OverlayRect &rect, bool keepAspect,
+				  double &x, double &y, double &w, double &h)
+{
+	if (imgW <= 0.0 || imgH <= 0.0) {
+		x = rect.x; y = rect.y; w = rect.w; h = rect.h;
+		return;
+	}
+	if (!keepAspect) {
+		x = rect.x; y = rect.y; w = rect.w; h = rect.h;
+		return;
+	}
+	const double s = std::min(rect.w / imgW, rect.h / imgH);
+	w = imgW * s;
+	h = imgH * s;
+	x = rect.x + (rect.w - w) * 0.5;
+	y = rect.y + (rect.h - h) * 0.5;
+}
+
+} // namespace
+
+bool overlayAddTextBox(fz_context *ctx, pdf_document *doc, int page,
+					   const OverlayRect &rect, const std::string &utf8Text,
+					   const OverlayTextStyle &styleIn, PdfEditFontProvider &fonts,
+					   std::string &err)
+{
+	if (!ctx || !doc) {
+		err = "文档未打开";
+		return false;
+	}
+	if (!std::isfinite(rect.x) || !std::isfinite(rect.y) ||
+		!std::isfinite(rect.w) || !std::isfinite(rect.h) || rect.w <= 0.0 || rect.h <= 0.0) {
+		err = "文本框矩形非法（宽高必须 > 0）";
+		return false;
+	}
+	if (utf8Text.empty()) {
+		err = "文本框内容为空";
+		return false;
+	}
+
+	OverlayTextStyle style = styleIn;
+	if (!std::isfinite(style.fontSizePt) || style.fontSizePt <= 0.0) style.fontSizePt = 12.0;
+	style.fontSizePt = std::max(4.0, std::min(300.0, style.fontSizePt));
+	if (!std::isfinite(style.lineHeight) || style.lineHeight <= 0.0) style.lineHeight = 1.2;
+	style.lineHeight = std::max(0.8, std::min(5.0, style.lineHeight));
+	if (!std::isfinite(style.opacity) || style.opacity <= 0.0) style.opacity = 1.0;
+	style.opacity = std::max(0.01, std::min(1.0, style.opacity));
+	if (style.alignment < 0) style.alignment = 0;
+	if (style.alignment > 2) style.alignment = 2;
+
+	PageAccess pa;
+	if (!openPage(ctx, doc, page, pa, err)) return false;
+
+	const double area[4] = {rect.x, rect.y, rect.w, rect.h};
+	PdfEditResolvedFont resolved;
+	if (!fonts.resolveForDraw(ctx, doc, page, area, style.fontRequest.c_str(), utf8Text, resolved, err)) {
+		return false;
+	}
+
+	DrawFont df;
+	if (!prepareDrawFont(ctx, doc, page, pa, resolved, utf8Text, fonts, df, err)) {
+		return false;
+	}
+
+	const double fontSize = style.fontSizePt;
+	const double lineHeight = style.lineHeight;
+	const double pad = 2.0;
+	const double maxWidth = std::max(1.0, rect.w - pad * 2.0);
+	const std::vector<std::vector<unsigned int>> lines =
+		layoutLines(ctx, df, utf8Text, fontSize, lineHeight, maxWidth, style.autoWrap != 0);
+
+	const std::string gsName = ensureExtGState(ctx, doc, pa, style.opacity, err);
+	if (style.opacity < 0.999 && gsName.empty()) {
+		releaseDrawFont(ctx, df);
+		return false;
+	}
+
+	std::string ops;
+	const double cr = style.hasColor ? style.colorR / 255.0 : 0.0;
+	const double cg = style.hasColor ? style.colorG / 255.0 : 0.0;
+	const double cb = style.hasColor ? style.colorB / 255.0 : 0.0;
+
+	// 背景色块（可选）
+	if (style.backgroundRgb >= 0) {
+		const double br = ((style.backgroundRgb >> 16) & 0xFF) / 255.0;
+		const double bg = ((style.backgroundRgb >> 8) & 0xFF) / 255.0;
+		const double bb = (style.backgroundRgb & 0xFF) / 255.0;
+		ops += "q\n" + matStr(pa.top) + " cm\n";
+		if (!gsName.empty()) ops += "/" + gsName + " gs\n";
+		ops += fmtNum(br) + " " + fmtNum(bg) + " " + fmtNum(bb) + " rg\n";
+		ops += fmtNum(rect.x) + " " + fmtNum(rect.y) + " " + fmtNum(rect.w) + " " + fmtNum(rect.h) + " re f\nQ\n";
+	}
+
+	// 文本（裁剪到文本框矩形）
+	ops += "q\n" + matStr(pa.top) + " cm\n";
+	if (!gsName.empty()) ops += "/" + gsName + " gs\n";
+	ops += fmtNum(cr) + " " + fmtNum(cg) + " " + fmtNum(cb) + " rg\n";
+	if (style.bold && df.mode == DrawFont::File) {
+		ops += fmtNum(cr) + " " + fmtNum(cg) + " " + fmtNum(cb) + " RG\n";
+		ops += fmtNum(std::max(0.2, fontSize * 0.025)) + " w\n";
+	}
+	ops += fmtNum(rect.x) + " " + fmtNum(rect.y) + " " + fmtNum(rect.w) + " " + fmtNum(rect.h) + " re W n\n";
+	ops += "BT\n";
+	ops += "/" + df.resName + " " + fmtNum(fontSize) + " Tf\n";
+	if (style.bold && df.mode == DrawFont::File) ops += "2 Tr\n";
+	const double ascent = 0.88;
+	for (size_t i = 0; i < lines.size(); ++i) {
+		const double lineW = measureLineWidth(ctx, df, lines[i], fontSize);
+		double x = rect.x + pad;
+		if (style.alignment == 1) x = rect.x + (rect.w - lineW) * 0.5;
+		else if (style.alignment == 2) x = rect.x + rect.w - pad - lineW;
+		if (x < rect.x + pad) x = rect.x + pad;
+		const double baseline = rect.y + fontSize * ascent + static_cast<double>(i) * fontSize * lineHeight;
+		const Mat tm = matMul(matTranslate(x, baseline), matScale(1.0, -1.0));
+		ops += matStr(tm) + " Tm <" + buildTextRunOps(ctx, df, lines[i], fontSize) + "> Tj\n";
+	}
+	ops += "ET\nQ\n";
+
+	releaseDrawFont(ctx, df);
+	if (!appendPageContent(ctx, doc, pa.pageObj, ops, false, err)) return false;
+	return true;
+}
+
+bool overlayAddImage(fz_context *ctx, pdf_document *doc, int page,
+					 const OverlayRect &rect, const std::string &imgBytes,
+					 double opacity, int keepAspect, std::string &err)
+{
+	if (!ctx || !doc) {
+		err = "文档未打开";
+		return false;
+	}
+	if (!std::isfinite(rect.x) || !std::isfinite(rect.y) ||
+		!std::isfinite(rect.w) || !std::isfinite(rect.h) || rect.w <= 0.0 || rect.h <= 0.0) {
+		err = "图片矩形非法（宽高必须 > 0）";
+		return false;
+	}
+	if (imgBytes.empty()) {
+		err = "图片数据为空";
+		return false;
+	}
+	if (!std::isfinite(opacity) || opacity <= 0.0) opacity = 1.0;
+	opacity = std::max(0.01, std::min(1.0, opacity));
+
+	PageAccess pa;
+	if (!openPage(ctx, doc, page, pa, err)) return false;
+
+	fz_image *image = nullptr;
+	if (!loadImageFromBytes(ctx, imgBytes, &image, err)) return false;
+
+	pdf_obj *imObj = nullptr;
+	int failed = 0;
+	std::string msg;
+	fz_try(ctx) {
+		imObj = pdf_add_image(ctx, doc, image);
+	}
+	fz_catch(ctx) {
+		failed = 1;
+		msg = fz_caught_message(ctx);
+	}
+	if (failed || !imObj) {
+		if (image) fz_drop_image(ctx, image);
+		err = "图片写入 PDF 失败: " + (msg.empty() ? std::string("pdf_add_image") : msg);
+		return false;
+	}
+	const double imgW = static_cast<double>(image->w);
+	const double imgH = static_cast<double>(image->h);
+	fz_drop_image(ctx, image);
+
+	std::string resName;
+	bool ok = addImageResource(ctx, doc, pa, imObj, resName, err);
+	pdf_drop_obj(ctx, imObj);
+	if (!ok) return false;
+
+	double x = rect.x, y = rect.y, w = rect.w, h = rect.h;
+	fitImageRect(imgW, imgH, rect, keepAspect != 0, x, y, w, h);
+
+	const std::string gsName = ensureExtGState(ctx, doc, pa, opacity, err);
+	if (opacity < 0.999 && gsName.empty()) return false;
+
+	// 图片单位方块 y 向上：在显示坐标里用 [w 0 0 -h x y+h] 定位到左上 (x,y)
+	const Mat imgMat = matMul(matTranslate(x, y + h), matScale(w, -h));
+	const std::string ops = imageDrawOps(pa, imgMat, resName, gsName);
+	return appendPageContent(ctx, doc, pa.pageObj, ops, false, err);
+}
+
+bool overlayAddWatermark(fz_context *ctx, pdf_document *doc,
+						 const OverlayWatermarkStyle &styleIn,
+						 const std::vector<int> &pagesIn,
+						 const std::string &imgBytes,
+						 PdfEditFontProvider &fonts, std::string &err)
+{
+	if (!ctx || !doc) {
+		err = "文档未打开";
+		return false;
+	}
+	const bool hasText = !styleIn.text.empty();
+	const bool hasImage = !imgBytes.empty();
+	if (hasText == hasImage) {
+		err = "文字水印与图片水印必须二选一";
+		return false;
+	}
+	const int pageCount = pdf_count_pages(ctx, doc);
+	std::vector<int> pages = pagesIn;
+	if (pages.empty()) {
+		for (int p = 0; p < pageCount; ++p) pages.push_back(p);
+	}
+	for (int p : pages) {
+		if (p < 0 || p >= pageCount) {
+			err = "水印页码越界: " + std::to_string(p);
+			return false;
+		}
+	}
+
+	OverlayWatermarkStyle style = styleIn;
+	if (!std::isfinite(style.opacity) || style.opacity <= 0.0) style.opacity = 0.3;
+	style.opacity = std::max(0.01, std::min(1.0, style.opacity));
+	if (!std::isfinite(style.rotationDeg)) style.rotationDeg = -45.0;
+	if (!std::isfinite(style.scale) || style.scale <= 0.0) style.scale = 0.35;
+	style.scale = std::max(0.02, std::min(5.0, style.scale));
+	if (!std::isfinite(style.fontSizePt) || style.fontSizePt <= 0.0) style.fontSizePt = 36.0;
+	style.fontSizePt = std::max(4.0, std::min(300.0, style.fontSizePt));
+
+	if (hasImage) {
+		fz_image *image = nullptr;
+		if (!loadImageFromBytes(ctx, imgBytes, &image, err)) return false;
+		pdf_obj *imObj = nullptr;
+		int failed = 0;
+		std::string msg;
+		fz_try(ctx) {
+			imObj = pdf_add_image(ctx, doc, image);
+		}
+		fz_catch(ctx) {
+			failed = 1;
+			msg = fz_caught_message(ctx);
+		}
+		const double imgW = image ? static_cast<double>(image->w) : 0.0;
+		const double imgH = image ? static_cast<double>(image->h) : 0.0;
+		if (image) fz_drop_image(ctx, image);
+		if (failed || !imObj) {
+			err = "水印图片写入 PDF 失败: " + (msg.empty() ? std::string("pdf_add_image") : msg);
+			return false;
+		}
+
+		bool okAll = true;
+		for (int page : pages) {
+			PageAccess pa;
+			if (!openPage(ctx, doc, page, pa, err)) { okAll = false; break; }
+			std::string resName;
+			if (!addImageResource(ctx, doc, pa, imObj, resName, err)) { okAll = false; break; }
+			const std::string gsName = ensureExtGState(ctx, doc, pa, style.opacity, err);
+			if (style.opacity < 0.999 && gsName.empty()) { okAll = false; break; }
+
+			const double pageW = pa.displayRect.x1 - pa.displayRect.x0;
+			const double pageH = pa.displayRect.y1 - pa.displayRect.y0;
+			const double aspect = (imgW > 0.0) ? (imgH / imgW) : 1.0;
+			const double wmW = pageW * style.scale;
+			const double wmH = wmW * aspect;
+
+			std::string ops = "q\n" + matStr(pa.top) + " cm\n";
+			if (!gsName.empty()) ops += "/" + gsName + " gs\n";
+			if (style.tile != 0) {
+				const double stepX = std::max(wmW * 1.6, 60.0);
+				const double stepY = std::max(wmH * 1.8, 60.0);
+				for (double cy = stepY * 0.5; cy < pageH + stepY; cy += stepY) {
+					for (double cx = stepX * 0.5; cx < pageW + stepX; cx += stepX) {
+						const Mat unit = matMul(matTranslate(-wmW * 0.5, wmH * 0.5), matScale(wmW, -wmH));
+						const Mat m = matMul(matTranslate(cx, cy),
+											 matMul(matRotateDeg(style.rotationDeg), unit));
+						ops += matStr(m) + " cm\n/" + resName + " Do\n";
+					}
+				}
+			} else {
+				const double cx = pageW * 0.5;
+				const double cy = pageH * 0.5;
+				const Mat unit = matMul(matTranslate(-wmW * 0.5, wmH * 0.5), matScale(wmW, -wmH));
+				const Mat m = matMul(matTranslate(cx, cy),
+									 matMul(matRotateDeg(style.rotationDeg), unit));
+				ops += matStr(m) + " cm\n/" + resName + " Do\n";
+			}
+			ops += "Q\n";
+			if (!appendPageContent(ctx, doc, pa.pageObj, ops, style.behindContent != 0, err)) {
+				okAll = false;
+				break;
+			}
+		}
+		pdf_drop_obj(ctx, imObj);
+		return okAll;
+	}
+
+	// 文字水印：内置字体（黑体），多页分别注册资源
+	const double cr = style.hasColor ? style.colorR / 255.0 : 0.6;
+	const double cg = style.hasColor ? style.colorG / 255.0 : 0.6;
+	const double cb = style.hasColor ? style.colorB / 255.0 : 0.6;
+	const int firstPage = pages.empty() ? 0 : pages.front();
+	PdfEditResolvedFont resolved;
+	if (!fonts.resolveForDraw(ctx, doc, firstPage, nullptr, "", style.text, resolved, err)) return false;
+
+	for (int page : pages) {
+		PageAccess pa;
+		if (!openPage(ctx, doc, page, pa, err)) return false;
+		DrawFont df;
+		if (!prepareDrawFont(ctx, doc, page, pa, resolved, style.text, fonts, df, err)) return false;
+		const std::string gsName = ensureExtGState(ctx, doc, pa, style.opacity, err);
+		if (style.opacity < 0.999 && gsName.empty()) {
+			releaseDrawFont(ctx, df);
+			return false;
+		}
+		const double pageW = pa.displayRect.x1 - pa.displayRect.x0;
+		const double pageH = pa.displayRect.y1 - pa.displayRect.y0;
+		const double fontSize = style.fontSizePt;
+		const double textW = measureLineWidth(ctx, df, decodeUtf8(style.text), fontSize);
+
+		std::string ops = "q\n" + matStr(pa.top) + " cm\n";
+		if (!gsName.empty()) ops += "/" + gsName + " gs\n";
+		ops += fmtNum(cr) + " " + fmtNum(cg) + " " + fmtNum(cb) + " rg\nBT\n/" + df.resName + " " +
+			   fmtNum(fontSize) + " Tf\n";
+
+		auto emitAt = [&](double cx, double cy) {
+			// 以 (cx,cy) 为中心：T(cx,cy) * R * F * T(-W/2, -0.35*size)
+			Mat m = matMul(matTranslate(cx, cy), matRotateDeg(style.rotationDeg));
+			m = matMul(m, matScale(1.0, -1.0));
+			m = matMul(m, matTranslate(-textW * 0.5, -fontSize * 0.35));
+			ops += matStr(m) + " Tm <" + buildTextRunOps(ctx, df, decodeUtf8(style.text), fontSize) + "> Tj\n";
+		};
+
+		if (style.tile != 0) {
+			const double stepX = std::max(textW + 60.0, 120.0);
+			const double stepY = std::max(fontSize * 2.4, 64.0);
+			for (double cy = stepY * 0.5; cy < pageH + stepY; cy += stepY) {
+				for (double cx = stepX * 0.5; cx < pageW + stepX; cx += stepX) {
+					emitAt(cx, cy);
+				}
+			}
+		} else {
+			emitAt(pageW * 0.5, pageH * 0.5);
+		}
+		ops += "ET\nQ\n";
+		releaseDrawFont(ctx, df);
+		if (!appendPageContent(ctx, doc, pa.pageObj, ops, style.behindContent != 0, err)) return false;
+	}
+	return true;
+}
+
+bool overlayFlattenAnnotations(fz_context *ctx, pdf_document *doc,
+							   const std::vector<int> &pagesIn, int flags,
+							   std::string &err)
+{
+	(void)flags;
+	if (!ctx || !doc) {
+		err = "文档未打开";
+		return false;
+	}
+	const int pageCount = pdf_count_pages(ctx, doc);
+	std::vector<int> pages = pagesIn;
+	if (pages.empty()) {
+		for (int p = 0; p < pageCount; ++p) pages.push_back(p);
+	}
+	for (int p : pages) {
+		if (p < 0 || p >= pageCount) {
+			err = "展平页码越界: " + std::to_string(p);
+			return false;
+		}
+	}
+
+	const float scale = 2.0f;
+	for (int page : pages) {
+		PageAccess pa;
+		if (!openPage(ctx, doc, page, pa, err)) return false;
+		pdf_obj *annots = pdf_dict_get(ctx, pa.pageObj, PDF_NAME(Annots));
+		if (!pdf_is_array(ctx, annots) || pdf_array_len(ctx, annots) <= 0) continue;
+
+		// 1. POC：整页 2x 栅格化（含注解外观，白底不透明）叠加到页面上，
+		//    原页面内容流保留（文字仍可提取/搜索），视觉上以栅格页为准。
+		//    透明底注解层经 pdf_add_image 会丢 alpha，因此这里用整页渲染保证保真度。
+		fz_pixmap *pix = nullptr;
+		pdf_page *pg = nullptr;
+		int failed = 0;
+		std::string msg;
+		fz_try(ctx) {
+			pg = pdf_load_page(ctx, doc, page);
+			if (pg) {
+				pdf_update_page(ctx, pg);
+				pix = fz_new_pixmap_from_page(ctx, reinterpret_cast<fz_page *>(pg),
+											  fz_scale(scale, scale), fz_device_rgb(ctx), 0);
+			}
+		}
+		fz_always(ctx) {
+			if (pg) pdf_drop_page(ctx, pg);
+		}
+		fz_catch(ctx) {
+			failed = 1;
+			msg = fz_caught_message(ctx);
+		}
+		if (failed || !pix) {
+			if (pix) fz_drop_pixmap(ctx, pix);
+			err = "渲染页面（含注解）失败: " + msg;
+			return false;
+		}
+
+		// 2. 位图作为图片 XObject 叠加到整页显示区域
+		fz_image *img = nullptr;
+		pdf_obj *imObj = nullptr;
+		failed = 0;
+		msg.clear();
+		fz_try(ctx) {
+			img = fz_new_image_from_pixmap(ctx, pix, nullptr);
+			imObj = pdf_add_image(ctx, doc, img);
+		}
+		fz_always(ctx) {
+			if (img) fz_drop_image(ctx, img);
+			if (pix) fz_drop_pixmap(ctx, pix);
+		}
+		fz_catch(ctx) {
+			failed = 1;
+			msg = fz_caught_message(ctx);
+		}
+		if (failed || !imObj) {
+			if (imObj) pdf_drop_obj(ctx, imObj);
+			err = "展平位图写入 PDF 失败: " + msg;
+			return false;
+		}
+
+		std::string resName;
+		bool ok = addImageResource(ctx, doc, pa, imObj, resName, err);
+		pdf_drop_obj(ctx, imObj);
+		if (!ok) return false;
+		const double w = pa.displayRect.x1 - pa.displayRect.x0;
+		const double h = pa.displayRect.y1 - pa.displayRect.y0;
+		const Mat imgMat = matMul(matTranslate(0.0, h), matScale(w, -h));
+		const std::string ops = imageDrawOps(pa, imgMat, resName, std::string());
+		if (!appendPageContent(ctx, doc, pa.pageObj, ops, false, err)) return false;
+
+		// 3. 移除已烘焙的注解
+		int delFailed = 0;
+		fz_try(ctx) {
+			pdf_dict_del(ctx, pa.pageObj, PDF_NAME(Annots));
+		}
+		fz_catch(ctx) {
+			delFailed = 1;
+			msg = fz_caught_message(ctx);
+		}
+		if (delFailed) {
+			err = "删除已展平注解失败: " + msg;
+			return false;
+		}
+	}
+	return true;
+}
+
+} // namespace scpdf

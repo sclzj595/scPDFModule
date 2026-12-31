@@ -9,6 +9,7 @@
 #include "scChatPdfEditApi.h"
 
 #include "muPDF/MuPdfContext.h"
+#include "PdfEditFontProvider.h"
 
 #include <QByteArray>
 #include <QString>
@@ -113,9 +114,24 @@ public:
 	// 删除注解：annotIndex 为该页注解顺序号（0-based，与 ListAnnotations 单页顺序一致）
 	bool deleteAnnotation(int page, int annotIndex, QString &err);
 
+	// ---- 内容叠加（M5，PdfEditOverlaySession.cpp + PdfEditOverlayOps.cpp）----
+	// 文本框：rect 显示坐标（左上原点）；text UTF-8；style 为空用默认样式
+	bool addTextBox(int page, PdfEditRect rect, const QString &text, const PdfEditTextStyle *style, QString &err);
+	// 图片：imgPath 本地路径（Qt QFile 读入，规避 Windows 中文路径）；rect 显示坐标
+	bool addImage(int page, PdfEditRect rect, const QString &imgPath, double opacity, int keepAspect, QString &err);
+	// 水印：文字/图片二选一；pages=nullptr/count=0 全部页，页码 0-based
+	bool addWatermark(const PdfEditWatermarkStyle *style, const int *pages, int pageCount, QString &err);
+	// 展平注解 POC：整页 2x 栅格化后删除 /Annots（原文字保留，仅注解烘焙进页面）
+	bool flattenAnnotations(const int *pages, int pageCount, int flags, QString &err);
+	// 字体解析状态查询（不修改文档）：out 由调用方填 h.structSize 后传入
+	bool resolveTextFont(int page, const PdfEditRect *rect, const char *fontRequest,
+						 const QString &text, PdfEditFontMatchInfo &out, QString &err);
+
 	// ---- 序列化 / 保存 ----
 	// 按调用方选项序列化当前工作副本（Save 与 ExportBuffer 共用）
-	bool serializeCurrent(const PdfEditSaveOptions &opt, QByteArray &out, QString &err);
+	// subsetFonts=true 时先明文重开临时文档执行 pdf_subset_fonts 再按 opt 写出；
+	// 快照/撤销/重做传 false（保留完整字形，避免 undo 后缺字）。
+	bool serializeCurrent(const PdfEditSaveOptions &opt, QByteArray &out, QString &err, bool subsetFonts = false);
 	// 原子写文件；成功后清空历史、基线更新、IsModified 归零
 	bool saveToFile(const QString &path, const PdfEditSaveOptions &opt, QString &err);
 
@@ -137,6 +153,7 @@ private:
 	bool refreshPageCount();
 
 	MuPdfContext m_ctx;
+	PdfEditFontProvider m_fonts;        // M5：字体缓存/解析令牌；closeDoc 时必须先于 m_doc 释放
 	pdf_document *m_doc = nullptr;
 	fz_stream *m_stream = nullptr;      // 文档另持有的流引用，析构时最后释放
 	QByteArray m_currentData;           // fz_open_memory 引用的字节缓冲，必须先于流/文档释放
@@ -150,6 +167,7 @@ private:
 
 	int m_pageCount = 0;
 	bool m_modified = false;
+	bool m_documentEncrypted = false;   // 打开时原 PDF 是否加密（保留加密保存时跳过子集化）
 	QString m_password;
 
 	int m_lastCode = PDF_EDIT_OK;

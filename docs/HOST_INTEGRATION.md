@@ -131,6 +131,42 @@ int  PdfEdit_RenderPage(PdfEditHandle hEdit, int page,
 - **预览刷新**：编辑提交后按脏页重新请求 `PdfEdit_RenderPage`（批量结束再刷新），并监听 `PdfEdit_SetChangedCallback` 更新撤销/保存按钮状态。
 - **不承担**：PDF 解析、字体嵌入、保存/加密/压缩、坐标旋转换算，全部留在 DLL。
 
+### 2.2 M5 内容叠加与中文字体（2026-12-31 工作区已落地）
+
+新增/实现的编辑 API（头文件 `include/scChatPdfEditApi.h`）：
+
+```c
+typedef struct {
+    PdfEditHeader h;
+    int    status;            // 0 EMBEDDED 1 PARTIAL 2 SYSTEM 3 APPROX 4 CUSTOM 5 BUILTIN
+    int    coversAll, embedded, missingGlyphCount;
+    double matchScore;
+    char   fontName[128], token[64], message[512];   // UTF-8
+} PdfEditFontMatchInfo;
+
+int PdfEdit_AddTextBox(PdfEditHandle h, int page, PdfEditRect rect,
+                       const char* text, const PdfEditTextStyle* style);
+int PdfEdit_ResolveTextFont(PdfEditHandle h, int page, const PdfEditRect* rect,
+                            const char* fontRequest, const char* text,
+                            PdfEditFontMatchInfo* out);   // 调用前 out->h.structSize = sizeof
+int PdfEdit_AddImage(PdfEditHandle h, int page, PdfEditRect rect,
+                     const char* imgPath, double opacity, int keepAspect);
+int PdfEdit_AddWatermark(PdfEditHandle h, const PdfEditWatermarkStyle* style,
+                         const int* pages, int pageCount); // pages=NULL/count=0 全部页（0-based）
+int PdfEdit_FlattenAnnotations(PdfEditHandle h, const int* pages, int pageCount, int flags);
+```
+
+调用约定与实现口径：
+
+- **字体请求**：`PdfEditTextStyle.fontPath` 传 `NULL/""` → 内置思源黑体；`"@document"` → 优先复用文档已嵌入字体（`ToUnicode` 反查 CID + 字形轮廓非空校验，字符充足直接复用原 `/F0` 资源名，不重复嵌入；子集缺字则整段切内置近似字体并返回 `PARTIAL/1`）；`"@name:SimSun"` → 文档内同名嵌入 → 系统同名字体 → 近似（宋体/黑体分类）→ 内置 OFL；`"@resolved:<n>"` → 复用 `PdfEdit_ResolveTextFont` 的解析令牌（绘制前仍按实际文字复检覆盖）；也可传本地 TTF/OTF/TTC 路径。
+- **UI 状态提示**：宿主必须把 `message` 展示给用户：`0` 完全匹配（复用嵌入字体）/`1` 部分可用（原嵌入子集缺字，已整段 fallback）/`2` 外部匹配（本机同名系统字体）/`3` 近似替换（内置 OFL）/`4` 自定义字体/`5` 内置字体；`missingGlyphCount` 可用于缺字告警，`token` 可直接回填 `fontPath`。
+- **保存/导出子集化**：`PdfEdit_Save` 与 `PdfEdit_ExportBuffer` 自动执行字体子集化（临时明文文档 `pdf_subset_fonts` → 按调用方选项写出）；`Undo/Redo` 快照保留完整字形不子集化；`encryptMode==0` 且原 PDF 已加密时跳过子集化以保留密码/权限；子集化失败自动回退直接写出；`mode=2`（Incremental）在子集化路径按 Full 写出。
+- **字体资产部署**：CMake 会随 `scChatPdf` DLL / viewer / SDK `bin/` 复制 `resources/fonts/`（`SCPDFSansSC-Regular.ttf`、`SCPDFSerifSC-Regular.ttf`、`OFL.txt`）；运行时按 `SCPDF_FONT_DIR` 环境变量 → `<exe>/resources/fonts` → 当前目录 → 编译期源码树兜底查找；宿主无需额外部署字体文件。
+- **图片**：`AddImage` 的 `imgPath` 由 DLL 会话层用 Qt 读取字节（支持中文路径），透明 PNG 自动保留 SMask；`AddWatermark` 图片同理；支持 PNG/JPG/JPEG2000。
+- **坐标**：所有 `rect` 为页面显示坐标（左上原点，已含 `/Rotate` 与 CropBox）；旋转/裁剪页统一用 `pdf_page_transform` 逆矩阵写入内容流，已验证旋转页文字框位置正确。
+- **展平 POC 限制**：`PdfEdit_FlattenAnnotations` 对目标页整页 2x 栅格化（含注解外观，白底不透明）叠加到内容流顶部并删除 `/Annots`；原文字仍可搜索/提取，但视觉正文变栅格，612×792 单页约 6MB；无注解页跳过；`flags` 暂未使用。`FlattenForm` 留 M6，并按 POC 结果决定是否继续采用栅格化。
+- **验证入口**：viewer「内容」菜单（插入文本框/图片、文字/图片水印、展平当前页、查看字体匹配状态）；`tests/smoke_v3_m5.py` 覆盖字体状态/复用/缺字 PARTIAL/fallback、文本框/图片/水印/展平、Undo/Redo、Save 子集化体积与重开搜索；需在 Windows 端构建后运行。
+
 ---
 
 ## 3. Electron 桥接方式对比
@@ -208,13 +244,13 @@ dist/
 ├─ scChatPdf-sdk-qt65-msvc/         Qt + MSVC 宿主（另有 qt515-mingw / qt515-msvc）
 │  ├─ include/（v2 + v3 头）
 │  ├─ lib/（libscChatPdf_qt65.dll.a 或 scChatPdf_qt65.lib）
-│  ├─ bin/（scChatPdf_qt65.dll + 全部运行时 DLL + share/poppler + scChatPdf.ini）
+│  ├─ bin/（scChatPdf_qt65.dll + 全部运行时 DLL + share/poppler + resources/fonts + scChatPdf.ini）
 │  ├─ scChatPdfConfig.cmake        可重定位配置包：imported target scChatPdf::scChatPdf
 │  └─ scChatPdfConfigVersion.cmake
 └─ scpdf-sdk-electron-win-x64/      Electron 宿主（基于 qt65-msvc 构建）
    ├─ include/                      C 头文件（给自行封装用）
    ├─ lib/                          scChatPdf_qt65.lib
-   ├─ bin/                          运行时 DLL + share/poppler + scChatPdf.ini
+   ├─ bin/                          运行时 DLL + share/poppler + resources/fonts + scChatPdf.ini
    ├─ addon/scpdf_addon.node        N-API 插件
    ├─ js/                           @scpdf/pdf-core（index.js / index.d.ts / package.json）
    │  └─ examples/vue3-viewer/      最小 Vue3 + utilityProcess 示例（main/preload/worker/renderer）
@@ -282,5 +318,6 @@ edit.close();
 - **M1**：增加 `PdfView_*` 基础无窗口视图 API（打开/页信息/`RenderPage`/释放），与编辑内核并行（已随 M2 落地：`src/api/PdfModuleEditApi.cpp` 桥接 + `src/View/PdfViewSession`，`OpenFromMemory` 已实现）。
 - **M2/M3**：M3 交付 Electron SDK 雏形（N-API 插件 + `@scpdf/pdf-core` 类型封装 + Vue3 最小渲染示例），让 Electron 新项目可在 M3 就接入只读 + 页面/文档级编辑。
 - **M4**：`FindText/GetTextQuadsInRects` 同时挂到 `PdfView_*` 与 `PdfEdit_*`，供 Vue3 overlay 与 Qt overlay 共用（2026-12-31 工作区已落地：`PdfEdit_FindText/GetTextQuadsInRects/AddTextMarkup/AddTextAnnot/AddFreeText/AddInk/AddShape/ListAnnotations/DeleteAnnotation` 与 `PdfView_GetTextQuadsInRects`；标注接入撤销栈/批量事务，保存与快照前统一 `pdf_update_page` 刷新 appearance；viewer 增加「标注」演示菜单；新增 `tests/smoke_v3_m4.py`，待在 Windows 端四预设构建后跑门禁）。
+- **M5**：`PdfEdit_AddTextBox/AddImage/AddWatermark/FlattenAnnotations/ResolveTextFont` 工作区已落地，字体按“嵌入复用→系统同名→近似→OFL 兜底”四态返回并在 Save/ExportBuffer 时子集化；SDK/Qt/Electron 包新增 `bin/resources/fonts/`；viewer 增加「内容」演示菜单；新增 `tests/smoke_v3_m5.py` 待 Windows 端构建后跑门禁。
 - **M6**：Qt 宿主用 DLL 内置 overlay + `BindPreview` 自动刷新；Electron 宿主用 Vue3 overlay + `PdfEdit_RenderPage` 脏页刷新；两者共用回调与编辑内核。
 - **M7**：补齐 Electron SDK 最终版、JS 类型文档与双宿主验收（Vue3 overlay 覆盖高亮/脱敏/文本/签名等）。

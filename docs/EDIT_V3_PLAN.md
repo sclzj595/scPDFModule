@@ -489,19 +489,28 @@ PdfEdit_Close(edit);
 - 创建注解后设置 quad/ink/vertex/color/border/opacity/stamp image 等属性，保存前逐页 `pdf_update_page` 生成 appearance stream，保证外部阅读器（SumatraPDF / Chrome / WPS）显示一致。
 - 字体/字号/旋转对 FreeText/文本水印需在 appearance 中正确落字；中文字体嵌入走 4.6。
 - **展平**：MuPDF 无现成"一键展平所有注释/表单"接口，Phase 2 先用 POC 验证 `fz_new_pdf_device` 重绘页面（保留矢量/文本或降级栅格）的保真度与体积，再决定 `FlattenAnnotations/FlattenForm` 的实现策略（默认保留可编辑注释，展平为显式选项）。
+- **M5 POC 结论（2026-12-31）**：`FlattenAnnotations` 采用「整页 2x 栅格化（含注解外观，白底不透明）叠加到页面内容流顶部 + 删除 `/Annots`」，原页面内容流保留（文字仍可提取/搜索），视觉以栅格页为准。限制：正文变栅格（矢量/文字视觉不再可选中编辑）、单页体积约 6MB（612×792 2x 未压缩位图）。透明底注解层经 `pdf_add_image` 会丢 alpha，因此未采用“仅注解透明图层”方案；`FlattenForm` 仍留 M6。
 
-### 4.6 文本与字体
+### 4.6 文本与字体（M5 已落地 `PdfEditFontProvider`）
 
-- 内置一份 OFL 开源中文字体（优先 Noto Sans SC / 思源黑体 Regular，放 `resources/fonts/`，构建后随 DLL 资产分发；也可由宿主通过 `PdfEditTextStyle.fontPath` 指定）。
-- 加载：`fz_new_font_from_file` / `fz_new_font_from_buffer`，经 `pdf_add_cid_font` 写入文档；保存前对所有新增页面调用 `pdf_subset_fonts` 做子集化，控制文件体积。
-- 文本框排版：按 `rect` 宽度换行（中文按字/英文按词），行高 `fontSize*lineHeight`；支持对齐、透明度和背景填充。
-- 缺字/非 TTF 字体时返回明确错误，不静默回退系统字体。
+- 内置两份 OFL 开源中文字体：`resources/fonts/SCPDFSansSC-Regular.ttf`（思源黑体/Noto Sans SC 实例化重命名）与 `SCPDFSerifSC-Regular.ttf`（思源宋体/Noto Serif SC），随 DLL 部署到 `<bin>/resources/fonts/`；`SCPDF_FONT_SOURCE_DIR` 作为源码树回退路径，也可用环境变量 `SCPDF_FONT_DIR` 覆盖；宿主可通过 `PdfEditTextStyle.fontPath` 指定自定义 TTF/OTF/TTC 文件。
+- **解析优先级（`PdfEdit_ResolveTextFont` / 绘制时同规则）**：
+  1. 复用当前文档已嵌入字体：检查 `ToUnicode` 反查 CID 的字符覆盖（`gid!=0` 且 `fz_bound_glyph` 轮廓非空，避开子集化后仍保留 ToUnicode 的空字形）；字符充足 → `status=EMBEDDED(0)`，新增文字直接写原字体资源名（手写 `BT /F0 Tf ... <CID> Tj ET`，不触发 `pdf_new_pdf_device` 覆盖 `/F0`）；
+  2. 嵌入子集缺字 → `status=PARTIAL(1)`，整段切换内置 OFL 近似字体（黑体/宋体按原字体分类），消息列出缺字样例；
+  3. 文档未嵌入（仅字体名引用）→ 按字体名查找本机同名字体（Windows `WINDIR\Fonts`、`LOCALAPPDATA\Microsoft\Windows\Fonts`；Linux `/usr/share/fonts` 等），命中 → `status=SYSTEM(2)`；
+  4. 找不到同名 → 按衬线/无衬线分类做近似匹配（`status=APPROX(3)`，内置思源黑体/思源宋体）；
+  5. 未指定 `fontPath` → 内置黑体（`status=BUILTIN(5)`）；显式文件 → `status=CUSTOM(4)`。
+- `PdfEditFontMatchInfo` 向 UI 暴露 `status/coversAll/embedded/missingGlyphCount/matchScore/fontName/token/message`，宿主须把 `message` 原样提示用户（完全匹配/部分可用/外部匹配/近似替换）；`token="@resolved:<n>"` 可回填 `PdfEditTextStyle.fontPath` 复用解析结果（绘制时仍按实际文字重新校验覆盖）。
+- 加载与写入：`fz_new_font_from_file` + `pdf_add_cid_font`（Identity-H + ToUnicode，CID=GID）；复用嵌入字体不重复嵌入。
+- 保存/导出子集化：`PdfEditSession::serializeCurrent` 在 `Save/ExportBuffer` 时先把工作文档明文序列化到临时 `pdf_document`，执行 `pdf_subset_fonts(ctx,tmp,0,NULL)` 扫描全篇（原文字 + 新增文字）重新生成合并子集，再按调用方 `opt` 写出；工作文档不变（Undo/Redo 快照不子集化，保留完整字形）。保留原加密（`encryptMode==0` 且原 PDF 加密）时跳过子集化以保留密码/权限；子集化失败自动回退直接序列化保证保存不失败；子集化路径强制全量写出（`mode=2` 时按 Full）。
+- 文本框排版：按 `rect` 宽度换行（中文按字/英文按词），行高 `fontSize*lineHeight`；支持对齐、透明度和背景填充；文字框绘制走手写内容流 + 页面资源本地化克隆（不污染共享资源字典），旋转/裁剪页用 `pdf_page_transform` 逆矩阵统一显示坐标。
+- 缺字状态不静默：嵌入子集缺字整段切 fallback 并在 `message`/UI 标 `PARTIAL`；系统/近似/内置映射都通过 `PdfEditFontMatchInfo` 明示，不悄悄换字体。
 
 ### 4.7 图片 / 签名 / 水印
 
-- 图片解码用 MuPDF `fz_new_image_from_file`（PNG 透明/JPG/JPEG2000 依赖已随包）；签名 = 透明 PNG 盖章；`AddImage` 同时用于普通图片插入。
-- 水印：文字水印复用内置字体生成页面 Overlay；图片水印/平铺按坐标系计算重复矩形；`behindContent` 通过资源/内容流插入顺序控制。
-- 大图需按页面 DPI 降采样（与 `Optimize` 共用工具函数）。
+- 图片解码用 MuPDF 从内存字节加载（宿主/会话层用 `QFile` 读入，规避 Windows 中文路径；PNG 透明/JPG/JPEG2000 依赖已随包）；签名 = 透明 PNG 盖章；`AddImage` 同时用于普通图片插入；`pdf_add_image` 自动为透明 PNG 生成 SMask。
+- 水印：文字水印复用内置字体生成页面 Overlay；图片水印/平铺按坐标系计算重复矩形；`behindContent` 通过资源/内容流插入顺序控制（`q ... cm /ImScM5_x Do Q` 放在原有内容流之前/之后）。
+- 大图需按页面 DPI 降采样（与 `Optimize` 共用工具函数）；M5 当前不做自动降采样，留待 `Optimize`。
 
 ### 4.8 脱敏与"覆盖式改字"
 
@@ -701,5 +710,5 @@ target_link_libraries(NewApp PRIVATE scChatPdf::scChatPdf Qt6::Widgets)
 
 待确认：
 1. Electron 桥接优先选 N-API 原生插件（推荐默认，插件跑在 `utilityProcess`）还是 sidecar 本地服务进程（隔离好、便于后续 Web/多端）？
-2. 是否接受随 DLL 分发内置开源中文字体（OFL，约 10MB 级）并可被子集化。
+2. 是否接受随 DLL 分发内置开源中文字体（OFL，约 10MB 级）并可被子集化。**已确认（2026-12-31）**：内置 `SCPDFSansSC-Regular.ttf`（约 11MB）+ `SCPDFSerifSC-Regular.ttf`（约 15MB），OFL 许可随包；保存/导出时子集化。
 3. 保存默认策略：默认另存/覆盖时自动 `.bak` 备份 + 原子写。

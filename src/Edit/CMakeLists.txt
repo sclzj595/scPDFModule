@@ -10,9 +10,12 @@ target_sources(scpdf_core PRIVATE
   PdfEditAnnotOps.cpp       # M4：标注（文本标记/便签/FreeText/Ink/Shape/列举/删除/外观刷新）
   PdfEditContentOps.cpp     # M4~M7：查找与文本几何（M4 已实现 FindText/TextQuadsInRects；表单/脱敏/改字待实现）
   PdfEditGeometry.h         # M4：几何/坐标辅助（header-only）
-  PdfEditFlatten.cpp        # M5/M6：标注/表单展平（占位，待实现）
-  PdfEditFontProvider.cpp   # M5：内置中文字体/子集化（占位，待实现）
-  PdfEditFontProvider.h     # M5 占位头
+  PdfEditFlatten.cpp        # M5/M6：旧展平占位（M5 POC 走 PdfEditOverlayOps.cpp 的整页栅格化）
+  PdfEditFontProvider.cpp   # M5：字体解析（嵌入复用→系统同名→近似→OFL 兜底）+ 字体缓存
+  PdfEditFontProvider.h     # M5 字体解析器头
+  PdfEditOverlayOps.cpp     # M5：文本框/图片/水印/展平 POC（纯 C++/MuPDF 手写内容流）
+  PdfEditOverlayOps.h       # M5 内容叠加头
+  PdfEditOverlaySession.cpp # M5：会话层封装（校验/QFile 读图/快照回滚/ResolveTextFont）
 )
 
 # 桥接层 src/api/PdfModuleEditApi.cpp 通过该 include 找到 Session 头

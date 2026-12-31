@@ -54,6 +54,14 @@ private slots:
 	void editListAnnotations();
 	void editDeleteLastAnnotation();
 
+	// v3 内容叠加演示（M5）：文本框 / 图片 / 水印 / 展平 POC / 字体解析状态
+	void editAddTextBox();
+	void editAddImage();
+	void editAddWatermarkText();
+	void editAddWatermarkImage();
+	void editFlattenAnnotations();
+	void editResolveFontInfo();
+
 private:
 	void attachPreview();
 	void updatePageInfo();
