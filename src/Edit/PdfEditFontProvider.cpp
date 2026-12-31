@@ -702,6 +702,7 @@ EmbeddedInfo inspectEmbeddedFont(fz_context *ctx, pdf_document *doc, pdf_obj *fo
 	pdf_font_desc *fd = nullptr;
 	int failed = 0;
 	std::unordered_map<unsigned int, int> rev;
+	fz_var(fd);
 	fz_try(ctx) {
 		fd = pdf_load_font(ctx, doc, nullptr, fontObj);
 		if (fd) {
@@ -1087,10 +1088,15 @@ bool PdfEditFontProvider::makeFileFont(fz_context *ctx, pdf_document *doc,
 		out.coversAll = fbCov.coversAll;
 		out.missingGlyphCount = fbCov.missing;
 		out.serif = false;
-		std::string msg = fallbackMessage.empty()
-							  ? ("所选字体「" + alias + "」缺少 " + std::to_string(cov.missing) +
-								 " 个字符，已整段切换内置兜底字体")
-							  : fallbackMessage;
+		std::string msg;
+		if (fallbackMessage.empty()) {
+			msg = "所选字体「" + alias + "」缺少 " + std::to_string(cov.missing) +
+				  " 个字符，已整段切换内置兜底字体";
+		} else {
+			// 系统同名字体等外部匹配缺字：明确告知已整段切换内置兜底，而非继续使用原同名字体
+			msg = fallbackMessage + "；该字体缺少 " + std::to_string(cov.missing) +
+				  " 个字符，已整段切换内置兜底字体";
+		}
 		if (cov.missing > 0 && !cov.missingSample.empty()) {
 			msg += "（缺字: " + cov.missingSample + "）";
 		}
@@ -1252,7 +1258,7 @@ bool PdfEditFontProvider::resolveDocumentFont(fz_context *ctx, pdf_document *doc
 				const EmbeddedInfo ci = inspectEmbeddedFont(ctx, doc, cand.fontObj, cps, &fc);
 				if (!ci.usable) continue;
 				if (ci.coversAll) return returnEmbedded(cand, p);
-				if (!hasPartial) {
+				if (!hasPartial || ci.missing < partialInfo.missing) {
 					hasPartial = true;
 					partialInfo = ci;
 					partialBase = cand.baseFont;

@@ -46,8 +46,21 @@ template <size_t N>
 void copyUtf8(char (&dst)[N], const std::string &src)
 {
 	std::memset(dst, 0, N);
-	const size_t n = std::min(src.size(), N - 1);
+	size_t n = std::min(src.size(), N - 1);
+	// 截断时回退到完整 UTF-8 码点边界，避免把汉字的 2~4 字节序列切一半
+	if (n < src.size()) {
+		while (n > 0 && (static_cast<unsigned char>(src[n]) & 0xC0) == 0x80) --n;
+	}
 	if (n > 0) std::memcpy(dst, src.data(), n);
+	dst[n] = '\0';
+}
+
+bool isFontRequestArgError(const std::string &opErr)
+{
+	return opErr.find("不支持的字体请求标记") == 0 ||
+		   opErr.find("字体名称为空") == 0 ||
+		   opErr.find("字体解析令牌无效或已失效") == 0 ||
+		   opErr.find("字体文件不存在") == 0;
 }
 
 bool readImageBytes(const QString &path, std::string &out, QString &err)
@@ -158,7 +171,8 @@ bool PdfEditSession::addTextBox(int page, PdfEditRect rect, const QString &text,
 	}
 	if (!ok) {
 		rollbackFailedMutation();
-		return fail(PDF_EDIT_ERR_INTERNAL,
+		const int code = isFontRequestArgError(opErr) ? PDF_EDIT_ERR_INVALID_ARG : PDF_EDIT_ERR_INTERNAL;
+		return fail(code,
 					opErr.empty() ? QStringLiteral("添加文本框失败")
 								  : QStringLiteral("添加文本框失败: %1").arg(QString::fromUtf8(opErr.c_str())),
 					err);
@@ -395,10 +409,7 @@ bool PdfEditSession::resolveTextFont(int page, const PdfEditRect *rect, const ch
 	if (!ok) {
 		// 请求标记/字体名/令牌/路径类错误属于调用方参数问题，统一映射 INVALID_ARG；其余为运行期失败
 		int code = PDF_EDIT_ERR_INTERNAL;
-		if (opErr.find("不支持的字体请求标记") == 0 || opErr.find("字体名称为空") == 0 ||
-			opErr.find("令牌无效或已失效") == 0 || opErr.find("字体文件不存在") == 0) {
-			code = PDF_EDIT_ERR_INVALID_ARG;
-		}
+		if (isFontRequestArgError(opErr)) code = PDF_EDIT_ERR_INVALID_ARG;
 		return fail(code,
 					opErr.empty() ? QStringLiteral("字体解析失败")
 								  : QStringLiteral("字体解析失败: %1").arg(QString::fromUtf8(opErr.c_str())),

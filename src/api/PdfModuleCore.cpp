@@ -168,9 +168,11 @@ void PdfModuleCore::applyEditTool(int tool, const PdfEditAnnotStyle &style)
 void PdfModuleCore::detachPreview()
 {
 	if (m_preview) {
-		m_preview->close();
-		delete m_preview;
+		// 先摘除成员指针：预览析构里的 detach hook 会通过 previewWidget() 判断宿主是否还在
+		PdfPreviewWidget *preview = m_preview;
 		m_preview = nullptr;
+		preview->close();
+		delete preview;
 	}
 	if (m_hostProxy) m_hostProxy->removeEventFilter(this);
 	m_hostProxy = nullptr;

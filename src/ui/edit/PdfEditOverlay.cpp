@@ -82,6 +82,10 @@ void PdfEditOverlay::setTool(int tool, const PdfEditAnnotStyle &style)
 	m_style.h.version = PDF_EDIT_API_VERSION;
 	clearSelection();
 	cancelGesture();
+	// 切换工具时清掉上一次的脱敏选框，避免切回 REDACT_RECT 还残留旧红框
+	m_hasRedact = false;
+	m_redactPage = -1;
+	m_redactRect = QRectF();
 	setAttribute(Qt::WA_TransparentForMouseEvents, m_tool == 0);
 	setCursor(m_tool == 0 ? Qt::ArrowCursor : Qt::CrossCursor);
 	update();

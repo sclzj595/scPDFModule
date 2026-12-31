@@ -29,6 +29,17 @@ bool metadataKeyName(const QString &key, pdf_obj **out)
 	return false;
 }
 
+int formSetErrorCode(FormSetStatus st)
+{
+	switch (st) {
+		case FormSetNotFound:     return PDF_EDIT_ERR_INVALID_ARG;
+		case FormSetReadOnly:     return PDF_EDIT_ERR_PERMISSION;
+		case FormSetUnsupported:  return PDF_EDIT_ERR_UNSUPPORTED;
+		case FormSetInvalidValue: return PDF_EDIT_ERR_INVALID_ARG;
+		default:                  return PDF_EDIT_ERR_INTERNAL;
+	}
+}
+
 } // namespace
 
 PdfEditSession::PdfEditSession()
@@ -78,6 +89,10 @@ void PdfEditSession::close()
 	m_modified = false;
 	m_documentEncrypted = false;
 	m_sourceEncrypted = false;
+	m_baselineReencrypted = false;
+	m_baselineUserPwd.clear();
+	m_baselineOwnerPwd.clear();
+	m_baselinePermissions = PDF_EDIT_PERM_DEFAULT;
 	m_baseline = QByteArray();
 	clearPreviewDirty();
 	m_batchChanged = false;
@@ -410,13 +425,22 @@ bool PdfEditSession::serializeCurrent(const PdfEditSaveOptions &opt, QByteArray 
 	PdfEditSaveOptions effOpt = opt;
 	if (effOpt.encryptMode != 1 && effOpt.encryptMode != 2) effOpt.encryptMode = 0;
 	if (effOpt.encryptMode == 0) {
-		if (m_sourceEncrypted && !m_documentEncrypted) {
-			return fail(PDF_EDIT_ERR_STATE,
-						QStringLiteral("原文档/上次保存已加密，当前工作副本为明文（撤销/重做/回滚或重设加密后无法保留原密码）；"
-									   "请将 encryptMode 设为 1 去加密或 2 重设密码"),
-						err);
+		if (m_baselineReencrypted) {
+			// 上次显式重设加密保存成功：KEEP 按该次保存的密码/权限重新加密输出，
+			// 即使工作副本仍是旧密文或明文快照，也不再沿用旧密码/报 STATE
+			effOpt.encryptMode = 2;
+			effOpt.userPassword = m_baselineUserPwd.isEmpty() ? nullptr : m_baselineUserPwd.constData();
+			effOpt.ownerPassword = m_baselineOwnerPwd.isEmpty() ? nullptr : m_baselineOwnerPwd.constData();
+			effOpt.permissions = m_baselinePermissions;
+		} else {
+			if (m_sourceEncrypted && !m_documentEncrypted) {
+				return fail(PDF_EDIT_ERR_STATE,
+							QStringLiteral("原文档/上次保存已加密，当前工作副本为明文（撤销/重做/回滚或重设加密后无法保留原密码）；"
+										   "请将 encryptMode 设为 1 去加密或 2 重设密码"),
+							err);
+			}
+			if (!m_sourceEncrypted) effOpt.encryptMode = 1;
 		}
-		if (!m_sourceEncrypted) effOpt.encryptMode = 1;
 	}
 	// M4：保存/快照前对有注解的页统一生成/刷新 appearance（pdf_update_page）
 	if (!updateAnnotationAppearances(err)) return false;
@@ -513,11 +537,22 @@ bool PdfEditSession::saveToFile(const QString &path, const PdfEditSaveOptions &o
 	m_redo.clear();
 	m_baseline = data;
 	m_modified = false;
-	// 记录最新基线加密状态：显式重设加密→true，去加密→false，KEEP 仅在原文档/工作副本均加密时为 true
+	// 记录最新基线加密状态：显式重设加密→true 并记住密码/权限；去加密→false 并清除记录；
+	// KEEP 仅在原文档/工作副本均加密或上次显式重设加密时保持 true
 	if (opt.encryptMode == 2) {
 		m_sourceEncrypted = true;
+		m_baselineReencrypted = true;
+		m_baselineUserPwd = opt.userPassword ? QByteArray(opt.userPassword) : QByteArray();
+		m_baselineOwnerPwd = opt.ownerPassword ? QByteArray(opt.ownerPassword) : QByteArray();
+		m_baselinePermissions = opt.permissions;
 	} else if (opt.encryptMode == 1) {
 		m_sourceEncrypted = false;
+		m_baselineReencrypted = false;
+		m_baselineUserPwd.clear();
+		m_baselineOwnerPwd.clear();
+		m_baselinePermissions = PDF_EDIT_PERM_DEFAULT;
+	} else if (m_baselineReencrypted) {
+		m_sourceEncrypted = true;
 	} else {
 		m_sourceEncrypted = (m_sourceEncrypted && m_documentEncrypted);
 	}
@@ -728,13 +763,31 @@ bool PdfEditSession::setFormFieldValue(const QString &fieldName, const QString &
 {
 	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
 	if (fieldName.trimmed().isEmpty()) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("字段名不能为空"), err);
-	if (!snapshotBeforeMutation(err)) return false;
 
 	const std::string nameUtf8 = fieldName.toUtf8().toStdString();
 	const std::string valueUtf8 = value.toUtf8().toStdString();
 	std::string opErr;
-	FormSetStatus st = FormSetError;
 	fz_context *c = m_ctx.get();
+
+	// 字段级预校验（不存在/只读/签名/非法值）不修改文档，放在拍快照之前：
+	// 纯校验失败不得清空 redo，也不得结束进行中的事务批次
+	FormSetStatus pre = FormSetError;
+	fz_try(c) {
+		pre = formValidateFieldValue(c, m_doc, nameUtf8, valueUtf8, opErr);
+	}
+	fz_catch(c) {
+		pre = FormSetError;
+		opErr = fz_caught_message(c) ? fz_caught_message(c) : "读取表单字段失败";
+	}
+	if (pre != FormSetOk) {
+		const QString msg = opErr.empty() ? QStringLiteral("写入表单字段失败")
+										  : QString::fromUtf8(opErr.c_str());
+		return fail(formSetErrorCode(pre), msg, err);
+	}
+
+	if (!snapshotBeforeMutation(err)) return false;
+	FormSetStatus st = FormSetError;
+	opErr.clear();
 	fz_try(c) {
 		st = formSetFieldValue(c, m_doc, nameUtf8, valueUtf8, opErr);
 	}
@@ -754,13 +807,7 @@ bool PdfEditSession::setFormFieldValue(const QString &fieldName, const QString &
 	rollbackFailedMutation();
 	const QString msg = opErr.empty() ? QStringLiteral("写入表单字段失败")
 									  : QString::fromUtf8(opErr.c_str());
-	switch (st) {
-		case FormSetNotFound:     return fail(PDF_EDIT_ERR_INVALID_ARG, msg, err);
-		case FormSetReadOnly:     return fail(PDF_EDIT_ERR_PERMISSION, msg, err);
-		case FormSetUnsupported:  return fail(PDF_EDIT_ERR_UNSUPPORTED, msg, err);
-		case FormSetInvalidValue: return fail(PDF_EDIT_ERR_INVALID_ARG, msg, err);
-		default:                  return fail(PDF_EDIT_ERR_INTERNAL, msg, err);
-	}
+	return fail(formSetErrorCode(st), msg, err);
 }
 
 FormHitStatus PdfEditSession::findFormFieldAt(int page, double x, double y,
@@ -836,6 +883,10 @@ bool PdfEditSession::formFieldDisplayValue(const QString &fieldName, const QStri
 bool PdfEditSession::flattenForm(int flags, QString &err)
 {
 	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	// 0/1 进度取消检查必须在拍快照前：取消不修改文档，也不得清 redo/结束事务
+	if (progressCancelled(0, 1, "flatten-form")) {
+		return fail(PDF_EDIT_ERR_CANCELLED, QStringLiteral("已取消"), err);
+	}
 	if (!snapshotBeforeMutation(err)) return false;
 
 	std::function<int(int, int, const char *)> prog = [this](int done, int total, const char *stage) -> int {

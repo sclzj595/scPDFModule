@@ -485,7 +485,11 @@ PDF_API int PdfEdit_Save(PdfEditHandle h, const char *outPath,
 #if SCPDF_HAS_EDIT
 	EditHandleGuard guard(h);
 	scpdf::PdfEditSession *s = guard.session;
-	if (!s || !outPath) {
+	if (!s) {
+		setErr(err, errLen, "编辑会话未打开或已关闭");
+		return PDF_EDIT_ERR_NOT_OPEN;
+	}
+	if (!outPath) {
 		setErr(err, errLen, "参数非法");
 		return PDF_EDIT_ERR_INVALID_ARG;
 	}
@@ -507,7 +511,11 @@ PDF_API int PdfEdit_ExportBuffer(PdfEditHandle h, const PdfEditSaveOptions *opt,
 #if SCPDF_HAS_EDIT
 	EditHandleGuard guard(h);
 	scpdf::PdfEditSession *s = guard.session;
-	if (!s || !outData || !outLen) {
+	if (!s) {
+		setErr(err, errLen, "编辑会话未打开或已关闭");
+		return PDF_EDIT_ERR_NOT_OPEN;
+	}
+	if (!outData || !outLen) {
 		setErr(err, errLen, "参数非法");
 		return PDF_EDIT_ERR_INVALID_ARG;
 	}
@@ -637,7 +645,11 @@ PDF_API int PdfEdit_InsertPdf(PdfEditHandle h, int at, const char *srcPath,
 #if SCPDF_HAS_EDIT
 	EditHandleGuard guard(h);
 	scpdf::PdfEditSession *s = guard.session;
-	if (!s || !srcPath) {
+	if (!s) {
+		setErr(err, errLen, "编辑会话未打开或已关闭");
+		return PDF_EDIT_ERR_NOT_OPEN;
+	}
+	if (!srcPath) {
 		setErr(err, errLen, "参数非法");
 		return PDF_EDIT_ERR_INVALID_ARG;
 	}
@@ -662,7 +674,11 @@ PDF_API int PdfEdit_ExtractPages(PdfEditHandle h, const int *pages, int count,
 #if SCPDF_HAS_EDIT
 	EditHandleGuard guard(h);
 	scpdf::PdfEditSession *s = guard.session;
-	if (!s || !outPath) {
+	if (!s) {
+		setErr(err, errLen, "编辑会话未打开或已关闭");
+		return PDF_EDIT_ERR_NOT_OPEN;
+	}
+	if (!outPath) {
 		setErr(err, errLen, "参数非法");
 		return PDF_EDIT_ERR_INVALID_ARG;
 	}

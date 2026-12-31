@@ -244,6 +244,11 @@ private:
 	bool m_modified = false;
 	bool m_documentEncrypted = false;   // 当前工作副本是否加密（重载明文快照后为 false）
 	bool m_sourceEncrypted = false;     // 当前基线/原文档是否加密（决定 KEEP 保存语义）
+	// 显式重设加密保存成功后记住的基线密码/权限：后续 KEEP 按上次保存的设置重新加密输出
+	bool m_baselineReencrypted = false;
+	QByteArray m_baselineUserPwd;
+	QByteArray m_baselineOwnerPwd;
+	unsigned int m_baselinePermissions = PDF_EDIT_PERM_DEFAULT;
 	QString m_password;
 
 	int m_lastCode = PDF_EDIT_OK;

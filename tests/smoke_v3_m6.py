@@ -146,6 +146,8 @@ def bind(dll):
     fn("PdfEdit_IsModified", ctypes.c_int, [H])
     fn("PdfEdit_Undo", ctypes.c_int, [H])
     fn("PdfEdit_Redo", ctypes.c_int, [H])
+    fn("PdfEdit_BeginBatch", ctypes.c_int, [H, ctypes.c_char_p])
+    fn("PdfEdit_EndBatch", ctypes.c_int, [H])
     fn("PdfEdit_Save", ctypes.c_int, [H, ctypes.c_char_p, ctypes.c_void_p, errp, ctypes.c_int])
     fn("PdfEdit_ExportBuffer", ctypes.c_int,
        [H, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_int),
@@ -326,6 +328,27 @@ def test_forms_and_callbacks(api, pdf_path, tmpdir):
     rc, fields = list_fields(api, h)
     check(field_by_name(fields, "city")["value"] == "北京", "Redo restored city 北京")
 
+    # 失败调用不得破坏 redo：Undo 到成都后执行非法 SetFormFieldValue，Redo 仍应可用
+    expect_eq(api["PdfEdit_Undo"](h), OK, "Undo city before failed call")
+    rc, fields = list_fields(api, h)
+    check(field_by_name(fields, "city")["value"] == "成都", "city back to 成都 before failed call")
+    expect_eq(api["PdfEdit_SetFormFieldValue"](h, b"no_such_field", b"X"), INVALID_ARG,
+              "failed set with redo available -> INVALID_ARG")
+    expect_eq(api["PdfEdit_Redo"](h), OK, "Redo survives failed SetFormFieldValue")
+    rc, fields = list_fields(api, h)
+    check(field_by_name(fields, "city")["value"] == "北京",
+          "Redo restored city 北京 after failed call")
+
+    # 事务内字段校验失败不应结束事务批次
+    expect_eq(api["PdfEdit_BeginBatch"](h, b"batch-validation"), OK, "BeginBatch for failed set")
+    expect_eq(api["PdfEdit_SetFormFieldValue"](h, b"no_such_field", b"X"), INVALID_ARG,
+              "batch unknown field -> INVALID_ARG")
+    expect_eq(api["PdfEdit_SetFormFieldValue"](h, b"fullname", "王五".encode("utf-8")), OK,
+              "batch valid set after failed validation OK")
+    expect_eq(api["PdfEdit_EndBatch"](h), OK, "batch still active after failed validation")
+    rc, fields = list_fields(api, h)
+    check(field_by_name(fields, "fullname")["value"] == "王五", "batch set committed 王五")
+
     # 保存并重开：字段值持久化
     saved = os.path.join(tmpdir, "m6_form_fields_saved.pdf")
     errbuf = ctypes.create_string_buffer(ERR_BUF)
@@ -337,7 +360,7 @@ def test_forms_and_callbacks(api, pdf_path, tmpdir):
     check(rc == OK, f"reopen saved form pdf rc={rc} err={err}")
     rc, fields = list_fields(api, h2)
     expect_eq(len(fields), 4, "reopened form field count = 4")
-    check(field_by_name(fields, "fullname")["value"] == "李四", "reopened fullname 李四")
+    check(field_by_name(fields, "fullname")["value"] == "王五", "reopened fullname 王五")
     check(field_by_name(fields, "agree")["value"].lower() == "yes", "reopened agree Yes")
     check(field_by_name(fields, "city")["value"] == "北京", "reopened city 北京")
     check(field_by_name(fields, "ro")["value"] == "LOCKED", "reopened ro LOCKED")
@@ -627,13 +650,21 @@ def test_callback_close_reentrancy(api, pdf_path, tmpdir):
     # ChangedCallback 内同步 Close：API 返回后安全销毁，且回调内后续 API 调用返回 NOT_OPEN
     rc, h, err = open_edit(api, pdf_path)
     check(rc == OK and h.value, f"open for callback close rc={rc} err={err}")
-    state = {"called": 0, "inner_rc": None}
+    state = {"called": 0, "inner_rc": None, "save_rc": None, "export_rc": None}
     ChangedCB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
 
     def on_changed(hh, reason, ud):
         state["called"] += 1
         api["PdfEdit_Close"](hh)
         state["inner_rc"] = api["PdfEdit_GetTool"](hh)
+        inner_err = ctypes.create_string_buffer(ERR_BUF)
+        inner_ptr = ctypes.c_void_p()
+        inner_len = ctypes.c_int(0)
+        state["save_rc"] = api["PdfEdit_Save"](hh, b"closed_handle_save.pdf", None,
+                                               inner_err, ERR_BUF)
+        state["export_rc"] = api["PdfEdit_ExportBuffer"](hh, None, ctypes.byref(inner_ptr),
+                                                         ctypes.byref(inner_len),
+                                                         inner_err, ERR_BUF)
 
     cb = ChangedCB(on_changed)
     expect_eq(api["PdfEdit_SetChangedCallback"](h, ctypes.cast(cb, ctypes.c_void_p), None),
@@ -642,6 +673,8 @@ def test_callback_close_reentrancy(api, pdf_path, tmpdir):
     expect_eq(rc, OK, "SetFormFieldValue with Close in callback returns OK")
     check(state["called"] >= 1, "Changed callback called before close")
     expect_eq(state["inner_rc"], NOT_OPEN, "API after Close inside callback -> NOT_OPEN")
+    expect_eq(state["save_rc"], NOT_OPEN, "Save after Close inside callback -> NOT_OPEN")
+    expect_eq(state["export_rc"], NOT_OPEN, "ExportBuffer after Close inside callback -> NOT_OPEN")
     # h 已在 SetFormFieldValue 返回时销毁，后续不能再调用
 
     # ProgressCallback 内同步 Close：ExportBuffer 正常完成并产出缓冲

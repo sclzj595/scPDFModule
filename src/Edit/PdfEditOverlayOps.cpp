@@ -136,6 +136,7 @@ bool cloneResourcesToPage(fz_context *ctx, pdf_document *doc, pdf_page *pg, pdf_
 	pdf_obj *fresh = nullptr;
 	int failed = 0;
 	std::string msg;
+	fz_var(fresh);
 	fz_try(ctx) {
 		fresh = pdf_new_dict(ctx, doc, 8);
 		pdf_obj *old = pdf_page_resources(ctx, pg);
@@ -145,7 +146,12 @@ bool cloneResourcesToPage(fz_context *ctx, pdf_document *doc, pdf_page *pg, pdf_
 				pdf_dict_put(ctx, fresh, pdf_dict_get_key(ctx, old, i), pdf_dict_get_val(ctx, old, i));
 			}
 		}
-		pdf_dict_put_drop(ctx, pageObj, PDF_NAME(Resources), fresh);
+		// 用 put（保留引用）而非 put_drop，异常时由 fz_always 释放本地引用
+		pdf_dict_put(ctx, pageObj, PDF_NAME(Resources), fresh);
+	}
+	fz_always(ctx) {
+		if (fresh) pdf_drop_obj(ctx, fresh);
+		fresh = nullptr;
 	}
 	fz_catch(ctx) {
 		failed = 1;
@@ -209,6 +215,7 @@ pdf_obj *ensureLocalSubdict(fz_context *ctx, pdf_document *doc, PageAccess &pa, 
 	pdf_obj *fresh = nullptr;
 	int failed = 0;
 	std::string msg;
+	fz_var(fresh);
 	fz_try(ctx) {
 		fresh = pdf_new_dict(ctx, doc, 8);
 		pdf_obj *old = pdf_dict_get(ctx, pa.resources, key);
@@ -218,7 +225,11 @@ pdf_obj *ensureLocalSubdict(fz_context *ctx, pdf_document *doc, PageAccess &pa, 
 				pdf_dict_put(ctx, fresh, pdf_dict_get_key(ctx, old, i), pdf_dict_get_val(ctx, old, i));
 			}
 		}
-		pdf_dict_put_drop(ctx, pa.resources, key, fresh);
+		pdf_dict_put(ctx, pa.resources, key, fresh);
+	}
+	fz_always(ctx) {
+		if (fresh) pdf_drop_obj(ctx, fresh);
+		fresh = nullptr;
 	}
 	fz_catch(ctx) {
 		failed = 1;
@@ -1221,7 +1232,8 @@ bool overlayAddWatermark(fz_context *ctx, pdf_document *doc,
 						const Mat unit = matMul(matTranslate(-wmW * 0.5, wmH * 0.5), matScale(wmW, -wmH));
 						const Mat m = matMul(matTranslate(cx, cy),
 											 matMul(matRotateDeg(style.rotationDeg), unit));
-						ops += matStr(m) + " cm\n/" + resName + " Do\n";
+						// 每个瓦片独立 q/Q，避免 cm 变换跨瓦片连乘
+						ops += "q\n" + matStr(m) + " cm\n/" + resName + " Do\nQ\n";
 					}
 				}
 			} else {
@@ -1337,9 +1349,19 @@ bool overlayFlattenAnnotations(fz_context *ctx, pdf_document *doc,
 	}
 
 	const float scale = 2.0f;
+	const double maxSidePx = 8192.0;
+	const double maxPixels = 64.0 * 1024.0 * 1024.0;
 	for (int page : pages) {
 		PageAccess pa;
 		if (!openPage(ctx, doc, page, pa, err)) return false;
+		// 与 PdfEdit_RenderPage 同口径限幅，避免超大页面 2x 整页栅格 OOM
+		const double outW = (pa.displayRect.x1 - pa.displayRect.x0) * scale;
+		const double outH = (pa.displayRect.y1 - pa.displayRect.y0) * scale;
+		if (!(outW > 0.0) || !(outH > 0.0) || outW > maxSidePx || outH > maxSidePx ||
+			outW * outH > maxPixels) {
+			err = "展平栅格尺寸超限（单边上限 8192px、总像素上限 64M）";
+			return false;
+		}
 		pdf_obj *annots = pdf_dict_get(ctx, pa.pageObj, PDF_NAME(Annots));
 		if (!pdf_is_array(ctx, annots) || pdf_array_len(ctx, annots) <= 0) continue;
 		// 含表单控件的页面不能直接删除 /Annots：/AcroForm /Fields 仍引用 widget，

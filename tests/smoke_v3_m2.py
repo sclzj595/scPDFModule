@@ -691,6 +691,43 @@ def test_save_export_encrypt(api, pdf_path, tmpdir):
     expect_eq(api["PdfEdit_GetPageCount"](h), 3, "Undo 后 3 页")
     api["PdfEdit_Close"](h)
 
+    # 重设加密保存成功后，后续 KEEP（默认 encryptMode=0）必须沿用上次保存的密码，而不是旧密码/报 STATE
+    keep_plain = os.path.join(tmpdir, "keep_after_reset_plain.pdf")
+    keep_plain2 = os.path.join(tmpdir, "keep_after_reset_plain2.pdf")
+    rc, h, err = open_edit(api, pdf_path)
+    check(rc == OK and h.value, "open plaintext for KEEP-after-reset")
+    so_reset = make_save_options(encrypt_mode=2, user_pwd="keepuser1", owner_pwd="keepowner1",
+                                 permissions=PERM_DEFAULT)
+    rc = api["PdfEdit_Save"](h, str(keep_plain).encode("utf-8"), ctypes.byref(so_reset), errb, ERR_BUF)
+    check(rc == OK, f"Save mode2 then KEEP setup rc={rc} err={errb.value.decode('utf-8', 'replace')}")
+    rc = api["PdfEdit_Save"](h, str(keep_plain2).encode("utf-8"), None, errb, ERR_BUF)
+    check(rc == OK, f"Save KEEP after mode2 (plaintext source) rc={rc} err={errb.value.decode('utf-8', 'replace')}")
+    api["PdfEdit_Close"](h)
+    rc, hv, err = open_edit(api, keep_plain2, "keepuser1")
+    check(rc == OK and hv.value, f"KEEP after mode2 keeps new password (rc={rc} err={err})")
+    if hv.value:
+        api["PdfEdit_Close"](hv)
+    rc, hv, _ = open_edit(api, keep_plain2, "user123")
+    check(rc == BAD_PASSWORD, f"KEEP after mode2 rejects unrelated password rc={rc}")
+
+    keep_enc = os.path.join(tmpdir, "keep_after_reset_enc.pdf")
+    keep_enc2 = os.path.join(tmpdir, "keep_after_reset_enc2.pdf")
+    rc, h, err = open_edit(api, enc_path, "user123")
+    check(rc == OK and h.value, "open encrypted source for KEEP-after-reset")
+    so_new = make_save_options(encrypt_mode=2, user_pwd="newuser2", owner_pwd="newowner2",
+                               permissions=PERM_DEFAULT)
+    rc = api["PdfEdit_Save"](h, str(keep_enc).encode("utf-8"), ctypes.byref(so_new), errb, ERR_BUF)
+    check(rc == OK, f"Save mode2 new password on encrypted source rc={rc} err={errb.value.decode('utf-8', 'replace')}")
+    rc = api["PdfEdit_Save"](h, str(keep_enc2).encode("utf-8"), None, errb, ERR_BUF)
+    check(rc == OK, f"Save KEEP after mode2 (encrypted source) rc={rc} err={errb.value.decode('utf-8', 'replace')}")
+    api["PdfEdit_Close"](h)
+    rc, hv, err = open_edit(api, keep_enc2, "newuser2")
+    check(rc == OK and hv.value, f"KEEP after encrypted reset uses new password (rc={rc} err={err})")
+    if hv.value:
+        api["PdfEdit_Close"](hv)
+    rc, hv, _ = open_edit(api, keep_enc2, "user123")
+    check(rc == BAD_PASSWORD, f"KEEP after encrypted reset does not revert to old password rc={rc}")
+
 
 def test_errors(api, tmpdir):
     print("== test_errors ==")
@@ -742,7 +779,9 @@ def main():
     os.makedirs(tmpdir, exist_ok=True)
     # 每次运行清理旧产物
     for name in ("测试文档.pdf", "插入源.pdf", "extracted.pdf",
-                 "saved_out.pdf", "saved_out.pdf.bak", "encrypted.pdf", "no_edit_perm.pdf"):
+                 "saved_out.pdf", "saved_out.pdf.bak", "encrypted.pdf", "no_edit_perm.pdf",
+                 "keep_after_reset_plain.pdf", "keep_after_reset_plain2.pdf",
+                 "keep_after_reset_enc.pdf", "keep_after_reset_enc2.pdf"):
         p = os.path.join(tmpdir, name)
         if os.path.exists(p):
             os.remove(p)

@@ -224,7 +224,8 @@ PdfPreviewWidget::PdfPreviewWidget(QWidget *parent) : QWidget(parent)
 
 PdfPreviewWidget::~PdfPreviewWidget()
 {
-	removeEditOverlay();
+	// 预览销毁等同换文档：先通知绑定会话解绑，避免会话残留回调/绑定到已销毁宿主
+	detachEditForNewDocument();
 }
 
 bool PdfPreviewWidget::eventFilter(QObject *watched, QEvent *event)

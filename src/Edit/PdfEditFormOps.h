@@ -47,6 +47,11 @@ enum FormSetStatus {
 bool formListFields(fz_context *ctx, pdf_document *doc,
 					std::vector<FormFieldRecord> &out, std::string &err);
 
+// 仅做字段级预校验（不修改文档）：供调用方在拍快照前提前拒绝不存在/只读/非法值
+FormSetStatus formValidateFieldValue(fz_context *ctx, pdf_document *doc,
+									 const std::string &name, const std::string &value,
+									 std::string &err);
+
 // 设置字段值（更新同名全部 widget + 刷新外观）
 FormSetStatus formSetFieldValue(fz_context *ctx, pdf_document *doc,
 								const std::string &name, const std::string &value,
@@ -78,7 +83,7 @@ enum FormFlattenStatus {
 };
 
 // 展平表单：pdf_bake_document(ctx, doc, 0, 1) 矢量烘焙；
-// progress(done, total, stage) 返回非 0 取消；失败时调用方负责回滚快照。
+// 0/1 取消检查由会话层在拍快照前完成，本函数在烘焙后回调 1/1；失败时调用方负责回滚快照。
 FormFlattenStatus formFlatten(fz_context *ctx, pdf_document *doc, int flags,
 							  const std::function<int(int, int, const char *)> &progress,
 							  std::string &err);

@@ -23,6 +23,7 @@
 import argparse
 import ctypes
 import os
+import re
 import sys
 import tempfile
 import zlib
@@ -219,6 +220,43 @@ def make_png(path):
             chunk(b"IEND", b""))
     with open(path, "wb") as f:
         f.write(data)
+
+
+def pdf_streams(raw):
+    """提取 PDF 中所有 stream 数据（FlateDecode 尽量解压），供纯标准库断言内容流。"""
+    out = []
+    pos = 0
+    while True:
+        i = raw.find(b"stream", pos)
+        if i < 0:
+            break
+        if i >= 3 and raw[i - 3:i] == b"end":
+            pos = i + 6
+            continue
+        d0 = raw.rfind(b"<<", max(0, i - 4096), i)
+        d1 = raw.rfind(b">>", d0, i) if d0 >= 0 else -1
+        dict_bytes = raw[d0:d1] if d0 >= 0 and d1 >= 0 else b""
+        j = i + 6
+        if raw[j:j + 2] == b"\r\n":
+            j += 2
+        elif raw[j:j + 1] in (b"\n", b"\r"):
+            j += 1
+        end = raw.find(b"endstream", j)
+        if end < 0:
+            break
+        data = raw[j:end]
+        if data.endswith(b"\r\n"):
+            data = data[:-2]
+        elif data.endswith(b"\n") or data.endswith(b"\r"):
+            data = data[:-1]
+        if b"/FlateDecode" in dict_bytes or b"/Filter" in dict_bytes:
+            try:
+                data = zlib.decompress(data)
+            except zlib.error:
+                pass
+        out.append(data)
+        pos = end + len(b"endstream")
+    return out
 
 
 def load_dll(bin_dir):
@@ -642,6 +680,10 @@ def test_image_watermark(api, pdf_path, png_path, tmpdir):
         raw = f.read()
     check(b"/ImScM5_" in raw, "content PDF has image XObject /ImScM5_")
     check(b"/FScM5_" in raw, "content PDF has watermark font /FScM5_")
+    content = b"\n".join(pdf_streams(raw))
+    tiled = re.findall(rb"q\n[^\n]* cm\n/ImScM5_[A-Za-z0-9_]+ Do\nQ", content)
+    check(len(tiled) >= 2,
+          f"tiled image watermark wraps every tile in q/Q (matched {len(tiled)})")
     api["PdfEdit_Close"](h)
 
     rc, h2, err = open_edit(api, saved)
@@ -824,6 +866,16 @@ def test_errors(api, pdf_path):
               INVALID_ARG, "ResolveTextFont out=NULL -> INVALID_ARG")
     expect_eq(api["PdfEdit_AddTextBox"](h, 0, EditRect(10, 10, 100, 50), None, None),
               INVALID_ARG, "AddTextBox text=NULL -> INVALID_ARG")
+    # 非法/过期 @resolved 令牌必须是参数错误 INVALID_ARG，不能落到 INTERNAL
+    rc_bad_tok, _ = resolve_font(api, h, 0, None, "@resolved:999", "x")
+    expect_eq(rc_bad_tok, INVALID_ARG, "ResolveTextFont invalid @resolved token -> INVALID_ARG")
+    rc_tail_tok, _ = resolve_font(api, h, 0, None, "@resolved:1abc", "x")
+    expect_eq(rc_tail_tok, INVALID_ARG, "ResolveTextFont trailing garbage token -> INVALID_ARG")
+    st_bad_font = make_text_style(font=b"@resolved:999")
+    expect_eq(api["PdfEdit_AddTextBox"](h, 0, EditRect(10, 10, 100, 50), b"bad font",
+                                        ctypes.byref(st_bad_font)),
+              INVALID_ARG, "AddTextBox invalid @resolved token -> INVALID_ARG")
+    expect_eq(api["PdfEdit_IsModified"](h), 0, "invalid font request does not mark modified")
     api["PdfEdit_Close"](h)
 
 

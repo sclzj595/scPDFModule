@@ -297,6 +297,8 @@ PDF_API int  PdfEdit_CancelBatch(PdfEditHandle h);
 // opt 可传 NULL（等价默认：Full、garbage=2、compress=1、makeBackup=1、保留原加密）。
 // 加密：encryptMode=0 保留基线的加密状态；若原文档加密但当前工作副本已因 undo/redo/cancelBatch/
 // 失败回滚重载为明文，原密码/权限不可恢复，返回 PDF_EDIT_ERR_STATE(-11)，请显式改 1 去加密或 2 重设密码。
+// 显式 encryptMode=2 保存成功后，会话记住该次密码/权限，后续 KEEP 按该次设置重新加密输出（即使工作副本
+// 仍是旧密文或明文）；encryptMode=1 保存成功后基线视为明文，后续 KEEP 输出明文。
 // 成功后撤销历史清空、IsModified 归零。
 PDF_API int  PdfEdit_Save(PdfEditHandle h, const char* outPath,
 						  const PdfEditSaveOptions* opt, char* err, int errLen);

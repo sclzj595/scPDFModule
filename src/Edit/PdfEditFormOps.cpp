@@ -216,9 +216,9 @@ bool formListFields(fz_context *ctx, pdf_document *doc,
 	return !failed;
 }
 
-FormSetStatus formSetFieldValue(fz_context *ctx, pdf_document *doc,
-								const std::string &name, const std::string &value,
-								std::string &err)
+FormSetStatus formValidateFieldValue(fz_context *ctx, pdf_document *doc,
+									 const std::string &name, const std::string &value,
+									 std::string &err)
 {
 	err.clear();
 	if (!ctx || !doc || name.empty()) {
@@ -307,8 +307,21 @@ FormSetStatus formSetFieldValue(fz_context *ctx, pdf_document *doc,
 		err = invalidMsg;
 		return FormSetInvalidValue;
 	}
+	err.clear();
+	return FormSetOk;
+}
 
+FormSetStatus formSetFieldValue(fz_context *ctx, pdf_document *doc,
+								const std::string &name, const std::string &value,
+								std::string &err)
+{
+	// 字段级校验与写入分离：调用方可在拍快照前先做预校验，避免纯校验失败误回滚
+	const FormSetStatus pre = formValidateFieldValue(ctx, doc, name, value, err);
+	if (pre != FormSetOk) return pre;
+
+	const int pages = pdf_count_pages(ctx, doc);
 	// 第二遍：写入同名全部 widget 并刷新页面外观；写入被拒与异常分开返回
+	bool failed = false;
 	bool wrote = false;
 	bool rejected = false;
 	bool hitReadOnly = false;
@@ -536,11 +549,7 @@ FormFlattenStatus formFlatten(fz_context *ctx, pdf_document *doc, int flags,
 		return FormFlattenError;
 	}
 
-	if (progress && progress(0, 1, "flatten-form") != 0) {
-		err = "已取消";
-		return FormFlattenCancelled;
-	}
-
+	// 0/1 取消检查由 PdfEditSession::flattenForm 在拍快照前完成，这里不再重复回调
 	bool failed = false;
 	fz_try(ctx) {
 		pdf_bake_document(ctx, doc, /*bake_annots=*/0, /*bake_widgets=*/1);
