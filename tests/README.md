@@ -96,6 +96,39 @@ python tests\smoke_v3_m5.py
 
 ---
 
+## smoke_v3_m6.py
+
+v3 编辑内核 M6（表单字段 / 工作副本渲染 / 预览联动 / 工具模式 / 回调）冒烟（Windows，Python 3 标准库 + ctypes，无需安装第三方包）。
+脚本在 `%TEMP%\scpdf_测试语料_m6` 下写出内置的 1 页 AcroForm 语料（`fullname` 文本=张三、`agree` 复选=Off、`city` 下拉=成都[成都/北京/上海]、`ro` 只读文本=LOCKED），覆盖：
+
+- `PdfEdit_ListFormFields / FreeFormFields`：4 字段枚举、类型/只读/初值/正矩形；输出参数空指针校验
+- `PdfEdit_SetFormFieldValue`：文本/复选（true→Yes）/下拉（北京）设值，只读返回 `PERMISSION(-5)`，未知字段/非法布尔/非法下拉值/空字段名返回 `INVALID_ARG(-1)`；保存重开字段值持久化
+- Undo/Redo 恢复字段值；`ChangedCallback` 收到 reason 0（内容变化）与 reason 1（undo/redo）
+- `PdfEdit_RenderPage`：0-based 400×300 RGBA8888、`format=0`、stride≥width*4、非纯白/alpha 填充像素、`PdfView_FreeImage` 清零、编辑后再渲染、非法页/尺寸/空 out/空句柄错误码
+- `PdfEdit_FlattenForm`：进度回调取消返回 `CANCELLED(-9)` 且字段保留；正常展平后字段=0、`LOCKED` 仍可 FindText；Undo 恢复 4 字段、Redo 再次清空；保存重开无字段/无 `/AcroForm`、文字可搜索
+- `PdfEdit_SetProgressCallback`：ExportBuffer / Save / FlattenForm 进度取消；Save 取消不落盘；清除回调后导出正常
+- `PdfEdit_SetTool / GetTool`：初始 0、2/13 切换、14/-1/短 `structSize` 返回 `INVALID_ARG`、空句柄 `NOT_OPEN(-2)`；`SetAutoPreviewRefresh` OK
+- 未 Attach 预览时：`PdfEdit_BindPreview` 返回 `STATE(-11)`、`PdfEdit_RefreshPreview` 未绑定返回 `STATE`、`PdfModule_Preview_LoadFromMemory/ReloadFromMemory` 未 Attach 返回 `STATE`、参数非法返回 `INVALID_ARG`
+- `PdfModule_Create/Destroy` 空句柄与空指针错误分支
+
+说明：纯 ctypes 冒烟无法构造 Qt 宿主窗口（`Preview_Attach` 需要真实 Qt 宿主 winId），因此「Attach 后内存预览刷新/overlay 手势」需在 viewer 或宿主 GUI 中验证；`PdfEdit_ListFormFields` 等表单/渲染/展平逻辑不依赖窗口，已在本脚本覆盖。
+
+### 用法
+
+```powershell
+# 默认测 build/qt65-mingw/bin
+python tests\smoke_v3_m6.py
+
+# 指定 DLL 目录（如 MSVC 构建）
+python tests\smoke_v3_m6.py --bin build\qt65-msvc\bin
+```
+
+### 门禁记录（待补）
+
+- 2026-12-31 改动在云主机落地（无 Qt 开发包，未本地构建）；纯 MuPDF harness 已验证表单枚举/设值/展平与 RenderPage；待 Windows 端四预设清理重建后运行 `smoke_v3_m6.py`、`check_exports.py` 及 GUI viewer/Vue3 示例联调。
+
+---
+
 ## check_exports.py
 
 直接解析 DLL 的 PE 导出表（只用 Python 标准库，不依赖 `dumpbin`/`objdump`），校验 `include/scChatPdfApi.h` +

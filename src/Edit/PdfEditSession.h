@@ -10,13 +10,19 @@
 
 #include "muPDF/MuPdfContext.h"
 #include "PdfEditFontProvider.h"
+#include "PdfEditFormOps.h"
+#include "PdfEditRenderOps.h"
 
 #include <QByteArray>
 #include <QString>
 #include <QVector>
 
+#include <functional>
+#include <vector>
+
 struct pdf_document;
 struct fz_stream;
+class QTimer;
 
 namespace scpdf {
 
@@ -127,6 +133,45 @@ public:
 	bool resolveTextFont(int page, const PdfEditRect *rect, const char *fontRequest,
 						 const QString &text, PdfEditFontMatchInfo &out, QString &err);
 
+	// ---- 表单 / 编辑态渲染（M6，PdfEditFormOps.cpp + PdfEditRenderOps.cpp）----
+	// 枚举表单字段：同名多 widget 按字段名去重；无表单返回空且 true
+	bool listFormFields(std::vector<FormFieldRecord> &out, QString &err);
+	// 设置字段值：更新同名全部 widget 并刷新外观；只读/签名/非法值返回对应错误码
+	bool setFormFieldValue(const QString &fieldName, const QString &value, QString &err);
+	// 展平表单：MuPDF pdf_bake_document 矢量烘焙（widgets 转页面内容并移除 AcroForm）
+	bool flattenForm(int flags, QString &err);
+	// 渲染工作副本指定页为 RGBA8888（page 0-based；缓冲由调用方 free）
+	bool renderPage(int page, int widthPx, int heightPx, int flags,
+					EditRenderBuffer &out, QString &err);
+
+	// ---- 预览联动 / 工具 / 回调（M6）----
+	using PreviewReloadFn = std::function<bool(const QByteArray &, QString &)>;
+	// 绑定预览刷新钩子（C API 层传入捕获 QPointer<PdfModuleCore> 的 lambda）
+	bool bindPreview(PreviewReloadFn reload, QString &err);
+	void unbindPreview();
+	void setAutoPreviewRefresh(bool enabled) { m_autoPreviewRefresh = enabled; }
+	// 预览侧清理钩子（移除 overlay/释放桥接对象；unbind/close 时调用一次）
+	void setPreviewCleanup(std::function<void()> cleanup) { m_previewCleanup = std::move(cleanup); }
+	bool autoPreviewRefresh() const { return m_autoPreviewRefresh; }
+	bool hasPreview() const { return static_cast<bool>(m_previewReload); }
+	// 立即导出工作副本（非子集化）并交给预览重载
+	bool refreshPreview(QString &err);
+	// 工具状态（0~13，见 scChatPdfEditApi.h）；style 可空保留默认
+	bool setTool(int tool, const PdfEditAnnotStyle *annotStyle, QString &err);
+	int tool() const { return m_tool; }
+	const PdfEditAnnotStyle &toolAnnotStyle() const { return m_toolStyle; }
+	// 工具状态变化时通知预览 overlay（QPointer 捕获在桥接层保证安全）
+	void setToolSink(std::function<void(int, const PdfEditAnnotStyle &)> sink);
+	// 变更回调（reason: 0 内容变化 1 undo/redo 状态 2 选区变化）
+	void setChangedCallback(PdfEditChangedCallback cb, void *userData);
+	void notifyChanged(int reason);
+	// 长任务进度回调（返回非 0 取消）
+	void setProgressCallback(PdfEditProgressCallback cb, void *userData);
+	bool progressCancelled(int done, int total, const char *stage);
+	// 批量事务结束/回滚后补发一次变更与预览刷新
+	void markModified();
+	void markSelectionChanged();
+
 	// ---- 序列化 / 保存 ----
 	// 按调用方选项序列化当前工作副本（Save 与 ExportBuffer 共用）
 	// subsetFonts=true 时先明文重开临时文档执行 pdf_subset_fonts 再按 opt 写出；
@@ -151,6 +196,9 @@ private:
 
 	// 结构变更之后  重读页树
 	bool refreshPageCount();
+	// 预览防抖定时器（100ms 单次触发；懒创建，close/析构释放）
+	void schedulePreviewRefresh();
+	void stopPreviewTimer();
 
 	MuPdfContext m_ctx;
 	PdfEditFontProvider m_fonts;        // M5：字体缓存/解析令牌；closeDoc 时必须先于 m_doc 释放
@@ -172,6 +220,24 @@ private:
 
 	int m_lastCode = PDF_EDIT_OK;
 	QString m_lastMsg;
+
+	// ---- M6：预览联动 / 工具 / 回调（私有实现区）----
+	PreviewReloadFn m_previewReload;
+	std::function<void()> m_previewCleanup;
+	QTimer *m_previewTimer = nullptr;
+	bool m_autoPreviewRefresh = true;
+	bool m_previewDirty = false;
+	bool m_batchChanged = false;
+	bool m_inNotify = false;
+
+	PdfEditChangedCallback m_changedCb = nullptr;
+	void *m_changedUser = nullptr;
+	PdfEditProgressCallback m_progressCb = nullptr;
+	void *m_progressUser = nullptr;
+
+	int m_tool = 0;
+	PdfEditAnnotStyle m_toolStyle{};
+	std::function<void(int, const PdfEditAnnotStyle &)> m_toolSink;
 };
 
 } // namespace scpdf

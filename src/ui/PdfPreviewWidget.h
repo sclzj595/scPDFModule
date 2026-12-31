@@ -1,6 +1,7 @@
 #ifndef PDFPREVIEWWIDGET_H
 #define PDFPREVIEWWIDGET_H
 
+#include <QByteArray>
 #include <QColor>
 #include <QHash>
 #include <QImage>
@@ -22,6 +23,7 @@ class QScrollArea;
 class QTimer;
 
 class PdfPageCanvas;
+class PdfEditOverlay;
 
 class PdfPreviewWidget : public QWidget
 {
@@ -71,11 +73,25 @@ public:
 
 	// ======== [公共接口 - v2.0.0 冻结 结束] ========
 
+	// ---- M6 追加（位于 v2 冻结区之后，不改 v2 签名/语义）----
+	// 从内存字节加载/重载预览；reload 版本保留当前页/缩放/视图模式/滚动锚点
+	bool loadFromMemory(const QByteArray &data, QString &errorMsg);
+	bool reloadFromMemory(const QByteArray &data, QString &errorMsg);
+	// 安装/移除编辑 overlay（由 DLL 桥接层在 BindPreview 时调用；overlay 由控件接管生命周期）
+	void installEditOverlay(PdfEditOverlay *overlay);
+	void removeEditOverlay();
+	PdfEditOverlay *editOverlay() const { return m_editOverlay; }
+	// 供 overlay 做页面坐标换算：页在画布中的逻辑矩形（页外返回空）与 pt→逻辑像素缩放
+	QRectF pageRectInCanvas(int page) const;
+	double viewScale() const { return m_scale; }
+	QWidget *canvasWidget() const;
+
 protected:
 	bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
 	friend class PdfPageCanvas;
+	friend class PdfEditOverlay;
 
 	// ---------------- v2.0.0 私有实现区（外部不得引用，可随实现调整） ----------------
 
@@ -106,6 +122,8 @@ private:
 	void touchLru(int page);
 	void evictCacheIfNeeded(int keepPage);
 	void invalidateImageCache();
+	bool loadDocumentInternal(std::unique_ptr<scpdf::IPdfDocument> doc, bool preserveView, QString &errorMsg);
+	void refreshEditOverlay();
 
 	// poppler-qt5 返回裸指针，poppler-qt6 返回 unique_ptr；统一用 unique_ptr 持有
 	std::unique_ptr<scpdf::IPdfDocument> m_pdfDoc;
@@ -130,6 +148,8 @@ private:
 	bool m_internalScroll = false;   // 程序内设置滚动条时抑制“按视口重算当前页”
 
 	std::function<void(int)> m_pageChangedCb;   // 当前页变化 backtrack
+
+	PdfEditOverlay *m_editOverlay = nullptr;    // M6：编辑工具 overlay（非拥有指针语义：由 remove 删除）
 
 	// ---------------- v2.0.0 私有实现区 结束 ----------------
 

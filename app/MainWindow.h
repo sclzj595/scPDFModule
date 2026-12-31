@@ -62,7 +62,15 @@ private slots:
 	void editFlattenAnnotations();
 	void editResolveFontInfo();
 
+	// v3 表单/预览联动/工具演示（M6）
+	void editListFormFields();
+	void editFillFormField();
+	void editFlattenForm();
+	void editSetTool(int tool);
+
 private:
+	static void onEditChanged(PdfEditHandle hEdit, int reason, void *userData);
+	static int onEditProgress(int done, int total, const char *stage, void *userData);
 	void attachPreview();
 	void updatePageInfo();
 	int currentPage0() const;

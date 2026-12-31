@@ -1137,6 +1137,114 @@ napi_value EditExportBuffer(napi_env env, napi_callback_info info)
 	return buf;
 }
 
+napi_value EditRenderPage(napi_env env, napi_callback_info info)
+{
+	size_t argc = 5;
+	napi_value argv[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+	NAPI_TRY(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+	PdfEditHandle h = static_cast<PdfEditHandle>(FindSession(env, Arg(env, argv, argc, 0), 2, PDF_EDIT_ERR_INVALID_ARG));
+	if (!h) return nullptr;
+	int page = 0, width = 0, height = 0, flags = 3;
+	if (!GetInt(env, Arg(env, argv, argc, 1), page) ||
+		!GetInt(env, Arg(env, argv, argc, 2), width) ||
+		!GetInt(env, Arg(env, argv, argc, 3), height) ||
+		!GetOptInt(env, Arg(env, argv, argc, 4), 3, flags)) {
+		ThrowScError(env, PDF_EDIT_ERR_INVALID_ARG, "参数类型错误");
+		return nullptr;
+	}
+	PdfImageView img{};
+	char err[kErrBufLen] = { 0 };
+	const int rc = PdfEdit_RenderPage(h, page, width, height, flags, &img, err, kErrBufLen);
+	if (rc != PDF_EDIT_OK) {
+		ThrowRcWithErr(env, rc, err);
+		return nullptr;
+	}
+	napi_value out = MakeImageFromView(env, img);
+	PdfView_FreeImage(&img);
+	return out;
+}
+
+napi_value EditListFormFields(napi_env env, napi_callback_info info)
+{
+	size_t argc = 1;
+	napi_value argv[1] = { nullptr };
+	NAPI_TRY(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+	PdfEditHandle h = static_cast<PdfEditHandle>(FindSession(env, Arg(env, argv, argc, 0), 2, PDF_EDIT_ERR_INVALID_ARG));
+	if (!h) return nullptr;
+	PdfEditFormFieldInfo *fields = nullptr;
+	int count = 0;
+	const int rc = PdfEdit_ListFormFields(h, &fields, &count);
+	if (rc != PDF_EDIT_OK) {
+		ThrowEditRc(env, h, rc);
+		return nullptr;
+	}
+	napi_value arr = nullptr;
+	NAPI_TRY(napi_create_array_with_length(env, static_cast<size_t>(count), &arr));
+	for (int i = 0; i < count; ++i) {
+		const PdfEditFormFieldInfo &f = fields[i];
+		napi_value obj = MakeObj(env);
+		SetInt(env, obj, "page", f.page);
+		SetInt(env, obj, "type", f.type);
+		SetInt(env, obj, "readOnly", f.readOnly);
+		SetStr(env, obj, "name", f.name ? f.name : "");
+		SetStr(env, obj, "value", f.value ? f.value : "");
+		napi_value rect = MakeObj(env);
+		SetDouble(env, rect, "x", f.rect.x);
+		SetDouble(env, rect, "y", f.rect.y);
+		SetDouble(env, rect, "w", f.rect.w);
+		SetDouble(env, rect, "h", f.rect.h);
+		napi_set_named_property(env, obj, "rect", rect);
+		napi_set_element(env, arr, static_cast<uint32_t>(i), obj);
+	}
+	PdfEdit_FreeFormFields(fields, count);
+	return arr;
+}
+
+napi_value EditSetFormFieldValue(napi_env env, napi_callback_info info)
+{
+	size_t argc = 3;
+	napi_value argv[3] = { nullptr, nullptr, nullptr };
+	NAPI_TRY(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+	PdfEditHandle h = static_cast<PdfEditHandle>(FindSession(env, Arg(env, argv, argc, 0), 2, PDF_EDIT_ERR_INVALID_ARG));
+	if (!h) return nullptr;
+	std::string name, value;
+	if (!GetString(env, Arg(env, argv, argc, 1), name) ||
+		!GetOptString(env, Arg(env, argv, argc, 2), value)) {
+		ThrowScError(env, PDF_EDIT_ERR_INVALID_ARG, "字段名/值必须是字符串");
+		return nullptr;
+	}
+	const int rc = PdfEdit_SetFormFieldValue(h, name.c_str(), value.c_str());
+	if (rc != PDF_EDIT_OK) {
+		ThrowEditRc(env, h, rc);
+		return nullptr;
+	}
+	napi_value undef = nullptr;
+	napi_get_undefined(env, &undef);
+	return undef;
+}
+
+napi_value EditFlattenForm(napi_env env, napi_callback_info info)
+{
+	size_t argc = 2;
+	napi_value argv[2] = { nullptr, nullptr };
+	NAPI_TRY(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+	PdfEditHandle h = static_cast<PdfEditHandle>(FindSession(env, Arg(env, argv, argc, 0), 2, PDF_EDIT_ERR_INVALID_ARG));
+	if (!h) return nullptr;
+	int flags = 0;
+	if (!GetOptInt(env, Arg(env, argv, argc, 1), 0, flags)) {
+		ThrowScError(env, PDF_EDIT_ERR_INVALID_ARG, "flags 必须是整数");
+		return nullptr;
+	}
+	const int rc = PdfEdit_FlattenForm(h, flags);
+	if (rc != PDF_EDIT_OK) {
+		ThrowEditRc(env, h, rc);
+		return nullptr;
+	}
+	napi_value undef = nullptr;
+	napi_get_undefined(env, &undef);
+	return undef;
+}
+
 napi_value Init(napi_env env, napi_value exports)
 {
 	const napi_property_descriptor desc[] = {
@@ -1174,6 +1282,10 @@ napi_value Init(napi_env env, napi_value exports)
 		{ "editSetMetadata", nullptr, EditSetMetadata, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "editSave", nullptr, EditSave, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "editExportBuffer", nullptr, EditExportBuffer, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "editRenderPage", nullptr, EditRenderPage, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "editListFormFields", nullptr, EditListFormFields, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "editSetFormFieldValue", nullptr, EditSetFormFieldValue, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "editFlattenForm", nullptr, EditFlattenForm, nullptr, nullptr, nullptr, napi_default, nullptr },
 	};
 	for (const auto &d : desc) {
 		napi_define_properties(env, exports, 1, &d);

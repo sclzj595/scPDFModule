@@ -4,6 +4,7 @@
 #include <QByteArray>
 #include <QDir>
 #include <QFileDialog>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
@@ -112,6 +113,33 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 	contentMenu->addSeparator();
 	addContentAction(QStringLiteral("展平当前页注解（POC，整页栅格化）"), [this] { editFlattenAnnotations(); });
 	addContentAction(QStringLiteral("查看当前页原文字体匹配状态"), [this] { editResolveFontInfo(); });
+
+	// v3 表单 / 预览绑定 / 编辑工具演示菜单（M6 验证入口）
+	QMenu *formMenu = menuBar()->addMenu(QStringLiteral("表单"));
+	formMenu->addAction(QStringLiteral("列出全部表单字段"), this, &MainWindow::editListFormFields);
+	formMenu->addAction(QStringLiteral("填写文本/下拉字段…"), this, &MainWindow::editFillFormField);
+	formMenu->addAction(QStringLiteral("展平表单（矢量烘焙，一步撤销）"), this, &MainWindow::editFlattenForm);
+
+	QMenu *toolMenu = menuBar()->addMenu(QStringLiteral("工具"));
+	auto addToolAction = [this, toolMenu](const QString &text, int tool) {
+		QAction *a = toolMenu->addAction(text);
+		connect(a, &QAction::triggered, this, [this, tool] { editSetTool(tool); });
+	};
+	addToolAction(QStringLiteral("选择 / 浏览（NONE）"), 0);
+	addToolAction(QStringLiteral("文本选择（SELECT_TEXT）"), 1);
+	addToolAction(QStringLiteral("高亮（HIGHLIGHT）"), 2);
+	addToolAction(QStringLiteral("下划线（UNDERLINE）"), 3);
+	addToolAction(QStringLiteral("删除线（STRIKEOUT）"), 4);
+	toolMenu->addSeparator();
+	addToolAction(QStringLiteral("框选脱敏（REDACT_RECT，M6 仅选区）"), 5);
+	addToolAction(QStringLiteral("便签（NOTE）"), 6);
+	addToolAction(QStringLiteral("文本框（TEXTBOX）"), 7);
+	addToolAction(QStringLiteral("手绘（INK）"), 8);
+	addToolAction(QStringLiteral("直线（SHAPE_LINE）"), 9);
+	addToolAction(QStringLiteral("矩形（SHAPE_RECT）"), 10);
+	addToolAction(QStringLiteral("椭圆（SHAPE_ELLIPSE）"), 11);
+	addToolAction(QStringLiteral("插入图片（IMAGE）"), 12);
+	addToolAction(QStringLiteral("表单字段（FORM_FIELD，点击切换复选框）"), 13);
 }
 
 MainWindow::~MainWindow()
@@ -246,7 +274,44 @@ bool MainWindow::reopenEditSession(const QString &path)
 		return false;
 	}
 	m_edit = ed;
+	// M6：绑定预览（内存重载自动刷新）并注册变更/进度回调
+	if (m_handle) {
+		PdfEdit_SetAutoPreviewRefresh(m_edit, 1);
+		PdfEdit_SetChangedCallback(m_edit, &MainWindow::onEditChanged, this);
+		PdfEdit_SetProgressCallback(m_edit, &MainWindow::onEditProgress, this);
+		const int brc = PdfEdit_BindPreview(m_edit, m_handle);
+		if (brc != PDF_EDIT_OK) {
+			statusBar()->showMessage(
+				QStringLiteral("预览绑定未启用（rc=%1），刷新仍走 LoadFromMemory").arg(brc), 5000);
+		}
+	}
 	return true;
+}
+
+void MainWindow::onEditChanged(PdfEditHandle hEdit, int reason, void *userData)
+{
+	Q_UNUSED(hEdit);
+	MainWindow *self = static_cast<MainWindow *>(userData);
+	if (!self) return;
+	QString text;
+	switch (reason) {
+	case 0: text = QStringLiteral("内容已变更（自动刷新预览）"); break;
+	case 1: text = QStringLiteral("撤销/重做状态已变化"); break;
+	case 2: text = QStringLiteral("选区已变化"); break;
+	default: text = QStringLiteral("编辑状态已变化（reason=%1）").arg(reason); break;
+	}
+	self->statusBar()->showMessage(text, 2500);
+}
+
+int MainWindow::onEditProgress(int done, int total, const char *stage, void *userData)
+{
+	MainWindow *self = static_cast<MainWindow *>(userData);
+	if (!self) return 0;
+	const QString msg = QStringLiteral("%1 %2/%3")
+							.arg(stage && stage[0] ? QString::fromUtf8(stage) : QStringLiteral("处理中"))
+							.arg(done).arg(total);
+	self->statusBar()->showMessage(msg);
+	return 0;   // 演示不主动取消
 }
 
 bool MainWindow::ensureEditSession()
@@ -287,26 +352,19 @@ bool MainWindow::refreshPreviewFromEdit()
 		return false;
 	}
 
-	// Preview_Load 只接受文件路径：把工作副本导成临时 PDF 再加载，临时文件保留到下次刷新
-	auto tmp = std::unique_ptr<QTemporaryFile>(
-		new QTemporaryFile(QDir::tempPath() + QStringLiteral("/scpdf_preview_XXXXXX.pdf")));
-	const bool ok = tmp->open() &&
-					tmp->write(static_cast<const char *>(pdfData), len) == len;
-	tmp->close();
+	// M6：直接走内存预览（优先 ReloadFromMemory 保留当前页/缩放/视图模式），不再落临时文件
+	int lrc = PdfModule_Preview_ReloadFromMemory(
+		m_handle, pdfData, len, err, PDF_ERROR_BUF_LEN);
+	if (lrc != 0) {
+		// 预览尚未加载过文档时回退 LoadFromMemory
+		lrc = PdfModule_Preview_LoadFromMemory(m_handle, pdfData, len, err, PDF_ERROR_BUF_LEN);
+	}
 	PdfEdit_FreeBuffer(pdfData);
-	if (!ok) {
+	if (lrc != 0) {
 		QMessageBox::warning(this, QStringLiteral("预览"),
-							 QStringLiteral("写预览临时文件失败"));
+							 QStringLiteral("内存预览刷新失败: %1").arg(QString::fromUtf8(err)));
 		return false;
 	}
-
-	const QByteArray utf8 = tmp->fileName().toUtf8();
-	if (PdfModule_Preview_Load(m_handle, utf8.constData(), err, PDF_ERROR_BUF_LEN) != 0) {
-		QMessageBox::warning(this, QStringLiteral("预览"),
-							 QStringLiteral("预览刷新失败: %1").arg(QString::fromUtf8(err)));
-		return false;
-	}
-	m_previewTemp = std::move(tmp);
 	updatePageInfo();
 	return true;
 }
@@ -836,4 +894,80 @@ void MainWindow::editResolveFontInfo()
 							.arg(QString::fromUtf8(m.token))
 							.arg(QString::fromUtf8(m.message));
 	QMessageBox::information(this, QStringLiteral("字体解析结果"), msg);
+}
+
+void MainWindow::editListFormFields()
+{
+	if (!ensureEditSession()) return;
+	PdfEditFormFieldInfo *list = nullptr;
+	int count = 0;
+	const int rc = PdfEdit_ListFormFields(m_edit, &list, &count);
+	if (!checkEditResult(QStringLiteral("列出表单字段"), rc)) return;
+	QStringList lines;
+	for (int i = 0; i < count; ++i) {
+		const PdfEditFormFieldInfo &f = list[i];
+		lines << QStringLiteral("[%1] %2  type=%3  page=%4  rect=(%5,%6,%7,%8)  readOnly=%9  值=%10")
+					 .arg(i).arg(f.name ? QString::fromUtf8(f.name) : QString())
+					 .arg(f.type).arg(f.page < 0 ? QStringLiteral("跨页") : QString::number(f.page + 1))
+					 .arg(f.rect.x, 0, 'f', 1).arg(f.rect.y, 0, 'f', 1)
+					 .arg(f.rect.w, 0, 'f', 1).arg(f.rect.h, 0, 'f', 1)
+					 .arg(f.readOnly ? QStringLiteral("是") : QStringLiteral("否"))
+					 .arg(f.value ? QString::fromUtf8(f.value) : QString());
+	}
+	PdfEdit_FreeFormFields(list, count);
+	QMessageBox::information(this, QStringLiteral("表单字段"),
+							 count > 0 ? lines.join(QStringLiteral("\n"))
+									   : QStringLiteral("当前文档没有表单字段"));
+}
+
+void MainWindow::editFillFormField()
+{
+	if (!ensureEditSession()) return;
+	PdfEditFormFieldInfo *list = nullptr;
+	int count = 0;
+	const int rc = PdfEdit_ListFormFields(m_edit, &list, &count);
+	if (!checkEditResult(QStringLiteral("列出表单字段"), rc)) return;
+	QString defaultName;
+	for (int i = 0; i < count; ++i) {
+		if (!list[i].readOnly && (list[i].type == 0 || list[i].type == 3)) {
+			defaultName = QString::fromUtf8(list[i].name ? list[i].name : "");
+			break;
+		}
+	}
+	PdfEdit_FreeFormFields(list, count);
+	if (count <= 0) {
+		QMessageBox::information(this, QStringLiteral("表单"), QStringLiteral("当前文档没有表单字段"));
+		return;
+	}
+	bool ok = false;
+	const QString name = QInputDialog::getText(
+		this, QStringLiteral("填写表单字段"), QStringLiteral("字段名（全限定名）："),
+		QLineEdit::Normal, defaultName, &ok);
+	if (!ok || name.trimmed().isEmpty()) return;
+	const QString value = QInputDialog::getText(
+		this, QStringLiteral("填写表单字段"), QStringLiteral("新值："),
+		QLineEdit::Normal, QString(), &ok);
+	if (!ok) return;
+	const int src = PdfEdit_SetFormFieldValue(m_edit, name.trimmed().toUtf8().constData(),
+											  value.toUtf8().constData());
+	if (!checkEditResult(QStringLiteral("设置表单字段"), src)) return;
+	refreshPreviewFromEdit();
+	statusBar()->showMessage(QStringLiteral("字段 %1 已更新为 %2").arg(name, value), 3000);
+}
+
+void MainWindow::editFlattenForm()
+{
+	if (!ensureEditSession()) return;
+	const int rc = PdfEdit_FlattenForm(m_edit, 0);
+	if (!checkEditResult(QStringLiteral("展平表单"), rc)) return;
+	refreshPreviewFromEdit();
+	statusBar()->showMessage(QStringLiteral("表单已矢量烘焙并移除 AcroForm"), 3000);
+}
+
+void MainWindow::editSetTool(int tool)
+{
+	if (!ensureEditSession()) return;
+	const int rc = PdfEdit_SetTool(m_edit, tool, nullptr);
+	if (!checkEditResult(QStringLiteral("切换编辑工具"), rc)) return;
+	statusBar()->showMessage(QStringLiteral("当前编辑工具：%1").arg(PdfEdit_GetTool(m_edit)), 3000);
 }

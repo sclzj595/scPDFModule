@@ -15,7 +15,11 @@
 //                   PdfView_GetTextQuadsInRects
 //   - 已实现（M5）：PdfEdit_AddTextBox/AddImage/AddWatermark/FlattenAnnotations(POC)/
 //                   ResolveTextFont（字体解析状态返回 + 保存/导出子集化）
-//   - 其余为桩：统一返回 PDF_EDIT_ERR_UNSUPPORTED，随 M6~M7 逐步落地。
+//   - 已实现（M6）：ListFormFields/FreeFormFields/SetFormFieldValue/FlattenForm/
+//                   PdfEdit_RenderPage / PdfModule_Preview_LoadFromMemory/ReloadFromMemory /
+//                   BindPreview/SetAutoPreviewRefresh/RefreshPreview / SetTool/GetTool /
+//                   SetChangedCallback/SetProgressCallback + Qt overlay/工具状态
+//   - 其余为桩：统一返回 PDF_EDIT_ERR_UNSUPPORTED，随 M7 逐步落地。
 // ============================================================================
 
 #include "scChatPdfEditApi.h"
@@ -27,7 +31,12 @@
 #if SCPDF_HAS_EDIT
 #include "PdfEditSession.h"
 #include "PdfEditSave.h"
+#include "PdfEditOverlayBridge.h"
+#include "PdfEditOverlay.h"
+#include "PdfModuleCore.h"
 #include "PdfViewSession.h"
+
+#include <QPointer>
 #endif
 
 namespace {
@@ -209,7 +218,12 @@ PDF_API int PdfEdit_OpenFromMemory(const void *data, int len, const char *passwo
 PDF_API void PdfEdit_Close(PdfEditHandle h)
 {
 #if SCPDF_HAS_EDIT
-	delete session(h);
+	scpdf::PdfEditSession *s = session(h);
+	if (s) {
+		// 先解绑预览（移除 overlay/清理桥接对象），再销毁会话
+		s->unbindPreview();
+		delete s;
+	}
 #else
 	(void)h;
 #endif
@@ -414,11 +428,19 @@ PDF_API int PdfEdit_ExportBuffer(PdfEditHandle h, const PdfEditSaveOptions *opt,
 	*outData = nullptr;
 	*outLen = 0;
 
+	if (s->progressCancelled(0, 2, "export-buffer")) {
+		setErr(err, errLen, "已取消");
+		return PDF_EDIT_ERR_CANCELLED;
+	}
 	QByteArray data;
 	QString e;
 	if (!s->serializeCurrent(normalizeOpt(opt), data, e, /*subsetFonts=*/true)) {
 		setErr(err, errLen, s->lastErrorMessage().toUtf8().constData());
 		return s->lastErrorCode();
+	}
+	if (s->progressCancelled(1, 2, "export-buffer")) {
+		setErr(err, errLen, "已取消");
+		return PDF_EDIT_ERR_CANCELLED;
 	}
 	if (data.isEmpty()) {
 		setErr(err, errLen, "序列化结果为空");
@@ -966,25 +988,116 @@ PDF_API int PdfEdit_ResolveTextFont(PdfEditHandle h, int page, const PdfEditRect
 
 PDF_API int PdfEdit_ListFormFields(PdfEditHandle h, PdfEditFormFieldInfo **out, int *count)
 {
+#if SCPDF_HAS_EDIT
+	scpdf::PdfEditSession *s = session(h);
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	if (!out || !count) return PDF_EDIT_ERR_INVALID_ARG;
+	*out = nullptr;
+	*count = 0;
+
+	std::vector<scpdf::FormFieldRecord> list;
+	QString e;
+	if (!s->listFormFields(list, e)) return s->lastErrorCode();
+	if (list.empty()) return PDF_EDIT_OK;
+
+	const int n = static_cast<int>(list.size());
+	PdfEditFormFieldInfo *arr = static_cast<PdfEditFormFieldInfo *>(
+		std::calloc(static_cast<size_t>(n), sizeof(PdfEditFormFieldInfo)));
+	if (!arr) return PDF_EDIT_ERR_OOM;
+	for (int i = 0; i < n; ++i) {
+		const scpdf::FormFieldRecord &src = list[static_cast<size_t>(i)];
+		arr[i].h.structSize = static_cast<int>(sizeof(PdfEditFormFieldInfo));
+		arr[i].h.version = PDF_EDIT_API_VERSION;
+		arr[i].page = src.page;
+		arr[i].rect.x = src.x;
+		arr[i].rect.y = src.y;
+		arr[i].rect.w = src.w;
+		arr[i].rect.h = src.h;
+		arr[i].type = src.type;
+		arr[i].readOnly = src.readOnly ? 1 : 0;
+		arr[i].name = nullptr;
+		arr[i].value = nullptr;
+
+		const char *namePtr = src.name.c_str();
+		const size_t nameLen = src.name.size();
+		char *nameBuf = static_cast<char *>(std::malloc(nameLen + 1));
+		if (!nameBuf) {
+			for (int k = 0; k < i; ++k) {
+				std::free(const_cast<char *>(arr[k].name));
+				std::free(const_cast<char *>(arr[k].value));
+			}
+			std::free(arr);
+			return PDF_EDIT_ERR_OOM;
+		}
+		std::memcpy(nameBuf, namePtr, nameLen);
+		nameBuf[nameLen] = '\0';
+		arr[i].name = nameBuf;
+
+		const char *valPtr = src.value.c_str();
+		const size_t valLen = src.value.size();
+		char *valBuf = static_cast<char *>(std::malloc(valLen + 1));
+		if (!valBuf) {
+			std::free(nameBuf);
+			for (int k = 0; k < i; ++k) {
+				std::free(const_cast<char *>(arr[k].name));
+				std::free(const_cast<char *>(arr[k].value));
+			}
+			std::free(arr);
+			return PDF_EDIT_ERR_OOM;
+		}
+		std::memcpy(valBuf, valPtr, valLen);
+		valBuf[valLen] = '\0';
+		arr[i].value = valBuf;
+	}
+	*out = arr;
+	*count = n;
+	return PDF_EDIT_OK;
+#else
 	(void)h; (void)out; (void)count;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API void PdfEdit_FreeFormFields(PdfEditFormFieldInfo *fields, int count)
 {
-	(void)fields; (void)count;
+	if (!fields) return;
+	for (int i = 0; i < count; ++i) {
+		std::free(const_cast<char *>(fields[i].name));
+		std::free(const_cast<char *>(fields[i].value));
+	}
+	std::free(fields);
 }
 
 PDF_API int PdfEdit_SetFormFieldValue(PdfEditHandle h, const char *fieldName, const char *value)
 {
+#if SCPDF_HAS_EDIT
+	scpdf::PdfEditSession *s = session(h);
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	if (!fieldName) return PDF_EDIT_ERR_INVALID_ARG;
+	QString e;
+	if (!s->setFormFieldValue(QString::fromUtf8(fieldName),
+							  value ? QString::fromUtf8(value) : QString(), e)) {
+		return s->lastErrorCode();
+	}
+	return PDF_EDIT_OK;
+#else
 	(void)h; (void)fieldName; (void)value;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_FlattenForm(PdfEditHandle h, int flags)
 {
+#if SCPDF_HAS_EDIT
+	scpdf::PdfEditSession *s = session(h);
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	QString e;
+	if (!s->flattenForm(flags, e)) return s->lastErrorCode();
+	return PDF_EDIT_OK;
+#else
 	(void)h; (void)flags;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_RedactRects(PdfEditHandle h, int page,
@@ -1031,57 +1144,179 @@ PDF_API int PdfEdit_Optimize(PdfEditHandle h, const PdfEditOptimizeOptions *opt,
 PDF_API int PdfModule_Preview_LoadFromMemory(PdfHandle h, const void *data, int len,
 											 char *errMsg, int errBufLen)
 {
+#if SCPDF_HAS_EDIT
+	PdfModuleCore *core = reinterpret_cast<PdfModuleCore *>(h);
+	if (!core || !data || len <= 0) {
+		setErr(errMsg, errBufLen, "参数非法");
+		return PDF_EDIT_ERR_INVALID_ARG;
+	}
+	if (!core->previewWidget()) {
+		setErr(errMsg, errBufLen, "预览未附加（请先 PdfModule_Preview_Attach）");
+		return PDF_EDIT_ERR_STATE;
+	}
+	const QByteArray bytes(static_cast<const char *>(data), len);
+	QString e;
+	if (!core->previewWidget()->loadFromMemory(bytes, e)) {
+		setErr(errMsg, errBufLen, e.toUtf8().constData());
+		return PDF_EDIT_ERR_IO;
+	}
+	return PDF_EDIT_OK;
+#else
 	(void)h; (void)data; (void)len; (void)errMsg; (void)errBufLen;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfModule_Preview_ReloadFromMemory(PdfHandle h, const void *data, int len,
 											   char *errMsg, int errBufLen)
 {
+#if SCPDF_HAS_EDIT
+	PdfModuleCore *core = reinterpret_cast<PdfModuleCore *>(h);
+	if (!core || !data || len <= 0) {
+		setErr(errMsg, errBufLen, "参数非法");
+		return PDF_EDIT_ERR_INVALID_ARG;
+	}
+	if (!core->previewWidget()) {
+		setErr(errMsg, errBufLen, "预览未附加（请先 PdfModule_Preview_Attach）");
+		return PDF_EDIT_ERR_STATE;
+	}
+	const QByteArray bytes(static_cast<const char *>(data), len);
+	QString e;
+	if (!core->previewWidget()->reloadFromMemory(bytes, e)) {
+		setErr(errMsg, errBufLen, e.toUtf8().constData());
+		return PDF_EDIT_ERR_IO;
+	}
+	return PDF_EDIT_OK;
+#else
 	(void)h; (void)data; (void)len; (void)errMsg; (void)errBufLen;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_BindPreview(PdfEditHandle hEdit, PdfHandle hPreview)
 {
+#if SCPDF_HAS_EDIT
+	scpdf::PdfEditSession *s = session(hEdit);
+	PdfModuleCore *core = reinterpret_cast<PdfModuleCore *>(hPreview);
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	if (!core) return PDF_EDIT_ERR_INVALID_ARG;
+	if (!s->valid()) return PDF_EDIT_ERR_NOT_OPEN;
+	if (!core->previewWidget()) return PDF_EDIT_ERR_STATE;
+
+	// 重新绑定前先解绑旧预览（移除旧 overlay / 清理旧桥接）
+	s->unbindPreview();
+
+	QPointer<PdfModuleCore> corePtr(core);
+	QString e;
+	const scpdf::PdfEditSession::PreviewReloadFn reload =
+		[corePtr](const QByteArray &data, QString &err) -> bool {
+			if (!corePtr || !corePtr->previewWidget()) {
+				err = QStringLiteral("预览宿主已销毁");
+				return false;
+			}
+			return corePtr->previewWidget()->reloadFromMemory(data, err);
+		};
+	if (!s->bindPreview(reload, e)) return s->lastErrorCode();
+
+	// 安装 Qt 手势 overlay（后端直接调用会话；overlay 由预览控件持有生命周期）
+	scpdf::PdfEditSession *sessionPtr = s;
+	auto *backend = new scpdf::PdfEditSessionOverlayBackend(sessionPtr);
+	auto *overlay = new PdfEditOverlay(backend, core->previewWidget());
+	core->installEditOverlay(overlay);
+	core->applyEditTool(s->tool(), s->toolAnnotStyle());
+
+	s->setToolSink([corePtr](int tool, const PdfEditAnnotStyle &style) {
+		if (corePtr) corePtr->applyEditTool(tool, style);
+	});
+	s->setPreviewCleanup([corePtr]() {
+		if (corePtr) corePtr->removeEditOverlay();
+	});
+	return PDF_EDIT_OK;
+#else
 	(void)hEdit; (void)hPreview;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_SetAutoPreviewRefresh(PdfEditHandle hEdit, int enabled)
 {
+#if SCPDF_HAS_EDIT
+	scpdf::PdfEditSession *s = session(hEdit);
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	s->setAutoPreviewRefresh(enabled != 0);
+	return PDF_EDIT_OK;
+#else
 	(void)hEdit; (void)enabled;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_RefreshPreview(PdfEditHandle hEdit)
 {
+#if SCPDF_HAS_EDIT
+	scpdf::PdfEditSession *s = session(hEdit);
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	QString e;
+	if (!s->refreshPreview(e)) return s->lastErrorCode();
+	return PDF_EDIT_OK;
+#else
 	(void)hEdit;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_SetTool(PdfEditHandle hEdit, int tool, const PdfEditAnnotStyle *annotStyle)
 {
+#if SCPDF_HAS_EDIT
+	scpdf::PdfEditSession *s = session(hEdit);
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	PdfEditAnnotStyle st;
+	if (annotStyle && !normalizeAnnotStyle(annotStyle, st)) return PDF_EDIT_ERR_INVALID_ARG;
+	QString e;
+	if (!s->setTool(tool, annotStyle ? &st : nullptr, e)) return s->lastErrorCode();
+	return PDF_EDIT_OK;
+#else
 	(void)hEdit; (void)tool; (void)annotStyle;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_GetTool(PdfEditHandle hEdit)
 {
+#if SCPDF_HAS_EDIT
+	const scpdf::PdfEditSession *s = session(hEdit);
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	return s->tool();
+#else
 	(void)hEdit;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_SetChangedCallback(PdfEditHandle hEdit, PdfEditChangedCallback cb, void *userData)
 {
+#if SCPDF_HAS_EDIT
+	scpdf::PdfEditSession *s = session(hEdit);
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	s->setChangedCallback(cb, userData);
+	return PDF_EDIT_OK;
+#else
 	(void)hEdit; (void)cb; (void)userData;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_SetProgressCallback(PdfEditHandle hEdit, PdfEditProgressCallback cb, void *userData)
 {
+#if SCPDF_HAS_EDIT
+	scpdf::PdfEditSession *s = session(hEdit);
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	s->setProgressCallback(cb, userData);
+	return PDF_EDIT_OK;
+#else
 	(void)hEdit; (void)cb; (void)userData;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1325,12 +1560,38 @@ PDF_API int PdfView_FindText(PdfViewHandle h, const char *query, int page,
 #endif
 }
 
-// 编辑态渲染（工作副本）仍为桩，随 M6 编辑态预览落地
+// M6：编辑态渲染（工作副本，page 为 0-based；输出缓冲用 PdfView_FreeImage 释放）
 PDF_API int PdfEdit_RenderPage(PdfEditHandle hEdit, int page, int widthPx, int heightPx,
 							   int flags, PdfImageView *out, char *err, int errLen)
 {
+#if SCPDF_HAS_EDIT
+	scpdf::PdfEditSession *s = session(hEdit);
+	if (!s) {
+		setErr(err, errLen, "会话未打开");
+		return PDF_EDIT_ERR_NOT_OPEN;
+	}
+	if (!out) {
+		setErr(err, errLen, "参数非法");
+		return PDF_EDIT_ERR_INVALID_ARG;
+	}
+	*out = PdfImageView{nullptr, 0, 0, 0, 0};
+
+	scpdf::EditRenderBuffer buf;
+	QString e;
+	if (!s->renderPage(page, widthPx, heightPx, flags, buf, e)) {
+		setErr(err, errLen, e.toUtf8().constData());
+		return s->lastErrorCode();
+	}
+	out->data = buf.data;
+	out->width = buf.width;
+	out->height = buf.height;
+	out->stride = buf.stride;
+	out->format = 0;      // RGBA8888
+	return PDF_EDIT_OK;
+#else
 	(void)hEdit; (void)page; (void)widthPx; (void)heightPx; (void)flags; (void)out;
 	return unsupported(err, errLen);
+#endif
 }
 
 PDF_API int PdfView_GetTextQuadsInRects(PdfViewHandle h, int page,

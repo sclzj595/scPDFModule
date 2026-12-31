@@ -123,6 +123,21 @@ std::unique_ptr<IPdfDocument> PdfEngineFactory::open(const QString &path, const 
 	return nullptr; // 保留首次引擎失败时的错误信息
 }
 
+std::unique_ptr<IPdfDocument> PdfEngineFactory::openFromMemory(const QByteArray &data, const PdfOpenOptions &options, PdfError &err)
+{
+	err = PdfError();
+#if SCPDF_HAS_MUPDF
+	// 内存预览/重载只走 MuPDF：Poppler 无内存流打开入口，且编辑态统一 MuPDF 工作副本
+	return MuPdfDocument::openFromMemory(data, options, err);
+#else
+	(void)data;
+	(void)options;
+	err.code = PdfErrorCode::Unsupported;
+	err.message = QStringLiteral("当前库未编入 MuPDF，预览内存加载不可用");
+	return nullptr;
+#endif
+}
+
 const char *PdfEngineFactory::engineName(PdfEngineId engine)
 {
 	switch (engine) {

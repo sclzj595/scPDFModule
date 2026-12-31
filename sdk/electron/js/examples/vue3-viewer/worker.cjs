@@ -74,6 +74,28 @@ const methods = {
     return { pageCount: await edit.pageCount(), modified: await edit.isModified() };
   },
 
+  async formFields() {
+    if (!edit) throw new Error('当前文档为只读');
+    return edit.listFormFields();
+  },
+
+  async setFormFieldValue(name, value) {
+    if (!edit) throw new Error('当前文档为只读');
+    await edit.setFormFieldValue(name, value);
+    return { modified: await edit.isModified() };
+  },
+
+  async flattenForm() {
+    if (!edit) throw new Error('当前文档为只读');
+    await edit.flattenForm(0);
+    return {
+      pageCount: await edit.pageCount(),
+      modified: await edit.isModified(),
+      canUndo: await edit.canUndo(),
+      canRedo: await edit.canRedo(),
+    };
+  },
+
   async state() {
     if (!edit) return { pageCount: view ? await view.pageCount() : 0, modified: false, canUndo: false, canRedo: false };
     return {

@@ -1,6 +1,7 @@
 #include "PdfPreviewWidget.h"
 #include "PrivateExport.h"
 #include "PdfEngineFactory.h"
+#include "PdfEditOverlay.h"
 
 #include <QEvent>
 #include <QFrame>
@@ -219,7 +220,10 @@ PdfPreviewWidget::PdfPreviewWidget(QWidget *parent) : QWidget(parent)
 	});
 }
 
-PdfPreviewWidget::~PdfPreviewWidget() = default;
+PdfPreviewWidget::~PdfPreviewWidget()
+{
+	removeEditOverlay();
+}
 
 bool PdfPreviewWidget::eventFilter(QObject *watched, QEvent *event)
 {
@@ -234,28 +238,83 @@ bool PdfPreviewWidget::eventFilter(QObject *watched, QEvent *event)
 
 bool PdfPreviewWidget::loadPdf(const QString &pdfPath, QString &errorMsg)
 {
-	m_pdfDoc.reset();
-	m_pageSizesPt.clear();
-	m_pageRects.clear();
-	m_engineName.clear();
-	m_currentPage = 0;
-	m_scale = 1.0;
-	invalidateImageCache();
-	if (m_canvas) m_canvas->cancelDrag();
-
 	scpdf::PdfOpenOptions opt;
 	opt.engine = m_engine;   // Auto 时由 PdfEngineFactory 读取 scChatPdf.ini 并自动回退
 
 	scpdf::PdfError err;
-	m_pdfDoc = scpdf::PdfEngineFactory::open(pdfPath, opt, err);
-	if (!m_pdfDoc) {
+	auto doc = scpdf::PdfEngineFactory::open(pdfPath, opt, err);
+	if (!doc) {
+		m_pdfDoc.reset();
+		m_pageSizesPt.clear();
+		m_pageRects.clear();
+		m_engineName.clear();
+		m_currentPage = 0;
+		m_scale = 1.0;
+		invalidateImageCache();
+		if (m_canvas) m_canvas->cancelDrag();
 		errorMsg = err.message.isEmpty() ? QStringLiteral("load pdf failed") : err.message;
 		relayout();
 		return false;
 	}
+	return loadDocumentInternal(std::move(doc), false, errorMsg);
+}
+
+bool PdfPreviewWidget::loadFromMemory(const QByteArray &data, QString &errorMsg)
+{
+	scpdf::PdfOpenOptions opt;
+	opt.engine = m_engine;
+	scpdf::PdfError err;
+	auto doc = scpdf::PdfEngineFactory::openFromMemory(data, opt, err);
+	if (!doc) {
+		m_pdfDoc.reset();
+		m_pageSizesPt.clear();
+		m_pageRects.clear();
+		m_engineName.clear();
+		m_currentPage = 0;
+		m_scale = 1.0;
+		invalidateImageCache();
+		if (m_canvas) m_canvas->cancelDrag();
+		errorMsg = err.message.isEmpty() ? QStringLiteral("load pdf from memory failed") : err.message;
+		relayout();
+		return false;
+	}
+	return loadDocumentInternal(std::move(doc), false, errorMsg);
+}
+
+bool PdfPreviewWidget::reloadFromMemory(const QByteArray &data, QString &errorMsg)
+{
+	scpdf::PdfOpenOptions opt;
+	opt.engine = m_engine;
+	scpdf::PdfError err;
+	auto doc = scpdf::PdfEngineFactory::openFromMemory(data, opt, err);
+	if (!doc) {
+		// 重载失败保留当前预览文档，不破坏用户正在看的页面
+		errorMsg = err.message.isEmpty() ? QStringLiteral("reload pdf from memory failed") : err.message;
+		return false;
+	}
+	return loadDocumentInternal(std::move(doc), true, errorMsg);
+}
+
+bool PdfPreviewWidget::loadDocumentInternal(std::unique_ptr<scpdf::IPdfDocument> doc, bool preserveView, QString &errorMsg)
+{
+	if (!doc) {
+		errorMsg = QStringLiteral("load pdf failed");
+		return false;
+	}
+
+	const bool hadDoc = (m_pdfDoc != nullptr);
+	const int oldPage = m_currentPage;
+	const double oldScale = m_scale;
+	const ViewAnchor anchor = hadDoc ? captureAnchor() : ViewAnchor();
+
+	m_pdfDoc = std::move(doc);
 	m_engineName = m_pdfDoc->info().engineName;
+	if (m_engineName.isEmpty()) {
+		m_engineName = QString::fromLatin1(scpdf::PdfEngineFactory::engineName(m_pdfDoc->info().engine));
+	}
 
 	// 预取所有页尺寸（连续模式布局用）；个别页取不到尺寸时用前一页/默认 A4 兜底
+	m_pageSizesPt.clear();
 	const int n = m_pdfDoc->pageCount();
 	m_pageSizesPt.reserve(n);
 	QSizeF lastValid(595.0, 842.0);
@@ -270,16 +329,81 @@ bool PdfPreviewWidget::loadPdf(const QString &pdfPath, QString &errorMsg)
 		m_pageSizesPt.append(sz);
 	}
 
-	relayout();
-	// 若设置了适应模式（FitWidth/FitPage），新文档加载后按当前视口自动适配
-	if (m_fitMode != FitNone && !m_pageSizesPt.isEmpty()) {
-		m_scale = computeFitScale(m_fitMode);
+	if (m_canvas) m_canvas->cancelDrag();
+	invalidateImageCache();
+
+	if (preserveView && hadDoc) {
+		m_currentPage = qBound(0, oldPage, qMax(0, n - 1));
+		if (m_fitMode != FitNone) {
+			m_scale = computeFitScale(m_fitMode);
+		} else {
+			m_scale = qBound(kMinScale, oldScale, kMaxScale);
+		}
 		invalidateImageCache();
 		relayout();
+		restoreAnchor(anchor);
+		m_canvas->update();
+		schedulePrerender();
+		if (m_currentPage != oldPage) notifyPageChanged();
+	} else {
+		m_currentPage = 0;
+		m_scale = 1.0;
+		relayout();
+		// 若设置了适应模式（FitWidth/FitPage），新文档加载后按当前视口自动适配
+		if (m_fitMode != FitNone && !m_pageSizesPt.isEmpty()) {
+			m_scale = computeFitScale(m_fitMode);
+			invalidateImageCache();
+			relayout();
+		}
+		applyScrollInternal(0, 0);
+		m_canvas->update();
 	}
-	applyScrollInternal(0, 0);
-	m_canvas->update();
+	refreshEditOverlay();
+	errorMsg.clear();
 	return true;
+}
+
+void PdfPreviewWidget::installEditOverlay(PdfEditOverlay *overlay)
+{
+	removeEditOverlay();
+	m_editOverlay = overlay;
+	if (!overlay || !m_canvas) return;
+	overlay->setParent(m_canvas);
+	overlay->setGeometry(m_canvas->rect());
+	overlay->show();
+	overlay->raise();
+}
+
+void PdfPreviewWidget::removeEditOverlay()
+{
+	if (m_editOverlay) {
+		m_editOverlay->hide();
+		delete m_editOverlay;
+		m_editOverlay = nullptr;
+	}
+}
+
+void PdfPreviewWidget::refreshEditOverlay()
+{
+	if (!m_editOverlay || !m_canvas) return;
+	m_editOverlay->setGeometry(m_canvas->rect());
+	m_editOverlay->refreshFromPreview();
+}
+
+QWidget *PdfPreviewWidget::canvasWidget() const
+{
+	return m_canvas;
+}
+
+QRectF PdfPreviewWidget::pageRectInCanvas(int page) const
+{
+	if (!m_pdfDoc || page < 0) return QRectF();
+	if (m_viewMode == ViewSinglePage) {
+		if (page != m_currentPage || m_pageRects.isEmpty()) return QRectF();
+		return m_pageRects.at(0);
+	}
+	if (page >= static_cast<int>(m_pageRects.size())) return QRectF();
+	return m_pageRects.at(page);
 }
 
 void PdfPreviewWidget::setEngine(scpdf::PdfEngineId engine)
@@ -484,6 +608,7 @@ void PdfPreviewWidget::relayout()
 	if (!m_pdfDoc || m_pageSizesPt.isEmpty()) {
 		m_canvas->resize(0, 0);
 		m_canvas->update();
+		refreshEditOverlay();
 		return;
 	}
 
@@ -494,6 +619,7 @@ void PdfPreviewWidget::relayout()
 		m_pageRects.append(r);
 		m_canvas->resize(QSize(qMax(1, qCeil(r.width())), qMax(1, qCeil(r.height()))));
 		m_canvas->update();
+		refreshEditOverlay();
 		return;
 	}
 
@@ -512,6 +638,7 @@ void PdfPreviewWidget::relayout()
 	const double canvasH = y - kPageGap + kCanvasPad;
 	m_canvas->resize(QSize(qMax(1, qCeil(canvasW)), qMax(1, qCeil(canvasH))));
 	m_canvas->update();
+	refreshEditOverlay();
 }
 
 double PdfPreviewWidget::computeFitScale(FitMode mode) const

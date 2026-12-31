@@ -31,11 +31,17 @@
 //                   PdfView_GetTextQuadsInRects（文本行几何仅 MuPDF 引擎实现）
 //   - 已实现（M5）：PdfEdit_AddTextBox/AddImage/AddWatermark/FlattenAnnotations(POC)/
 //                   ResolveTextFont（字体复用/近似/兜底状态 + 保存时子集化）；
-//                   其余接口仍为桩，返回 PDF_EDIT_ERR_UNSUPPORTED（见排期 M6~M7）。
+//   - 已实现（M6）：ListFormFields/FreeFormFields/SetFormFieldValue/FlattenForm/
+//                   RenderPage/PdfModule_Preview_LoadFromMemory/ReloadFromMemory/
+//                   BindPreview/SetAutoPreviewRefresh/RefreshPreview/SetTool/GetTool/
+//                   SetChangedCallback/SetProgressCallback；Qt 预览控件内置编辑 overlay，
+//                   Electron 插件提供 editRenderPage/editListFormFields/editSetFormFieldValue/editFlattenForm；
+//                   其余接口（脱敏/改字/优化/加密权限）仍为桩，返回 PDF_EDIT_ERR_UNSUPPORTED（M7）。
 //
 //  @author  lzj  2026-12-28（M2 追加 MediaBox 字段与页面操作实现）
 //  @author  lzj  2026-12-31（M4 实现查找/文本几何/标注，追加 PdfView_GetTextQuadsInRects 声明）
 //  @author  lzj  2026-12-31（M5 实现文本框/图片/水印/展平 POC，追加 PdfEditFontMatchInfo 与 ResolveTextFont）
+//  @author  lzj  2026-12-31（M6 实现表单字段/渲染/预览联动/工具模式/回调，仅更新实现状态注释）
 // ============================================================================
 
 #include "scChatPdfApi.h"

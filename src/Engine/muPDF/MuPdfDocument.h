@@ -12,6 +12,8 @@ class MuPdfDocument final : public IPdfDocument
 public:
 	// 基类指针  factory 直接获取  nullptr的时候 携带err
 	static std::unique_ptr<IPdfDocument> open(const QString &path, const PdfOpenOptions &options, PdfError &err);
+	// M6：从内存字节打开（深拷贝进 Impl，供预览内存重载复用；不落盘）
+	static std::unique_ptr<IPdfDocument> openFromMemory(const QByteArray &data, const PdfOpenOptions &options, PdfError &err);
 
 	~MuPdfDocument() override;
 
@@ -32,6 +34,8 @@ public:
 
 private:
 	MuPdfDocument();
+	static std::unique_ptr<IPdfDocument> openInternal(const QString &path, const QByteArray *memData,
+													  const PdfOpenOptions &options, PdfError &err);
 
 	struct Impl;
 	std::unique_ptr<Impl> d;

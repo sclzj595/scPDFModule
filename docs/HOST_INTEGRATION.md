@@ -100,7 +100,7 @@ int  PdfView_GetTextQuadsInRects(PdfViewHandle h, int page,
                                  PdfEditQuad** outQuads, int* outCount,
                                  char* err, int errLen);
 
-// 编辑态渲染（从 PdfEditHandle 的内存工作副本渲染，不落盘；当前为桩，M6 落地）
+// 编辑态渲染（从 PdfEditHandle 的内存工作副本渲染，不落盘；M6 已实现）
 int  PdfEdit_RenderPage(PdfEditHandle hEdit, int page,
                         int widthPx, int heightPx, int flags,
                         PdfImageView* out, char* err, int errLen);
@@ -167,6 +167,42 @@ int PdfEdit_FlattenAnnotations(PdfEditHandle h, const int* pages, int pageCount,
 - **展平 POC 限制**：`PdfEdit_FlattenAnnotations` 对目标页整页 2x 栅格化（含注解外观，白底不透明）叠加到内容流顶部并删除 `/Annots`；原文字仍可搜索/提取，但视觉正文变栅格，612×792 单页约 6MB；无注解页跳过；`flags` 暂未使用。`FlattenForm` 留 M6，并按 POC 结果决定是否继续采用栅格化。
 - **验证入口**：viewer「内容」菜单（插入文本框/图片、文字/图片水印、展平当前页、查看字体匹配状态）；`tests/smoke_v3_m5.py` 覆盖字体状态/复用/缺字 PARTIAL/fallback、文本框/图片/水印/展平、Undo/Redo、Save 子集化体积与重开搜索；需在 Windows 端构建后运行。
 
+### 2.3 M6 表单 / 预览联动 / 编辑工具模式（2026-12-31 工作区已落地）
+
+新增/实现的 C API（`include/scChatPdfEditApi.h`，均为 M6 追加）：
+
+```c
+int  PdfEdit_ListFormFields(PdfEditHandle h, PdfEditFormFieldInfo** out, int* count);
+void PdfEdit_FreeFormFields(PdfEditFormFieldInfo* fields, int count);
+int  PdfEdit_SetFormFieldValue(PdfEditHandle h, const char* fieldName, const char* value);
+int  PdfEdit_FlattenForm(PdfEditHandle h, int flags);
+int  PdfEdit_RenderPage(PdfEditHandle h, int page /*0-based*/, int widthPx, int heightPx,
+                        int flags, PdfImageView* out, char* err, int errLen);
+void PdfView_FreeImage(PdfImageView* view);   // RenderPage 输出由它释放
+
+int  PdfModule_Preview_LoadFromMemory(PdfHandle h, const void* data, int len, char* err, int errLen);
+int  PdfModule_Preview_ReloadFromMemory(PdfHandle h, const void* data, int len, char* err, int errLen);
+int  PdfEdit_BindPreview(PdfEditHandle hEdit, PdfHandle hPreview);
+int  PdfEdit_SetAutoPreviewRefresh(PdfEditHandle hEdit, int enabled);
+int  PdfEdit_RefreshPreview(PdfEditHandle hEdit);
+int  PdfEdit_SetTool(PdfEditHandle hEdit, int tool, const PdfEditAnnotStyle* annotStyle);
+int  PdfEdit_GetTool(PdfEditHandle hEdit);
+typedef void (*PdfEditChangedCallback)(PdfEditHandle hEdit, int reason, void* userData);
+typedef int  (*PdfEditProgressCallback)(int done, int total, const char* stage, void* userData);
+int  PdfEdit_SetChangedCallback(PdfEditHandle hEdit, PdfEditChangedCallback cb, void* userData);
+int  PdfEdit_SetProgressCallback(PdfEditHandle hEdit, PdfEditProgressCallback cb, void* userData);
+```
+
+调用约定与实现口径：
+
+- **表单字段**：`ListFormFields` 按全限定字段名去重（单选组/同名多 widget 合并为一个记录，rect 取并集，跨页字段 `page=-1`，`readOnly` 任一为真即真）；`type` 0 文本 / 1 复选 / 2 单选 / 3 下拉 / 4 签名；`name/value` 为 DLL 分配 UTF-8 字符串，须用 `PdfEdit_FreeFormFields` 释放。`SetFormFieldValue`：文本直接写入；复选接受 `true/false/on/off/yes/no/1/0` 并归一化为 `Yes/Off`（保留按钮 on-state 名）；下拉值必须命中 `/Opt` 选项（允许空值清空）；只读返回 `PDF_EDIT_ERR_PERMISSION(-5)`，未知字段/非法布尔/非法下拉值返回 `INVALID_ARG(-1)`，签名域返回 `UNSUPPORTED(-6)`。每次设值更新同名全部 widget 并刷新 appearance。`FlattenForm` 用 MuPDF `pdf_bake_document` 矢量烘焙（widgets 变页面内容、移除 `/AcroForm`），可撤销/重做，进度回调返回非 0 时返回 `CANCELLED(-9)` 并回滚。
+- **编辑态渲染**：`PdfEdit_RenderPage` 对当前工作副本 0-based 页渲染，`out` 返回 `PdfImageView`（RGBA8888，`stride` 可能大于 `width*4`，`format=0`），像素缓冲由 `std::malloc` 分配、必须用 `PdfView_FreeImage` 释放并清零；`flags` bit0 含注释/表单外观、bit1 抗锯齿；渲染前自动 `pdf_update_page`；尺寸限制单边 8192、总像素 64M，越界/非法页返回 `INVALID_ARG`。
+- **Qt 预览联动**：`PdfModule_Preview_LoadFromMemory/ReloadFromMemory` 用 `fz_open_memory` 直接加载内存 buffer（无需临时文件）；`ReloadFromMemory` 保留当前页/缩放/视图模式/滚动锚点，失败保留旧文档；未 `PdfModule_Preview_Attach` 时返回 `STATE(-11)`。`PdfEdit_BindPreview` 须在 `Preview_Attach` 之后调用（否则 `STATE`）：绑定后 `markModified()` 以 100ms 防抖调用 `reloadFromMemory`（批量事务结束只刷新一次，undo/redo 也触发刷新），并在预览控件上安装/替换 `PdfEditOverlay`；关闭会话或重新绑定时移除旧 overlay。`SetAutoPreviewRefresh(0)` 可关闭自动刷新，改用 `PdfEdit_RefreshPreview` 手动刷新（未绑定返回 `STATE`）。
+- **工具模式（Qt overlay）**：`tool` 0 NONE / 1 SELECT_TEXT / 2 HIGHLIGHT / 3 UNDERLINE / 4 STRIKEOUT / 5 REDACT_RECT / 6 NOTE / 7 TEXTBOX / 8 INK / 9 SHAPE_LINE / 10 SHAPE_RECT / 11 SHAPE_ELLIPSE / 12 IMAGE / 13 FORM_FIELD。`PdfEdit_SetTool` 切换后 `PdfEdit_GetTool` 可查；无效值返回 `INVALID_ARG`，空句柄返回 `NOT_OPEN(-2)`。`SELECT_TEXT` 只查询文字 quads；`REDACT_RECT` 在 M6 仅维护选框并发出 `redactionReady(page, rectPage)`，不调用脱敏（M7 接 `RedactRects`）；`TEXTBOX` 用内联 `QTextEdit`（Ctrl+Enter/失焦提交，Esc 取消）；`FORM_FIELD` 点击字段命中后复选框切换 `Off/Yes`、其他类型弹输入框。`annotStyle` 传 NULL 用默认样式，非 NULL 时 `structSize` 必须为完整 `sizeof(PdfEditAnnotStyle)`。
+- **回调**：`ChangedCallback` 在会话线程派发，`reason` 0 内容变化 / 1 undo/redo 状态 / 2 选区变化 / 3 预留；不在回调内同步 `PdfEdit_Close`/`PdfModule_Destroy`；批量事务中延迟到 `EndBatch/CancelBatch` 发一次 reason=0。`ProgressCallback` 用于 ExportBuffer/Save/FlattenForm 等长任务，`stage` 为 UTF-8 阶段名，返回非 0 取消并返回 `CANCELLED(-9)`（Save 取消不落盘）。
+- **Electron 参考 overlay**：`PdfEdit.renderPage` 改为直接调用原生 `editRenderPage`，新增 `listFormFields/setFormFieldValue/flattenForm`；`sdk/electron/js/examples/vue3-viewer` 在页面 canvas 上叠加透明 overlay canvas：可切换显示表单字段框、点击字段填写/切换复选框、拖拽 `REDACT_RECT` 选区并打印页面 pt 坐标（M6 仅示例，不脱敏），并演示「展平表单」。前端坐标换算：overlay 像素 → 页面 pt 用 `pageInfo.widthPt/heightPt` 比例（旋转页由 DLL 输出显示坐标）。
+- **验证入口**：viewer 新增「表单」菜单（列出字段/填写字段/展平表单）与「工具」菜单（14 种工具），预览刷新改为 `PdfModule_Preview_LoadFromMemory` 并不再写临时文件；`PdfEdit_BindPreview` 在打开编辑会话后自动绑定，状态栏显示 Changed/Progress 回调；`tests/smoke_v3_m6.py` 覆盖表单枚举/设值/错误码、Undo/Redo、RenderPage、展平/取消/重开、工具状态、回调与未绑定预览错误分支（需 Windows 端构建后运行）。
+
 ---
 
 ## 3. Electron 桥接方式对比
@@ -206,7 +242,7 @@ class PdfEdit {
 ```
 
 - 插件用 N-API 标准 ABI（当前 M3 原型为直接同步调用，不依赖 Node 内部 ABI；长任务 `napi_async_work`/取消/进度与完整 TS 文档在 M7 最终版补齐）。
-- M3 实际实现：`sdk/electron/addon/scpdf_addon.cpp`（raw N-API，`NAPI_VERSION=8`）按会话 id 管理 View/Edit 句柄，JS API 与插件页码统一 **0-based**（插件内部对 `PdfView_*` 做 ±1），失败抛 `ScPdfError` 且带 `code`；`viewRenderPage` 返回紧凑 `Buffer`（RGBA8888，`stride=width*4`），`PdfEdit.renderPage` 暂以 `ExportBuffer → OpenViewFromMemory → RenderPage → close` 模拟工作副本渲染（C API `PdfEdit_RenderPage` 仍为桩，M6 落地）。
+- 实际实现：`sdk/electron/addon/scpdf_addon.cpp`（raw N-API，`NAPI_VERSION=8`）按会话 id 管理 View/Edit 句柄，JS API 与插件页码统一 **0-based**（插件内部对 `PdfView_*` 做 ±1），失败抛 `ScPdfError` 且带 `code`；`viewRenderPage` 返回紧凑 `Buffer`（RGBA8888，`stride=width*4`）；M6 起 `PdfEdit.renderPage` 直接调用原生 `editRenderPage`（`PdfEdit_RenderPage`），并新增 `listFormFields/setFormFieldValue/flattenForm`。
 - 线程约定：底层调用同步，Electron 宿主必须在 `utilityProcess`/`worker_threads` 中调用 `@scpdf/pdf-core`，通过 IPC/MessagePort 将 RGBA Buffer 传给 renderer；禁止在 Electron 主进程或 renderer 直接执行大文件渲染/保存。
 - 加载与运行时：`sdk/electron/js/index.js` 依次查找 `SCPDF_ADDON_PATH`、`<sdk>/addon/scpdf_addon.node`、js 同目录，并把 `SCPDF_BIN_DIR`/`<sdk>/bin`/插件目录加入 `PATH`；SDK 内已带 `scChatPdf_qt65.dll` 与 Qt6/MuPDF/Poppler 运行时 DLL、`share/poppler`、`scChatPdf.ini`，宿主无需安装 Qt。
 
@@ -223,7 +259,7 @@ class PdfEdit {
 | 保存/加密/压缩/脱敏/表单 | `PdfEdit_*` | `PdfEdit_*` | `PdfEdit_*` |
 | 交付 SDK | `scChatPdf-sdk-<qt>-<toolchain>` | 同左 | `scpdf-sdk-electron-win-x64/`（MSVC x64） |
 
-> 注：`PdfEdit_RenderPage` 目前仍为桩（返回 `PDF_EDIT_ERR_UNSUPPORTED`，随 M6 工作副本渲染落地）；`PdfView_*` 已全量可用（含 `OpenFromMemory`、`FindText`）。
+> 注：`PdfEdit_RenderPage` 已随 M6 实现（工作副本 0-based 渲染，返回 RGBA8888）；`PdfView_*` 已全量可用（含 `OpenFromMemory`、`FindText`）。
 
 工具链匹配：
 
@@ -319,5 +355,5 @@ edit.close();
 - **M2/M3**：M3 交付 Electron SDK 雏形（N-API 插件 + `@scpdf/pdf-core` 类型封装 + Vue3 最小渲染示例），让 Electron 新项目可在 M3 就接入只读 + 页面/文档级编辑。
 - **M4**：`FindText/GetTextQuadsInRects` 同时挂到 `PdfView_*` 与 `PdfEdit_*`，供 Vue3 overlay 与 Qt overlay 共用（2026-12-31 工作区已落地：`PdfEdit_FindText/GetTextQuadsInRects/AddTextMarkup/AddTextAnnot/AddFreeText/AddInk/AddShape/ListAnnotations/DeleteAnnotation` 与 `PdfView_GetTextQuadsInRects`；标注接入撤销栈/批量事务，保存与快照前统一 `pdf_update_page` 刷新 appearance；viewer 增加「标注」演示菜单；新增 `tests/smoke_v3_m4.py`，待在 Windows 端四预设构建后跑门禁）。
 - **M5**：`PdfEdit_AddTextBox/AddImage/AddWatermark/FlattenAnnotations/ResolveTextFont` 工作区已落地，字体按“嵌入复用→系统同名→近似→OFL 兜底”四态返回并在 Save/ExportBuffer 时子集化；SDK/Qt/Electron 包新增 `bin/resources/fonts/`；viewer 增加「内容」演示菜单；新增 `tests/smoke_v3_m5.py` 待 Windows 端构建后跑门禁。
-- **M6**：Qt 宿主用 DLL 内置 overlay + `BindPreview` 自动刷新；Electron 宿主用 Vue3 overlay + `PdfEdit_RenderPage` 脏页刷新；两者共用回调与编辑内核。
+- **M6**：工作区已落地——表单 `ListFormFields/SetFormFieldValue/FlattenForm`（`PdfEditFormOps.*`）、工作副本渲染 `PdfEdit_RenderPage`（`PdfEditRenderOps.*`）、`PdfModule_Preview_LoadFromMemory/ReloadFromMemory`、`PdfEdit_BindPreview/SetAutoPreviewRefresh/RefreshPreview`、`SetTool/GetTool`、Changed/Progress 回调；Qt 预览控件内置 `PdfEditOverlay`（`src/ui/edit/` + `PdfEditOverlayBridge.*`）；Electron 插件与 JS/TS 包装追加原生渲染/表单方法，Vue3 示例增加表单与脱敏选区参考 overlay；viewer 新增「表单」「工具」菜单并切到内存预览刷新；新增 `tests/smoke_v3_m6.py`，待在 Windows 端四预设构建后跑门禁。
 - **M7**：补齐 Electron SDK 最终版、JS 类型文档与双宿主验收（Vue3 overlay 覆盖高亮/脱敏/文本/签名等）。

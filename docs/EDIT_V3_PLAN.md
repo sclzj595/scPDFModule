@@ -79,7 +79,7 @@ src/Edit/
   PdfEditFlatten.cpp              注释/表单展平（M5 占位）
   PdfEditSave.cpp                 保存选项归一、full/incremental 序列化、buffer 导出
   PdfEditFontProvider.h/.cpp      内置中文字体 + 自定义字体加载/子集化（M5 占位）
-src/ui/edit/                      （Phase 2）预览控件内的编辑工具模式与 overlay（M6 占位）
+src/ui/edit/                      预览控件内的编辑工具模式与 overlay（M6 已落地：PdfEditOverlay / PdfEditToolController）
   PdfEditOverlay.h/.cpp           文本选区/框选/拖拽/控制点/文本输入浮层
   PdfEditToolController.h/.cpp    工具状态机 → 调用 PdfEdit 内核
 resources/fonts/                  （Phase 2）内置开源中文字体（OFL）

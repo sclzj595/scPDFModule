@@ -80,6 +80,7 @@ constexpr fz_matrix kUnitMatrix = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
 struct MuPdfDocument::Impl {
 	// 字段
 	MuPdfContext ctx;
+	QByteArray memData;          // M6：内存打开时 fz_open_memory 引用的字节缓冲（先于 doc 生命周期）
 	fz_document* doc = nullptr;
 
 	int pageCount = 0;
@@ -134,6 +135,17 @@ MuPdfDocument::~MuPdfDocument() = default;
 
 std::unique_ptr<IPdfDocument> MuPdfDocument::open(const QString &path, const PdfOpenOptions &options, PdfError &err)
 {
+	return openInternal(path, nullptr, options, err);
+}
+
+std::unique_ptr<IPdfDocument> MuPdfDocument::openFromMemory(const QByteArray &data, const PdfOpenOptions &options, PdfError &err)
+{
+	return openInternal(QString(), &data, options, err);
+}
+
+std::unique_ptr<IPdfDocument> MuPdfDocument::openInternal(const QString &path, const QByteArray *memData,
+														  const PdfOpenOptions &options, PdfError &err)
+{
 	err = PdfError();
 	auto self = std::unique_ptr<MuPdfDocument>(new MuPdfDocument());
 	Impl *d = self->d.get();
@@ -145,28 +157,45 @@ std::unique_ptr<IPdfDocument> MuPdfDocument::open(const QString &path, const Pdf
 
 	fz_context *ctx = d->ctx.get();
 
-	// Window 走宽字符 中文稳定
-#ifdef Q_OS_WIN
-	const std::wstring widePath = path.toStdWString();
-	const wchar_t *nativePath = widePath.c_str();
-#else
-	const QByteArray narrowPath = path.toLocal8Bit();
-	const char *nativePath = narrowPath.constData();
-#endif
-
 	fz_stream *stream = nullptr;
 	fz_var(stream);
 	int failed = 0;
 
-	fz_try(ctx) {
+	if (memData) {
+		if (memData->isEmpty()) {
+			err = muPdfError(PdfErrorCode::OpenFailed, QStringLiteral("内存数据为空"));
+			return nullptr;
+		}
+		d->memData = *memData;   // 深拷贝，调用方释放/复写原缓冲不受影响
+		const unsigned char *bytes = reinterpret_cast<const unsigned char *>(d->memData.constData());
+		const size_t size = static_cast<size_t>(d->memData.size());
+		fz_try(ctx) {
+			stream = fz_open_memory(ctx, bytes, size);
+		}
+		fz_catch(ctx) {
+			failed = 1;
+			err = caughtMuPdfError(ctx, PdfErrorCode::OpenFailed, "open-memory");
+		}
+	} else {
+		// Window 走宽字符 中文稳定
 #ifdef Q_OS_WIN
-		stream = fz_open_file_w(ctx, nativePath);
+		const std::wstring widePath = path.toStdWString();
+		const wchar_t *nativePath = widePath.c_str();
 #else
-		stream = fz_open_file(ctx, nativePath);
+		const QByteArray narrowPath = path.toLocal8Bit();
+		const char *nativePath = narrowPath.constData();
 #endif
-	} fz_catch(ctx) {
-		failed = 1;
-		err = caughtMuPdfError(ctx, PdfErrorCode::OpenFailed, "open-file");
+		fz_try(ctx) {
+#ifdef Q_OS_WIN
+			stream = fz_open_file_w(ctx, nativePath);
+#else
+			stream = fz_open_file(ctx, nativePath);
+#endif
+		}
+		fz_catch(ctx) {
+			failed = 1;
+			err = caughtMuPdfError(ctx, PdfErrorCode::OpenFailed, "open-file");
+		}
 	}
 
 	if (failed || !stream) {

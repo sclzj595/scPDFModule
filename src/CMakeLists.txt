@@ -2,15 +2,15 @@
 # 引擎、日志、预览控件、HTML 导出都收在这里；DLL 和独立 viewer 共用
 set(SCPDF_CORE_SOURCES
   ui/PdfPreviewWidget.cpp
-  ui/edit/PdfEditOverlay.cpp          # M6：编辑工具 overlay（占位，待实现）
-  ui/edit/PdfEditToolController.cpp   # M6：工具状态机（占位，待实现）
+  ui/edit/PdfEditOverlay.cpp          # M6：编辑工具 overlay（手势/内联文本/表单点击/脱敏选框）
+  ui/edit/PdfEditToolController.cpp   # M6：工具状态机与 PdfEditOverlayBackend 抽象
   export/Html2PdfExporter.cpp
 )
 
 set(SCPDF_CORE_HEADERS
   ui/PdfPreviewWidget.h
-  ui/edit/PdfEditOverlay.h            # M6 占位头
-  ui/edit/PdfEditToolController.h     # M6 占位头
+  ui/edit/PdfEditOverlay.h            # M6 overlay 头
+  ui/edit/PdfEditToolController.h     # M6 工具控制器/后端抽象头
   export/Html2PdfExporter.h
   PrivateExport.h
 )

@@ -71,6 +71,16 @@ export interface TextHit {
   quads: Quad[];
 }
 
+export interface FormFieldInfo {
+  page: number;
+  rect: Rect;
+  /** 0 文本 1 复选 2 单选 3 下拉 4 签名 */
+  type: 0 | 1 | 2 | 3 | 4;
+  readOnly: boolean;
+  name: string;
+  value: string;
+}
+
 export interface SaveOptions {
   /** 0=Auto 1=Full 2=Incremental */
   mode?: 0 | 1 | 2;
@@ -121,7 +131,11 @@ export class PdfEdit {
   setMetadata(key: 'title' | 'author' | 'subject' | 'keywords' | 'creator' | 'producer' | string, value: string): Promise<void>;
   save(outPath: string, options?: SaveOptions): Promise<void>;
   exportBuffer(options?: SaveOptions): Promise<Buffer>;
+  /** 原生编辑态渲染（PdfEdit_RenderPage，page 0-based；不落盘） */
   renderPage(page: number, widthPx: number, heightPx: number, flags?: number): Promise<ImageView>;
+  listFormFields(): Promise<FormFieldInfo[]>;
+  setFormFieldValue(name: string, value: string): Promise<void>;
+  flattenForm(flags?: number): Promise<void>;
   close(): void;
 }
 

@@ -6,6 +6,9 @@
 #include "Html2PdfExporter.h"
 #include "PdfPreviewWidget.h"
 #include "scChatPdfApi.h"
+#include "scChatPdfEditApi.h"
+
+class PdfEditOverlay;
 
 class PdfModuleCore : public QObject
 {
@@ -17,7 +20,14 @@ public:
 	int exportHtmlToPdf(const QString &html, const QString &outPath, const PdfExportConf* conf, char* errBuf, int bufLen);
 	int attachPreview(PdfWinformId winId);
 	int loadPdf(const QString &pdfPath, char* errBuf, int bufLen);
+	// M6：预览内存加载/重载（编辑态预览刷新走 reload，保留当前页/缩放/视图模式）
+	int loadPreviewFromMemory(const QByteArray &data, char* errBuf, int bufLen);
+	int reloadPreviewFromMemory(const QByteArray &data, char* errBuf, int bufLen);
 	void detachPreview();
+	// M6：安装/移除编辑 overlay（overlay 由预览控件接管生命周期）与工具切换
+	void installEditOverlay(PdfEditOverlay *overlay);
+	void removeEditOverlay();
+	void applyEditTool(int tool, const PdfEditAnnotStyle &style);
 
 	// 预览引擎选择（Auto / Poppler / MuPDF），attach 前后调用均可，下次 loadPdf 生效
 	void setEngine(scpdf::PdfEngineId engine);

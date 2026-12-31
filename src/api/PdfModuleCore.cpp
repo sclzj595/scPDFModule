@@ -1,4 +1,5 @@
 #include "PdfModuleCore.h"
+#include "PdfEditOverlay.h"
 #include "PrivateExport.h"
 
 #include <QByteArray>
@@ -99,6 +100,69 @@ int PdfModuleCore::loadPdf(const QString &pdfPath, char *errBuf, int bufLen)
 		return -1;
 	}
 	return 0;
+}
+
+int PdfModuleCore::loadPreviewFromMemory(const QByteArray &data, char *errBuf, int bufLen)
+{
+	if (!m_preview) {
+		if (errBuf && bufLen > 0) {
+			std::strncpy(errBuf, "preview not attached", static_cast<size_t>(bufLen - 1));
+			errBuf[bufLen - 1] = 0;
+		}
+		return -1;
+	}
+	QString err;
+	if (!m_preview->loadFromMemory(data, err)) {
+		if (errBuf && bufLen > 0) {
+			const QByteArray ba = err.toUtf8();
+			std::strncpy(errBuf, ba.constData(), static_cast<size_t>(bufLen - 1));
+			errBuf[bufLen - 1] = 0;
+		}
+		return -1;
+	}
+	return 0;
+}
+
+int PdfModuleCore::reloadPreviewFromMemory(const QByteArray &data, char *errBuf, int bufLen)
+{
+	if (!m_preview) {
+		if (errBuf && bufLen > 0) {
+			std::strncpy(errBuf, "preview not attached", static_cast<size_t>(bufLen - 1));
+			errBuf[bufLen - 1] = 0;
+		}
+		return -1;
+	}
+	QString err;
+	if (!m_preview->reloadFromMemory(data, err)) {
+		if (errBuf && bufLen > 0) {
+			const QByteArray ba = err.toUtf8();
+			std::strncpy(errBuf, ba.constData(), static_cast<size_t>(bufLen - 1));
+			errBuf[bufLen - 1] = 0;
+		}
+		return -1;
+	}
+	return 0;
+}
+
+void PdfModuleCore::installEditOverlay(PdfEditOverlay *overlay)
+{
+	if (m_preview) {
+		m_preview->installEditOverlay(overlay);
+	} else {
+		delete overlay;
+	}
+}
+
+void PdfModuleCore::removeEditOverlay()
+{
+	if (m_preview) m_preview->removeEditOverlay();
+}
+
+void PdfModuleCore::applyEditTool(int tool, const PdfEditAnnotStyle &style)
+{
+	if (!m_preview) return;
+	PdfEditOverlay *overlay = m_preview->editOverlay();
+	if (overlay) overlay->setTool(tool, style);
 }
 
 void PdfModuleCore::detachPreview()

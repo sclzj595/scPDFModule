@@ -161,7 +161,7 @@ bool PdfEditSession::addTextBox(int page, PdfEditRect rect, const QString &text,
 								  : QStringLiteral("添加文本框失败: %1").arg(QString::fromUtf8(opErr.c_str())),
 					err);
 	}
-	m_modified = true;
+	markModified();
 	m_lastCode = PDF_EDIT_OK;
 	m_lastMsg.clear();
 	err.clear();
@@ -205,7 +205,7 @@ bool PdfEditSession::addImage(int page, PdfEditRect rect, const QString &imgPath
 								  : QStringLiteral("添加图片失败: %1").arg(QString::fromUtf8(opErr.c_str())),
 					err);
 	}
-	m_modified = true;
+	markModified();
 	m_lastCode = PDF_EDIT_OK;
 	m_lastMsg.clear();
 	err.clear();
@@ -276,7 +276,7 @@ bool PdfEditSession::addWatermark(const PdfEditWatermarkStyle *style, const int 
 								  : QStringLiteral("添加水印失败: %1").arg(QString::fromUtf8(opErr.c_str())),
 					err);
 	}
-	m_modified = true;
+	markModified();
 	m_lastCode = PDF_EDIT_OK;
 	m_lastMsg.clear();
 	err.clear();
@@ -313,7 +313,7 @@ bool PdfEditSession::flattenAnnotations(const int *pages, int pageCount, int fla
 								  : QStringLiteral("展平注解失败: %1").arg(QString::fromUtf8(opErr.c_str())),
 					err);
 	}
-	m_modified = true;
+	markModified();
 	m_lastCode = PDF_EDIT_OK;
 	m_lastMsg.clear();
 	err.clear();
