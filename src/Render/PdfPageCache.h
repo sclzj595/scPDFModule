@@ -8,8 +8,8 @@
 #include <QtGlobal>
 
 namespace scpdf {
-	
-// Cache 
+
+// Cache
 struct PdfPageCacheKey {
 	int page = 0;
 	QSize size;
@@ -29,9 +29,9 @@ inline uint qHash(const PdfPageCacheKey& k, uint seed = 0) noexcept
 	// 版本不同  return type different
 	// Qt5 没有 qHash(const QSize&)，拆成 width/height 分别哈希；布尔值转成一个"随机"常量参与异或
 	return ::qHash(k.page, seed)
-	     ^ (::qHash(k.size.width(), seed) << 1)
-	     ^ (::qHash(k.size.height(), seed) << 2)
-	     ^ (k.annotations ? static_cast<decltype(seed)>(0x9e3779b9u) : static_cast<decltype(seed)>(0));
+		 ^ (::qHash(k.size.width(), seed) << 1)
+		 ^ (::qHash(k.size.height(), seed) << 2)
+		 ^ (k.annotations ? static_cast<decltype(seed)>(0x9e3779b9u) : static_cast<decltype(seed)>(0));
 }
 
 class PdfPageCache
@@ -39,7 +39,7 @@ class PdfPageCache
 public:
 	explicit PdfPageCache(qint64 maxBytes = 128LL * 1024 * 1024);
 
-	// Func 
+	// Func
 	QImage find(const PdfPageCacheKey &key);
 	void insert(const PdfPageCacheKey &key, const QImage& img);
 	void clear();
@@ -51,17 +51,17 @@ public:
 
 private:
 	struct Entry {
-        QImage image;
-        qint64 bytes = 0;
-    };
+		QImage image;
+		qint64 bytes = 0;
+	};
 
-    void touch(const PdfPageCacheKey &key);
-    void evictIfNeeded();
+	void touch(const PdfPageCacheKey &key);
+	void evictIfNeeded();
 
-    qint64 m_maxBytes = 0;
-    qint64 m_bytes = 0;
-    QHash<PdfPageCacheKey, Entry> m_entries;
-    QList<PdfPageCacheKey> m_lru;   // 尾部 = 最近使用
+	qint64 m_maxBytes = 0;
+	qint64 m_bytes = 0;
+	QHash<PdfPageCacheKey, Entry> m_entries;
+	QList<PdfPageCacheKey> m_lru;   // 尾部 = 最近使用
 };
 
 

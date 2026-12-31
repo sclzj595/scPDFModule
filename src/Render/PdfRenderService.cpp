@@ -4,7 +4,7 @@
 #include <QMetaObject>
 
 namespace scpdf {
-	
+
 PdfRenderService::PdfRenderService(QObject *parent) : QObject(parent)
 {
 	m_worker = new PdfRenderWorker();
@@ -25,8 +25,8 @@ PdfRenderService::~PdfRenderService()
 	if (m_worker && m_thread.isRunning()) {
 		QMetaObject::invokeMethod(m_worker, "closeDocument", Qt::BlockingQueuedConnection);
 	}
-    m_thread.quit();
-    m_thread.wait();
+	m_thread.quit();
+	m_thread.wait();
 }
 
 void PdfRenderService::open(const QString &path, const PdfOpenOptions &options)

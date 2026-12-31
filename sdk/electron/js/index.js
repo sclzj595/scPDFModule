@@ -244,19 +244,24 @@ class PdfEdit {
     return call(loadNative().editExportBuffer, this._ensure(), options || null);
   }
 
-  /** 渲染当前工作副本指定页（去加密导出 → 内存视图渲染 → 释放临时视图） */
+  /** 渲染当前工作副本指定页（M6 原生 PdfEdit_RenderPage，不再先导出 buffer 再建临时视图） */
   async renderPage(page, widthPx, heightPx, flags = 3) {
-    this._ensure();
-    const buf = call(loadNative().editExportBuffer, this._id, { encryptMode: 1, makeBackup: 0 });
-    let viewId = 0;
-    try {
-      viewId = call(loadNative().openViewFromMemory, buf, '', 0);
-      return call(loadNative().viewRenderPage, viewId, page | 0, widthPx | 0, heightPx | 0, flags | 0);
-    } finally {
-      if (viewId) {
-        try { call(loadNative().closeView, viewId); } catch (_) { /* ignore */ }
-      }
-    }
+    return call(loadNative().editRenderPage, this._ensure(), page | 0, widthPx | 0, heightPx | 0, flags | 0);
+  }
+
+  /** 枚举表单字段（M6）：同名多 widget 合并为一个字段，page 为 0-based（跨页 -1） */
+  async listFormFields() {
+    return call(loadNative().editListFormFields, this._ensure());
+  }
+
+  /** 设置表单字段值（M6）：复选传 true/false 或 Yes/Off；下拉值需在选项内 */
+  async setFormFieldValue(name, value) {
+    call(loadNative().editSetFormFieldValue, this._ensure(), String(name), value == null ? '' : String(value));
+  }
+
+  /** 展平表单（M6）：矢量烘焙 widgets 到页面内容并移除 AcroForm */
+  async flattenForm(flags = 0) {
+    call(loadNative().editFlattenForm, this._ensure(), flags | 0);
   }
 
   close() {

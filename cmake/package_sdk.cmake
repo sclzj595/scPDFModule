@@ -44,6 +44,13 @@ endif()
 if(EXISTS "${_out_dir}/share")
   file(COPY "${_out_dir}/share" DESTINATION "${SDK_DIR}/bin")
 endif()
+# M5：内置 OFL 中文字体（SCPDFSansSC/SerifSC + OFL.txt）
+if(FONT_DIR AND EXISTS "${FONT_DIR}/SCPDFSansSC-Regular.ttf")
+  file(MAKE_DIRECTORY "${SDK_DIR}/bin/resources/fonts")
+  file(COPY "${FONT_DIR}/" DESTINATION "${SDK_DIR}/bin/resources/fonts")
+elseif(EXISTS "${_out_dir}/resources/fonts")
+  file(COPY "${_out_dir}/resources/fonts" DESTINATION "${SDK_DIR}/bin/resources")
+endif()
 
 # Qt 运行时（含 Qt5/Qt6 常见直接依赖 + platforms/qwindows.dll + MinGW 运行时 DLL）：
 # Qt 宿主本身提供同 kit 的 Qt 开发库；这里补进 SDK bin，保证仅用 SDK 目录也能加载运行与冒烟。

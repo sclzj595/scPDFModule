@@ -1,6 +1,7 @@
 #ifndef PDFPREVIEWWIDGET_H
 #define PDFPREVIEWWIDGET_H
 
+#include <QByteArray>
 #include <QColor>
 #include <QHash>
 #include <QImage>
@@ -13,33 +14,35 @@
 
 #include <functional>
 #include <memory>
+#include <utility>
 
 // 双版本  Qt5 需要 poppler-qt5 库  Qt6  CMake 自动链接
-// 基类 给接口就行 
+// 基类 给接口就行
 #include "IPdfDocument.h"
 
 class QScrollArea;
 class QTimer;
 
 class PdfPageCanvas;
+class PdfEditOverlay;
 
 class PdfPreviewWidget : public QWidget
 {
-    Q_OBJECT
+	Q_OBJECT
 public:
-    explicit PdfPreviewWidget(QWidget *parent = nullptr);
-    ~PdfPreviewWidget() override;
+	explicit PdfPreviewWidget(QWidget *parent = nullptr);
+	~PdfPreviewWidget() override;
 
 	// Func
 	bool loadPdf(const QString &pdfPath, QString &errorMsg);
-    void zoomIn();
-    void zoomOut();
-    void prevPage();
-    void nextPage();
-    void setPage(int idx);
-    int pageCount() const;
-    int currentPage() const;
-    bool searchText(const QString &text);
+	void zoomIn();
+	void zoomOut();
+	void prevPage();
+	void nextPage();
+	void setPage(int idx);
+	int pageCount() const;
+	int currentPage() const;
+	bool searchText(const QString &text);
 
 	// 引擎选择：Auto = 跟随 exe 同目录 scChatPdf.ini 的 [Engine] type（未配置时优先 MuPDF）；
 	// Poppler / MuPDF = 强制指定，但未编入或不可用时由 PdfEngineFactory 自动回退到可用引擎
@@ -71,11 +74,35 @@ public:
 
 	// ======== [公共接口 - v2.0.0 冻结 结束] ========
 
+	// ---- M6 追加（位于 v2 冻结区之后，不改 v2 签名/语义）----
+	// 从内存字节加载/重载预览；reload 版本保留当前页/缩放/视图模式/滚动锚点
+	bool loadFromMemory(const QByteArray &data, QString &errorMsg);
+	bool reloadFromMemory(const QByteArray &data, QString &errorMsg);
+	// 安装/移除编辑 overlay（由 DLL 桥接层在 BindPreview 时调用；overlay 由控件接管生命周期）
+	void installEditOverlay(PdfEditOverlay *overlay);
+	void removeEditOverlay();
+	PdfEditOverlay *editOverlay() const { return m_editOverlay; }
+	// 供 overlay 做页面坐标换算：页在画布中的逻辑矩形（页外返回空）与 pt→逻辑像素缩放
+	QRectF pageRectInCanvas(int page) const;
+	double viewScale() const { return m_scale; }
+	QWidget *canvasWidget() const;
+
+	// M6 复审：编辑会话工作副本渲染器（绑定预览时由 C API 注入）与脏页局部刷新。
+	// 内容级修改只失效并重绘脏页，不清空其它页缓存、不整篇序列化/重载。
+	using EditPageRenderFn = std::function<QImage(int page, int widthPx, int heightPx, QString &err)>;
+	void setEditPageRenderer(EditPageRenderFn fn);
+	void clearEditPageRenderer();
+	bool hasEditPageRenderer() const { return static_cast<bool>(m_editPageRenderer); }
+	bool refreshDirtyPages(const QVector<int> &pages);
+	// 宿主加载新文档（loadPdf/loadFromMemory）替换成功后回调：通知编辑会话解除绑定
+	void setEditDetachHook(std::function<void()> fn) { m_editDetachHook = std::move(fn); }
+
 protected:
 	bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
 	friend class PdfPageCanvas;
+	friend class PdfEditOverlay;
 
 	// ---------------- v2.0.0 私有实现区（外部不得引用，可随实现调整） ----------------
 
@@ -87,6 +114,7 @@ private:
 	struct CachedImage {
 		QImage image;
 		qint64 bytes = 0;
+		QSize target;               // 请求的像素尺寸（HiDPI/高倍缩放限幅后）
 	};
 
 	void relayout();
@@ -106,11 +134,15 @@ private:
 	void touchLru(int page);
 	void evictCacheIfNeeded(int keepPage);
 	void invalidateImageCache();
+	void invalidatePageCache(int page);
+	bool loadDocumentInternal(std::unique_ptr<scpdf::IPdfDocument> doc, bool preserveView, QString &errorMsg);
+	void refreshEditOverlay();
+	void detachEditForNewDocument();
 
 	// poppler-qt5 返回裸指针，poppler-qt6 返回 unique_ptr；统一用 unique_ptr 持有
 	std::unique_ptr<scpdf::IPdfDocument> m_pdfDoc;
-    int m_currentPage = 0;
-    double m_scale = 1.0;
+	int m_currentPage = 0;
+	double m_scale = 1.0;
 	QVector<QSizeF> m_pageSizesPt;   // 每页尺寸（pt 按 1.0 倍 = px 用，和旧版一致）
 	QVector<QRectF> m_pageRects;     // 当前缩放/模式下的逻辑矩形（画布坐标系）
 
@@ -131,10 +163,14 @@ private:
 
 	std::function<void(int)> m_pageChangedCb;   // 当前页变化 backtrack
 
+	PdfEditOverlay *m_editOverlay = nullptr;    // M6：编辑工具 overlay（非拥有指针语义：由 remove 删除）
+	EditPageRenderFn m_editPageRenderer;        // M6 复审：编辑会话页渲染器（可为空）
+	std::function<void()> m_editDetachHook;     // M6 复审：换文档时通知会话解除绑定
+
 	// ---------------- v2.0.0 私有实现区 结束 ----------------
 
-    scpdf::PdfEngineId m_engine = scpdf::PdfEngineId::Auto;
-    QString m_engineName;
+	scpdf::PdfEngineId m_engine = scpdf::PdfEngineId::Auto;
+	QString m_engineName;
 };
 
 #endif // PDFPREVIEWWIDGET_H

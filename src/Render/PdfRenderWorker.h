@@ -13,28 +13,28 @@
 namespace scpdf {
 class PdfRenderWorker : public QObject
 {
-    Q_OBJECT
+	Q_OBJECT
 public:
-    explicit PdfRenderWorker(QObject* parent = nullptr);
-    ~PdfRenderWorker() override;
+	explicit PdfRenderWorker(QObject* parent = nullptr);
+	~PdfRenderWorker() override;
 
 	// Func 线程安全  打断当前render
 	void requestCancel();
 
-public slots: 
+public slots:
 	void openDocument(const QString &path, int engineId, const QString &password);
-    void requestPage(quint64 reqId, int page, QSize targetSize, bool annotations);
-    void closeDocument();
+	void requestPage(quint64 reqId, int page, QSize targetSize, bool annotations);
+	void closeDocument();
 
 signals:
-    void documentOpened(int pageCount, const QString &engineName);
-    void openFailed(int code, const QString &message);
-    void pageReady(quint64 reqId, int page, const QImage &image);
-    void pageFailed(quint64 reqId, int code, const QString &message);
+	void documentOpened(int pageCount, const QString &engineName);
+	void openFailed(int code, const QString &message);
+	void pageReady(quint64 reqId, int page, const QImage &image);
+	void pageFailed(quint64 reqId, int code, const QString &message);
 
 private:
-    std::unique_ptr<IPdfDocument> m_doc;
-    std::atomic<bool> m_cancelRequested{false};
+	std::unique_ptr<IPdfDocument> m_doc;
+	std::atomic<bool> m_cancelRequested{false};
 
 };
 

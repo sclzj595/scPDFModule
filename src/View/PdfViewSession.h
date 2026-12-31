@@ -24,9 +24,9 @@ public:
 	PdfViewSession(const PdfViewSession&) = delete;
 	PdfViewSession &operator=(const PdfViewSession&) = delete;
 
-	// engine 配置 
+	// engine 配置
 	bool open(const QString &path, const QString &password, int engine, QString& err);
-	// 内存打开 autoRemove  跟随session的生命周期  调用buffer就释放了  
+	// 内存打开 autoRemove  跟随session的生命周期  调用buffer就释放了
 	// 后续要拓展  再去IPdfDocument拓展  fz_open_memory()
 	bool openFromMemory(const QByteArray &data, const QString &password, int engine, QString& err);
 	void close();
@@ -41,6 +41,9 @@ public:
 	};
 	bool findText(const QString &query, int page, bool caseSensitive, QVector<TextHit> &hits, QString &err);
 
+	// 框选区域文本行 quads（显示坐标 pt；rects 为空=整页；仅 MuPDF，Poppler 返回 UNSUPPORTED）
+	bool textQuadsInRects(int page, const PdfEditRect *rects, int rectCount, QVector<PdfEditQuad> &outQuads, QString &err);
+
 	// 热重载切换引擎
 	bool setEngine(int engine);
 	QString engineName() const { return m_engineName; }
@@ -50,20 +53,20 @@ public:
 
 	// brige 回填   最近的err  PDF_EDIT_ERR_* 与 UTF-8 消息
 	int lastErrorCode() const { return m_lastCode; }
-    QString lastErrorMessage() const { return m_lastMsg; }
+	QString lastErrorMessage() const { return m_lastMsg; }
 
 private:
-    bool openPath(const QString &path, const QString &password, int engine, QString &err);
-    bool fail(int code, const QString &msg, QString &err);
+	bool openPath(const QString &path, const QString &password, int engine, QString &err);
+	bool fail(int code, const QString &msg, QString &err);
 
-    std::unique_ptr<IPdfDocument> m_doc;
-    std::unique_ptr<QTemporaryFile> m_tmpFile;   // openFromMemory 落盘，随会话销毁
-    QString m_engineName;                        // 实际引擎名（open 成功后更新）
-    QString m_path;                              // 当前文档路径（setEngine 热切换用）
-    QString m_password;                          // 当前文档密码（setEngine 热切换用）
-    int m_lastCode = PDF_EDIT_OK;
-    QString m_lastMsg;
-	
+	std::unique_ptr<IPdfDocument> m_doc;
+	std::unique_ptr<QTemporaryFile> m_tmpFile;   // openFromMemory 落盘，随会话销毁
+	QString m_engineName;                        // 实际引擎名（open 成功后更新）
+	QString m_path;                              // 当前文档路径（setEngine 热切换用）
+	QString m_password;                          // 当前文档密码（setEngine 热切换用）
+	int m_lastCode = PDF_EDIT_OK;
+	QString m_lastMsg;
+
 };
 
 } // namespace scpdf

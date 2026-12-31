@@ -63,5 +63,6 @@ add_custom_command(TARGET scpdf_addon POST_BUILD
           "-DQT_BIN_DIR=${_qt_bin_dir}"
           "-DCONFIG_FILE=${CMAKE_BINARY_DIR}/sdk/scChatPdfConfig.cmake"
           "-DCONFIG_VERSION_FILE=${CMAKE_BINARY_DIR}/sdk/scChatPdfConfigVersion.cmake"
+          "-DFONT_DIR=${SCPDF_FONT_RESOURCE_DIR_CMAKE}"
           -P "${PROJECT_SOURCE_DIR}/cmake/package_electron_sdk.cmake"
   COMMENT "打包 Electron SDK 到 ${SC_PDF_ELECTRON_SDK_DIR}")

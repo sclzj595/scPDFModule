@@ -19,12 +19,12 @@ constexpr qint64 kPdfPageCacheMaxBytes = 128LL * 1024 * 1024;
 
 // 内联Func
 inline double clampPdfRenderScale(double scale) {
-	if (scale <= 0.0)		return 1.0;
-    return std::min(std::max(scale, kPdfRenderMinScale), kPdfRenderMaxScale);
+	if (scale <= 0.0) return 1.0;
+	return std::min(std::max(scale, kPdfRenderMinScale), kPdfRenderMaxScale);
 }
 
 inline QSize clampPdfRenderSize(const QSizeF& pagePt, double scale, double dpr = 1.0) {
-    if (pagePt.width() <= 0.0 || pagePt.height() <= 0.0) return QSize();
+	if (pagePt.width() <= 0.0 || pagePt.height() <= 0.0) return QSize();
 
 	scale = clampPdfRenderScale(scale);
 	dpr = (dpr > 0.0) ? dpr : 1.0;

@@ -2,15 +2,15 @@
 # 引擎、日志、预览控件、HTML 导出都收在这里；DLL 和独立 viewer 共用
 set(SCPDF_CORE_SOURCES
   ui/PdfPreviewWidget.cpp
-  ui/edit/PdfEditOverlay.cpp          # M6：编辑工具 overlay（占位，待实现）
-  ui/edit/PdfEditToolController.cpp   # M6：工具状态机（占位，待实现）
+  ui/edit/PdfEditOverlay.cpp          # M6：编辑工具 overlay（手势/内联文本/表单点击/脱敏选框）
+  ui/edit/PdfEditToolController.cpp   # M6：工具状态机与 PdfEditOverlayBackend 抽象
   export/Html2PdfExporter.cpp
 )
 
 set(SCPDF_CORE_HEADERS
   ui/PdfPreviewWidget.h
-  ui/edit/PdfEditOverlay.h            # M6 占位头
-  ui/edit/PdfEditToolController.h     # M6 占位头
+  ui/edit/PdfEditOverlay.h            # M6 overlay 头
+  ui/edit/PdfEditToolController.h     # M6 工具控制器/后端抽象头
   export/Html2PdfExporter.h
   PrivateExport.h
 )
@@ -36,6 +36,10 @@ target_include_directories(scpdf_core
 # 版本号进日志启动横幅；引擎开关供 DLL / exe 继承
 target_compile_definitions(scpdf_core PUBLIC
   SC_PDF_VERSION="${PROJECT_VERSION}"
+)
+# M5：源码树内的内置字体回退目录（部署后优先用 <exe>/resources/fonts）
+target_compile_definitions(scpdf_core PRIVATE
+  SCPDF_FONT_SOURCE_DIR="${SCPDF_FONT_RESOURCE_DIR_CMAKE}"
 )
 if(_poppler_ok)
   target_compile_definitions(scpdf_core PUBLIC SCPDF_HAS_POPPLER=1)
@@ -145,6 +149,7 @@ if(SC_PDF_BUILD_DLL)
               "-DQT_BIN_DIR=${SCPDF_QT_BIN_DIR}"
               "-DCONFIG_FILE=${CMAKE_BINARY_DIR}/sdk/scChatPdfConfig.cmake"
               "-DCONFIG_VERSION_FILE=${CMAKE_BINARY_DIR}/sdk/scChatPdfConfigVersion.cmake"
+              "-DFONT_DIR=${SCPDF_FONT_RESOURCE_DIR_CMAKE}"
               -P "${PROJECT_SOURCE_DIR}/cmake/package_sdk.cmake"
       COMMENT "打包 scChatPdf SDK（${SC_PDF_QT_SUFFIX}-${SC_PDF_TOOLCHAIN_SUFFIX}）到 ${SC_PDF_SDK_DIR}")
   endif()

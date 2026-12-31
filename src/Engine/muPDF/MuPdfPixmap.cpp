@@ -74,10 +74,10 @@ bool MuPdfPixmap::blitTo(QImage &dst, int dstTop, QString *why) const
 				d[x * 4 + 1] = s[x * 3 + 1];
 				d[x * 4 + 2] = s[x * 3 + 2];
 				d[x * 4 + 3] = 0xFF;
-			} 
+			}
 		} else {
 			setWhy(why, QStringLiteral("不支持的 pixmap 分量数：%1").arg(n));
-            return false;
+			return false;
 		}
 	}
 	return true;

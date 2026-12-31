@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <title>scPdf Vue3 最小示例（M3 原型）</title>
+  <title>scPdf Vue3 示例（M6 表单/overlay 参考）</title>
   <style>
     html, body { height: 100%; margin: 0; font-family: "Microsoft YaHei", system-ui, sans-serif; background: #2b2d31; color: #e8e8e8; }
     #app { display: flex; flex-direction: column; height: 100%; }
@@ -11,7 +11,9 @@
     button:disabled { opacity: .45; cursor: default; }
     .status { margin-left: auto; font-size: 13px; color: #b9c0cc; }
     .stage { flex: 1; overflow: auto; display: flex; justify-content: center; align-items: flex-start; padding: 18px; }
-    canvas { background: #fff; box-shadow: 0 4px 18px rgba(0,0,0,.45); max-width: 100%; height: auto; }
+    .page-wrap { position: relative; display: inline-block; max-width: 100%; line-height: 0; }
+    .page-wrap canvas { display: block; background: #fff; box-shadow: 0 4px 18px rgba(0,0,0,.45); max-width: 100%; height: auto; }
+    .page-wrap canvas.overlay { position: absolute; left: 0; top: 0; width: 100%; height: 100%; box-shadow: none; background: transparent; }
   </style>
 </head>
 <body>
@@ -26,11 +28,18 @@
       <button @click="insertBlank" :disabled="!editable || busy">当前页后插空白页</button>
       <button @click="undo" :disabled="!editable || busy || !canUndo">撤销</button>
       <button @click="redo" :disabled="!editable || busy || !canRedo">重做</button>
+      <button @click="toggleFields" :disabled="!editable || busy || !pageCount">{{ showFields ? '隐藏表单字段' : '显示表单字段' }}</button>
+      <button @click="toggleRedact" :disabled="!pageCount">{{ redactMode ? '退出脱敏框选' : '框选脱敏区域' }}</button>
+      <button @click="flattenForm" :disabled="!editable || busy">展平表单</button>
       <button @click="saveAs" :disabled="!editable || busy">另存为…</button>
       <span class="status">{{ status }}</span>
     </div>
     <div class="stage">
-      <canvas ref="canvas" v-show="pageCount > 0"></canvas>
+      <div class="page-wrap" v-show="pageCount > 0">
+        <canvas ref="canvas"></canvas>
+        <canvas ref="overlay" class="overlay"
+                @mousedown="onOverlayDown" @mousemove="onOverlayMove" @mouseup="onOverlayUp"></canvas>
+      </div>
     </div>
   </div>
   <script src="../node_modules/vue/dist/vue.global.js"></script>

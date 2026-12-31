@@ -73,6 +73,9 @@ set(SC_PDF_MINGW_RUNTIME_DIR "" CACHE PATH "MSVC 预设用：MinGW 的 libgcc/li
 option(SC_PDF_STRICT_CONFORMANCE "MSVC 加 /permissive-（关闭私有扩展）" OFF)
 option(SC_PDF_LTO "Release 启用 LTO" OFF)
 
+set(SC_PDF_FONT_RESOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/resources/fonts" CACHE PATH "内置 OFL 中文字体目录（SCPDFSansSC/SerifSC，随 DLL 部署到 resources/fonts）")
+file(TO_CMAKE_PATH "${SC_PDF_FONT_RESOURCE_DIR}" SCPDF_FONT_RESOURCE_DIR_CMAKE)
+
 option(SC_PDF_BUILD_DLL    "构建 C API 动态库 scChatPdf" ON)
 option(SC_PDF_BUILD_VIEWER "构建独立预览器 scChatPdfViewer（需 app/ 代码就绪）" ON)
 option(SC_PDF_DEPLOY_QT    "对 scChatPdfViewer 执行 windeployqt" OFF)
@@ -145,6 +148,20 @@ endif()
 # spdlog 的异步线程池用 std::thread；Linux/MinGW 需要 -pthread
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
+
+
+# ------------------------------------------------------------------ 内置中文字体资源（M5）
+if(SC_PDF_ENABLE_EDIT)
+  if(EXISTS "${SCPDF_FONT_RESOURCE_DIR_CMAKE}/SCPDFSansSC-Regular.ttf" AND
+     EXISTS "${SCPDF_FONT_RESOURCE_DIR_CMAKE}/SCPDFSerifSC-Regular.ttf")
+    message(STATUS "内置 OFL 中文字体: ${SCPDF_FONT_RESOURCE_DIR_CMAKE}")
+  else()
+    message(FATAL_ERROR
+      "M5 内置中文字体缺失：${SCPDF_FONT_RESOURCE_DIR_CMAKE}\n"
+      "  需要 SCPDFSansSC-Regular.ttf / SCPDFSerifSC-Regular.ttf（OFL，见 resources/fonts/OFL.txt）；"
+      "可用 -DSC_PDF_FONT_RESOURCE_DIR=<目录> 指定。")
+  endif()
+endif()
 
 
 # ------------------------------------------------------------------ 公共编译选项
@@ -353,6 +370,18 @@ function(scpdf_register_deploy target)
       else()
         message(WARNING "SC_PDF_WKHTMLTOPDF 指向的文件不存在：${SC_PDF_WKHTMLTOPDF}")
       endif()
+    endif()
+
+    if(EXISTS "${SCPDF_FONT_RESOURCE_DIR_CMAKE}/SCPDFSansSC-Regular.ttf")
+      foreach(_dst IN LISTS _deploy_dests)
+        add_custom_command(TARGET ${target} POST_BUILD
+          COMMAND ${CMAKE_COMMAND} -E make_directory "${_dst}/resources/fonts"
+          COMMAND ${CMAKE_COMMAND} -E copy_directory
+                  "${SCPDF_FONT_RESOURCE_DIR_CMAKE}" "${_dst}/resources/fonts"
+          COMMENT "同步内置 OFL 中文字体到 ${_dst}/resources/fonts")
+      endforeach()
+    else()
+      message(WARNING "内置中文字体目录不存在，M5 文本框/水印运行时会缺字体：${SCPDF_FONT_RESOURCE_DIR_CMAKE}")
     endif()
 
     if(WIN32)
