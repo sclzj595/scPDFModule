@@ -152,12 +152,12 @@ find_package(Threads REQUIRED)
 
 # ------------------------------------------------------------------ 内置中文字体资源（M5）
 if(SC_PDF_ENABLE_EDIT)
-  if(EXISTS "${SC_PDF_FONT_RESOURCE_DIR_CMAKE}/SCPDFSansSC-Regular.ttf" AND
-     EXISTS "${SC_PDF_FONT_RESOURCE_DIR_CMAKE}/SCPDFSerifSC-Regular.ttf")
-    message(STATUS "内置 OFL 中文字体: ${SC_PDF_FONT_RESOURCE_DIR_CMAKE}")
+  if(EXISTS "${SCPDF_FONT_RESOURCE_DIR_CMAKE}/SCPDFSansSC-Regular.ttf" AND
+     EXISTS "${SCPDF_FONT_RESOURCE_DIR_CMAKE}/SCPDFSerifSC-Regular.ttf")
+    message(STATUS "内置 OFL 中文字体: ${SCPDF_FONT_RESOURCE_DIR_CMAKE}")
   else()
     message(FATAL_ERROR
-      "M5 内置中文字体缺失：${SC_PDF_FONT_RESOURCE_DIR_CMAKE}\n"
+      "M5 内置中文字体缺失：${SCPDF_FONT_RESOURCE_DIR_CMAKE}\n"
       "  需要 SCPDFSansSC-Regular.ttf / SCPDFSerifSC-Regular.ttf（OFL，见 resources/fonts/OFL.txt）；"
       "可用 -DSC_PDF_FONT_RESOURCE_DIR=<目录> 指定。")
   endif()
@@ -372,16 +372,16 @@ function(scpdf_register_deploy target)
       endif()
     endif()
 
-    if(EXISTS "${SC_PDF_FONT_RESOURCE_DIR_CMAKE}/SCPDFSansSC-Regular.ttf")
+    if(EXISTS "${SCPDF_FONT_RESOURCE_DIR_CMAKE}/SCPDFSansSC-Regular.ttf")
       foreach(_dst IN LISTS _deploy_dests)
         add_custom_command(TARGET ${target} POST_BUILD
           COMMAND ${CMAKE_COMMAND} -E make_directory "${_dst}/resources/fonts"
           COMMAND ${CMAKE_COMMAND} -E copy_directory
-                  "${SC_PDF_FONT_RESOURCE_DIR_CMAKE}" "${_dst}/resources/fonts"
+                  "${SCPDF_FONT_RESOURCE_DIR_CMAKE}" "${_dst}/resources/fonts"
           COMMENT "同步内置 OFL 中文字体到 ${_dst}/resources/fonts")
       endforeach()
     else()
-      message(WARNING "内置中文字体目录不存在，M5 文本框/水印运行时会缺字体：${SC_PDF_FONT_RESOURCE_DIR_CMAKE}")
+      message(WARNING "内置中文字体目录不存在，M5 文本框/水印运行时会缺字体：${SCPDF_FONT_RESOURCE_DIR_CMAKE}")
     endif()
 
     if(WIN32)

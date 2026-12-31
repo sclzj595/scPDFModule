@@ -1,4 +1,5 @@
 #include "PdfEditOverlayOps.h"
+#include "PdfEditGeometry.h"
 
 #include <mupdf/fitz.h>
 #include <mupdf/pdf.h>
@@ -125,7 +126,7 @@ struct PageAccess {
 	pdf_obj *fonts = nullptr;
 	pdf_obj *xobjects = nullptr;
 	pdf_obj *extg = nullptr;
-	fz_rect displayRect = fz_empty_rect;
+	fz_rect displayRect = geom::emptyRect();
 	Mat top;
 };
 
@@ -181,7 +182,7 @@ bool openPage(fz_context *ctx, pdf_document *doc, int page, PageAccess &pa, std:
 				failed = 2;
 			} else {
 				pa.displayRect = fz_bound_page(ctx, reinterpret_cast<fz_page *>(pg));
-				fz_matrix ctm = fz_identity;
+				fz_matrix ctm = geom::identityMatrix();
 				pdf_page_transform(ctx, pg, nullptr, &ctm);
 				pa.top = matFromFz(fz_invert_matrix(ctm));
 				if (!cloneResourcesToPage(ctx, doc, pg, pa.pageObj, &pa.resources, msg)) {
@@ -542,11 +543,11 @@ bool prepareDrawFont(fz_context *ctx, pdf_document *doc, int page, PageAccess &p
 				if (!isSpaceCp(cp)) {
 					const int cid = it->second;
 					int gid = 0;
-					fz_rect gb = fz_empty_rect;
+					fz_rect gb = geom::emptyRect();
 					int bfail = 0;
 					fz_try(ctx) {
 						gid = pdf_font_cid_to_gid(ctx, df.fd, cid);
-						if (gid != 0) gb = fz_bound_glyph(ctx, df.fd->font, gid, fz_identity);
+						if (gid != 0) gb = fz_bound_glyph(ctx, df.fd->font, gid, geom::identityMatrix());
 					}
 					fz_catch(ctx) {
 						bfail = 1;
@@ -1063,7 +1064,7 @@ bool overlaySetFreeTextAppearance(fz_context *ctx, pdf_document *doc, int page,
 		fontDict = nullptr;
 		const fz_rect bbox = fz_make_rect(static_cast<float>(x0), static_cast<float>(y0),
 										  static_cast<float>(x1), static_cast<float>(y1));
-		pdf_set_annot_appearance(ctx, annot, "N", nullptr, fz_identity, bbox, res, buf);
+		pdf_set_annot_appearance(ctx, annot, "N", nullptr, geom::identityMatrix(), bbox, res, buf);
 		// /DA 也指向页面已注册的字体资源，外部编辑器重新生成外观时不会退回未嵌入的 ChinaS/Helv
 		std::string da = "/" + df.resName + " " + fmtNum(fontSize) + " Tf " +
 						 fmtNum(cr) + " " + fmtNum(cg) + " " + fmtNum(cb) + " rg";

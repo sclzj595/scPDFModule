@@ -1,4 +1,5 @@
 #include "PdfEditRenderOps.h"
+#include "PdfEditGeometry.h"
 
 #include <mupdf/fitz.h>
 #include <mupdf/pdf.h>
@@ -90,9 +91,9 @@ bool pdfEditRenderPageRGBA(fz_context *ctx, pdf_document *doc, int page,
 				fz_set_aa_level(ctx, (flags & 2) ? 8 : 0);
 				dev = fz_new_draw_device(ctx, ctm, pix);
 				if (flags & 1) {
-					fz_run_page(ctx, reinterpret_cast<fz_page *>(pg), dev, fz_identity, nullptr);
+					fz_run_page(ctx, reinterpret_cast<fz_page *>(pg), dev, geom::identityMatrix(), nullptr);
 				} else {
-					fz_run_page_contents(ctx, reinterpret_cast<fz_page *>(pg), dev, fz_identity, nullptr);
+					fz_run_page_contents(ctx, reinterpret_cast<fz_page *>(pg), dev, geom::identityMatrix(), nullptr);
 				}
 				fz_close_device(ctx, dev);
 			}

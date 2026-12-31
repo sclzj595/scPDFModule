@@ -168,7 +168,7 @@ def bind(dll):
     fn("PdfEdit_BindPreview", ctypes.c_int, [H, H])
     fn("PdfEdit_SetAutoPreviewRefresh", ctypes.c_int, [H, ctypes.c_int])
     fn("PdfEdit_RefreshPreview", ctypes.c_int, [H])
-    fn("PdfEdit_SetTool", ctypes.c_int, [H, ctypes.c_int, ctypes.POINTER(AnnotStyle)])
+    fn("PdfEdit_SetTool", ctypes.c_int, [H, ctypes.c_int, ctypes.c_void_p])
     fn("PdfEdit_GetTool", ctypes.c_int, [H])
     fn("PdfEdit_SetChangedCallback", ctypes.c_int, [H, ctypes.c_void_p, ctypes.c_void_p])
     fn("PdfEdit_SetProgressCallback", ctypes.c_int, [H, ctypes.c_void_p, ctypes.c_void_p])

@@ -289,10 +289,8 @@ bool PdfEditSession::addFreeText(int page, PdfEditRect rect, const QString &text
 			// 先用 MuPDF 临时生成基础注解属性（随后由自包含 /AP 覆盖，不再依赖未嵌入的 ChinaS）
 			pdf_set_annot_default_appearance(c, annot, "Helv", st.fontSize, 3, rgb);
 			pdf_set_annot_quadding(c, annot, st.alignment);
-			if (st.hasInterior) {
-				float ic[3] = {st.interior[0], st.interior[1], st.interior[2]};
-				pdf_set_annot_interior_color(c, annot, 3, ic);
-			}
+			// FreeText 不支持 /IC（MuPDF 会报 "FreeText annotations have no IC property"），
+			// 背景填充由下面自包含的 /AP 外观流绘制，这里不再写 interior color。
 			// 边框宽度放在 set_rect 之后：MuPDF 改边框会按差值微调 Rect/RD
 			pdf_set_annot_border_width(c, annot, st.strokeWidth);
 			if (st.dash && st.strokeWidth > 0.0f) {

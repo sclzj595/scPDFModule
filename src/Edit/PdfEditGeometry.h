@@ -21,6 +21,22 @@
 namespace scpdf {
 namespace geom {
 
+// MSVC 宿主直接引用 MinGW libmupdf.dll 导出的 FZ_DATA 常量（fz_identity/fz_empty_rect 等）
+// 会读到垃圾浮点（见 MuPdfDocument.cpp 的 kUnitMatrix 说明），统一改用本地构造的等价常量。
+inline fz_matrix identityMatrix()
+{
+	fz_matrix m;
+	m.a = 1.0f;
+	m.b = 0.0f;
+	m.c = 0.0f;
+	m.d = 1.0f;
+	m.e = 0.0f;
+	m.f = 0.0f;
+	return m;
+}
+
+inline fz_rect emptyRect() { return fz_make_rect(0.0f, 0.0f, 0.0f, 0.0f); }
+
 inline bool finite(double v) { return std::isfinite(v); }
 
 inline bool pointValid(const PdfEditPoint &p)

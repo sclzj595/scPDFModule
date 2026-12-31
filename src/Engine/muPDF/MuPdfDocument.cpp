@@ -21,8 +21,35 @@ namespace scpdf {
 namespace {
 
 constexpr int kMaxRenderSide = 8192;	// 交互预览上限  超了说明调用方没做 clamp
-constexpr int kMaxHitsPerPage = 128;
 constexpr int kMaxHitsTotal = 4096;
+
+struct SearchHitSink {
+	QVector<PdfSearchHit> *hits = nullptr;
+	int page = 0;
+};
+
+int searchHitCallback(fz_context *ctx, void *opaque, int numQuads, fz_quad *quads, int chapter, int page)
+{
+	(void)ctx;
+	(void)chapter;
+	(void)page;
+	auto *sink = static_cast<SearchHitSink *>(opaque);
+	if (!sink || !sink->hits || !quads) return 1;
+	for (int i = 0; i < numQuads; ++i) {
+		if (sink->hits->size() >= kMaxHitsTotal) return 1;
+		const fz_quad &q = quads[i];
+		const float x0 = std::min(std::min(q.ul.x, q.ur.x), std::min(q.ll.x, q.lr.x));
+		const float y0 = std::min(std::min(q.ul.y, q.ur.y), std::min(q.ll.y, q.lr.y));
+		const float x1 = std::max(std::max(q.ul.x, q.ur.x), std::max(q.ll.x, q.lr.x));
+		const float y1 = std::max(std::max(q.ul.y, q.ur.y), std::max(q.ll.y, q.lr.y));
+
+		PdfSearchHit hit;
+		hit.page = sink->page;
+		hit.rectsPt.append(QRectF(QPointF(x0, y0), QPointF(x1, y1)));
+		sink->hits->append(hit);
+	}
+	return sink->hits->size() >= kMaxHitsTotal ? 1 : 0;
+}
 
 QString lookupMeta(fz_context *ctx, fz_document *doc, const char* key)
 {
@@ -524,14 +551,10 @@ bool MuPdfDocument::search(const QString &query, bool caseSensitive, QVector<Pdf
 	err = PdfError{};
 	const auto needle = query.toUtf8();
 	if (needle.isEmpty())	return true;
-	if (caseSensitive) {
-		err = muPdfError(PdfErrorCode::Unsupported, QStringLiteral("MuPDF不支持大小写敏感搜索"));
-		return false;
-	}
 
+	// 与 PdfEdit_FindText 一致：走 fz_match_page_cb，支持大小写敏感（FZ_SEARCH_EXACT）
+	const fz_search_options opt = caseSensitive ? FZ_SEARCH_EXACT : FZ_SEARCH_IGNORE_CASE;
 	fz_context *ctx = d->ctx.get();
-	std::vector<fz_quad> quads(kMaxHitsPerPage);
-	std::vector<int> marks(kMaxHitsPerPage);
 
 	for (int pageIndex = 0; pageIndex < pageCount(); ++pageIndex) {
 		if (d->cancel.load(std::memory_order_acquire)) {
@@ -541,36 +564,24 @@ bool MuPdfDocument::search(const QString &query, bool caseSensitive, QVector<Pdf
 		MuPdfPage page = d->loadPage(pageIndex, err);
 		if (!page.valid()) return false;
 
-		int found = 0;
+		SearchHitSink sink;
+		sink.hits = &hits;
+		sink.page = pageIndex;
 		int failed = 0;
 		fz_try(ctx) {
-			found = fz_search_page(ctx, page.get(), needle.constData(), marks.data(), quads.data(), kMaxHitsPerPage);
+			fz_match_page_cb(ctx, page.get(), needle.constData(), searchHitCallback, &sink, opt);
 		} fz_catch(ctx) {
 			failed = 1;
 			err = caughtMuPdfError(ctx, PdfErrorCode::RenderFailed, "search");
 		}
 		if (failed) return false;
 
-		for (int i = 0; i < found; ++i) {
-			const fz_quad &q = quads[static_cast<std::size_t>(i)];
-			const float x0 = std::min(std::min(q.ul.x, q.ur.x), std::min(q.ll.x, q.lr.x));
-			const float y0 = std::min(std::min(q.ul.y, q.ur.y), std::min(q.ll.y, q.lr.y));
-			const float x1 = std::max(std::max(q.ul.x, q.ur.x), std::max(q.ll.x, q.lr.x));
-			const float y1 = std::max(std::max(q.ul.y, q.ur.y), std::max(q.ll.y, q.lr.y));
-
-			PdfSearchHit hit;
-			hit.page = pageIndex;
-			hit.rectsPt.append(QRectF(QPointF(x0, y0), QPointF(x1, y1)));
-			hits.append(hit);
-
-			if (hits.size() >= kMaxHitsTotal) return true;	// 剩下的给UI翻页之后  再去查
-		}
+		if (hits.size() >= kMaxHitsTotal) return true;	// 剩下的给UI翻页之后  再去查
 	}
 	return true;
 }
 
-bool MuPdfDocument::textLineQuadsInRects(int page, const QVector<QRectF> &rects,
-										 QVector<PdfTextQuad> &out, PdfError &err)
+bool MuPdfDocument::textLineQuadsInRects(int page, const QVector<QRectF> &rects, QVector<PdfTextQuad> &out, PdfError &err)
 {
 #ifdef QT_DEBUG
 	Q_ASSERT(d->ownerThread == QThread::currentThread());
@@ -593,8 +604,7 @@ bool MuPdfDocument::textLineQuadsInRects(int page, const QVector<QRectF> &rects,
 							 QStringLiteral("矩形非法（宽高必须大于 0）"));
 			return false;
 		}
-		selectors.push_back(fz_make_rect(static_cast<float>(r.left()), static_cast<float>(r.top()),
-										 static_cast<float>(r.right()), static_cast<float>(r.bottom())));
+		selectors.push_back(fz_make_rect(static_cast<float>(r.left()), static_cast<float>(r.top()), static_cast<float>(r.right()), static_cast<float>(r.bottom())));
 	}
 
 	MuPdfPage p = d->loadPage(page, err);
@@ -680,4 +690,4 @@ bool MuPdfDocument::isCancelRequested() const
 	return d->cancel.load(std::memory_order_acquire);
 }
 
-}
+} // namespace scpdf

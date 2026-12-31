@@ -23,10 +23,10 @@ $env:SCPDF_BIN_DIR = "F:\CODE\C++_code\PdfModule\build\qt65-msvc\bin"
 python tests\smoke_v3_m2.py
 ```
 
-### 门禁记录（2026-12-30）
+### 门禁记录
 
-- `qt65-mingw`：`cmake --build --preset qt65-mingw-build --clean-first` 通过；冒烟 **162 passed, 0 failed**
-- `qt65-msvc`：`cmake --build --preset qt65-msvc-build --clean-first` 通过；冒烟 **162 passed, 0 failed**
+- 2026-12-30：`qt65-mingw` / `qt65-msvc` 清理重建后均 **162 passed, 0 failed**
+- 2027-01-01（M4~M6 收口）：`qt65-mingw` / `qt515-mingw` / `qt65-msvc` / `qt515-msvc` 四预设清理重建后均 **172 passed, 0 failed**
 
 ---
 
@@ -58,8 +58,9 @@ $env:SCPDF_BIN_DIR = "F:\CODE\C++_code\PdfModule\build\qt65-msvc\bin"
 python tests\smoke_v3_m4.py
 ```
 
-### 门禁记录（待补）
+### 门禁记录
 
+- 2027-01-01（Windows 四预设清理重建后实跑）：`qt65-mingw` / `qt515-mingw` / `qt65-msvc` / `qt515-msvc` 均 **149 passed, 0 failed**。本轮同步修复：CMake 字体路径变量名拼写不一致（`SC_PDF_FONT_RESOURCE_DIR_CMAKE` → `SCPDF_FONT_RESOURCE_DIR_CMAKE`）、`AddFreeText` 对 MuPDF FreeText 注解写 `/IC` 抛异常（改由自包含 `/AP` 绘制背景）、MSVC 下 `windows.h` 的 `max` 宏与 `std::max` 冲突、编辑内核直接引用 MinGW `libmupdf.dll` 导出的 `fz_identity`/`fz_empty_rect` 常量在 `qt515-msvc` 读到垃圾值（渲染全白、缺字统计失真，统一改用 `geom::identityMatrix()/emptyRect()` 本地常量）、`MuPdfDocument::search` 改走 `fz_match_page_cb` 支持大小写敏感（修复 `PdfView_FindText` 旋转页大小写搜索 0 命中）；修正 smoke 脚本自身 2 处问题（定向 quad 比对类型错误、标注总数期望由 9 修正为 7）。
 - 2026-12-31 M4～M6 复审修复（云端 Linux 纯 MuPDF 回归，无 Qt/MSVC 构建）：修复 KEEP 加密保存与回滚状态机（`m_sourceEncrypted` 区分基线与工作副本，明文快照后 KEEP 返回 `PDF_EDIT_ERR_STATE`）、Save 写盘前 3/3 取消检查、预览换文档解绑（`setEditDetachHook`/`detachPreviewBinding`，打开新文档失败保留旧文档）、`pageImage` 8192px/64M 限幅与编辑渲染失败不回退/不缓存、`renderPage` 参数前置校验返回 `INVALID_ARG`、`insertPdf` count<0 与 CropBox NaN/Inf 校验、失败回滚统一 `rollbackFailedMutation`、`extractPages` 刷新注解 AP、下拉 export/display 双向映射与 overlay 初始项、嵌入字体 PARTIAL 统计/对象缓存/同名系统缓存解析优先级、`@resolved:` 令牌尾随垃圾拒绝、框选 textQuads 连续游程、FreeText 90° 步进旋转与 `/Rotate`、水印 `\n` 多行排版、`fz_catch` 内取异常消息等。
   验证结果：四个纯 MuPDF 源文件 `g++ -std=c++17 -Wall -Wextra -fsyntax-only` 0 警告 0 错误；纯 MuPDF 探针通过（嵌入字体 `@document`/`@name` PARTIAL 缺字统计与 `@resolved:1abc` 拒绝；下拉 `[[export, display]]` 传入 display/export 均写入对应 `/V` 且 `formFieldDisplayValue` 正确；FreeText `rotationDeg=0/90/180/270` 均成功且 `/Rotate` 与渲染结果互异；多行水印提取为两行）；`smoke_v3_m4/m5/m6.py` 已补回归断言并通过 `py_compile`（其中 m5 增补多行水印检索、m6 增补 RenderPage 8193px 超限返回 `INVALID_ARG`）。
   待 Windows 端完成：四预设清理重建、`tests/check_exports.py`、`smoke_v3_m2/v3_m4/v3_m5/v3_m6.py` 与 viewer GUI/Electron 联调。
@@ -96,8 +97,9 @@ $env:SCPDF_BIN_DIR = "F:\CODE\C++_code\PdfModule\build\qt65-msvc\bin"
 python tests\smoke_v3_m5.py
 ```
 
-### 门禁记录（待补）
+### 门禁记录
 
+- 2027-01-01（Windows 四预设清理重建后实跑）：`qt65-mingw` / `qt515-mingw` / `qt65-msvc` / `qt515-msvc` 均 **144 passed, 0 failed**（qt515-msvc 曾因编辑内核引用 `fz_identity`/`fz_empty_rect` 数据常量导致缺字统计误判为全覆盖，已统一改本地常量后复测通过）。
 - 2026-12-31 改动在云主机落地（无 Qt 开发包，未本地构建）；纯 MuPDF harness 覆盖 `@document` 本页/跨页/无字体页扫描、PARTIAL 缺字数、嵌入复用绘制、旋转页 FreeText/AddTextBox 渲染落位、Flatten flags/Widget 拒绝，36 项通过并用 PyMuPDF 1.28.2 独立复核保存产物；待 Windows 端四预设清理重建后运行 `smoke_v3_m5.py` 并补充通过数，同时跑 `check_exports.py` 确认新增 `PdfEdit_ResolveTextFont` 等符号均已导出（脚本动态解析头文件，无需硬编码数量）。
 
 ---
@@ -129,8 +131,9 @@ python tests\smoke_v3_m6.py
 python tests\smoke_v3_m6.py --bin build\qt65-msvc\bin
 ```
 
-### 门禁记录（待补）
+### 门禁记录
 
+- 2027-01-01（Windows 四预设清理重建后实跑）：`qt65-mingw` / `qt515-mingw` / `qt65-msvc` / `qt515-msvc` 均 **154 passed, 0 failed**（qt515-msvc 曾因 `fz_identity` 垃圾值导致 `PdfEdit_RenderPage` 全白，修复后复测通过；`PdfEdit_SetTool` 的 ctypes 绑定改为 `c_void_p` 以传入扩展 `AnnotStyleExt`）。
 - 2026-12-31 改动在云主机落地（无 Qt 开发包，未本地构建）；M6 复审修复：表单跨页同名字段不再合并跨页 bbox、`formFindFieldAt` 精确按 widget 命中并补 `formFieldOptions`、`RenderOps` 渲染后恢复 AA 级别、预览内容级编辑走脏页局部刷新（会话工作副本渲染器，结构变化才整篇明文重载）、回调内 `PdfEdit_Close` 延迟销毁防 UAF、overlay 文本选区保留并触发 `markSelectionChanged`、单选/下拉改选项框、`TEXTBOX` 透传 `AnnotStyle` 新增 `fontPath/bold`（旧 structSize 兼容）、Electron 表单枚举异常路径释放 fields。纯 MuPDF harness 26 项通过（表单枚举/选项/只读/非法值/跨页同名字段去重与精确命中/渲染 AA 恢复）；`smoke_v3_m6.py` 新增跨页字段、扩展样式、Changed/Progress 回调内 Close 用例并通过 py_compile；待 Windows 端四预设清理重建后运行 `smoke_v3_m6.py`、`check_exports.py` 及 GUI viewer/Vue3 示例联调。
 
 ---
@@ -187,3 +190,20 @@ node tests\smoke_electron_sdk.cjs --sdk dist\scpdf-sdk-electron-win-x64
 - **v2 导出/符号兼容**：v2 导出符号与 `v1.0.0` 基线头 24/24 一致；`include/scChatPdfApi.h` 未改动。
 - **v2 功能冒烟**：受同一 GUI 初始化限制，`PdfModule_Preview_Load/Render` 需真实 `QApplication` 的路径未自动执行；
   旧宿主桥接安全路径调用与四预设 DLL 构建/导出均通过，v2 头/实现未改。HTML 导出未测（环境无 `wkhtmltopdf`）。
+
+
+## M4~M6 全量回归记录（2027-01-01，分支 `feat/v3-m4-find-annot`）
+
+四预设按 `CMakePresets.json` 清理目录后重新 configure + build（`qt65-mingw` / `qt515-mingw` 各 43 目标；`qt65-msvc` / `qt515-msvc` 各 43 目标）。MSVC 环境经手动注入 VS2019 14.29.30133 与 Windows SDK 10.0.19041.0 的 `INCLUDE`/`LIB`/`PATH`（沙箱禁止 `vcvars64.bat` 调用的 `reg.exe`，等价环境变量由 CMake 配置验证通过）。
+
+| 预设 | 全新构建 | SDK 产物 | smoke_v3_m2.py | smoke_v3_m4.py | smoke_v3_m5.py | smoke_v3_m6.py | check_exports.py |
+|---|---|---|---|---|---|---|---|
+| `qt65-mingw` | 通过 | `dist/scChatPdf-sdk-qt65-mingw` | 172/172 | 149/149 | 144/144 | 154/154 | 99 导出，v2 基线 24/24、声明 24+75 全在 |
+| `qt515-mingw` | 通过 | `dist/scChatPdf-sdk-qt515-mingw` | 172/172 | 149/149 | 144/144 | 154/154 | 99 导出，v2 基线 24/24、声明 24+75 全在 |
+| `qt65-msvc` | 通过（另加 `-DSC_PDF_BUILD_ELECTRON_ADDON=ON` 编出 `scpdf_addon.node`） | `dist/scChatPdf-sdk-qt65-msvc`、`dist/scpdf-sdk-electron-win-x64` | 172/172 | 149/149 | 144/144 | 154/154 | 99 导出，v2 基线 24/24、声明 24+75 全在 |
+| `qt515-msvc` | 通过 | `dist/scChatPdf-sdk-qt515-msvc` | 172/172 | 149/149 | 144/144 | 154/154 | 99 导出，v2 基线 24/24、声明 24+75 全在 |
+
+- **Electron SDK**：`qt65-msvc` 开启 `SC_PDF_BUILD_ELECTRON_ADDON=ON` 编译链接通过，`node tests/smoke_electron_sdk.cjs` **40 passed, 0 failed**（Electron 壳与 Vue3 示例仍无自动化 GUI 回归）。
+- **v2 符号兼容**：四预设导出符号总数 99；`scChatPdfApi.h` v2 基线 24/24 无缺失，`scChatPdfEditApi.h` 声明 75 个全导出。
+- **尚未自动化**：viewer GUI 与 Vue3/Electron 真实窗口联调需桌面环境人工目视；Electron N-API 目前仅新增 M6 的 `editRenderPage/editListFormFields/editSetFormFieldValue/editFlattenForm`，M4 查找/标注与 M5 内容/字体接口未暴露。
+- **M7 暂缓**：`RedactRects/Quads/SearchText`、`ReplaceText`、`Optimize`、v3.0 冻结按用户决定暂缓，`PdfEdit_SetPasswords` 仍为 `UNSUPPORTED` 桩。

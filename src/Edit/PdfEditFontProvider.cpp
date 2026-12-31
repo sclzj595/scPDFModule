@@ -1,4 +1,5 @@
 #include "PdfEditFontProvider.h"
+#include "PdfEditGeometry.h"
 
 #include <mupdf/fitz.h>
 #include <mupdf/pdf.h>
@@ -729,10 +730,10 @@ EmbeddedInfo inspectEmbeddedFont(fz_context *ctx, pdf_document *doc, pdf_obj *fo
 					// 只查 gid!=0 不够，非空白字符还要看 glyph 外框是否为空。
 					const bool isSpace = (u == 0x20 || u == 0xA0 || u == 0x3000 || u == 0x09);
 					if (!isSpace) {
-						fz_rect gb = fz_empty_rect;
+						fz_rect gb = geom::emptyRect();
 						int boundFailed = 0;
 						fz_try(ctx) {
-							gb = fz_bound_glyph(ctx, fd->font, gid, fz_identity);
+							gb = fz_bound_glyph(ctx, fd->font, gid, geom::identityMatrix());
 						}
 						fz_catch(ctx) {
 							boundFailed = 1;
@@ -812,8 +813,9 @@ std::vector<PageFontRec> pageFonts(fz_context *ctx, pdf_document *doc, int page)
 
 double rectDistance(const fz_rect &a, const fz_rect &b)
 {
-	const double dx = std::max(0.0, std::max(static_cast<double>(a.x0) - b.x1, static_cast<double>(b.x0) - a.x1));
-	const double dy = std::max(0.0, std::max(static_cast<double>(a.y0) - b.y1, static_cast<double>(b.y0) - a.y1));
+	// 注意：MSVC 下 windows.h 的 max/min 宏会把 std::max 也展开，用带括号的函数名规避
+	const double dx = (std::max)(0.0, (std::max)(static_cast<double>(a.x0) - b.x1, static_cast<double>(b.x0) - a.x1));
+	const double dy = (std::max)(0.0, (std::max)(static_cast<double>(a.y0) - b.y1, static_cast<double>(b.y0) - a.y1));
 	return std::sqrt(dx * dx + dy * dy);
 }
 

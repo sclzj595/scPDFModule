@@ -522,8 +522,7 @@ def test_text_quads(api, pdf_path):
         check(0 <= vx0 and vx1 <= 540 and 0 <= vy0 and vy1 <= 360,
               f"View rotated quad in 540x360: {vfquads[0]}")
         same = all(abs(a[0] - b[0]) < 0.01 and abs(a[1] - b[1]) < 0.01
-                   for qa, qb in zip(vfquads[0], fquads[0])
-                   for a, b in zip(qa, qb))
+                   for a, b in zip(vfquads[0], fquads[0]))
         check(same, f"View/Edit rotated oriented quads match: view={vfquads[0]} edit={fquads[0]}")
 
     # PdfView_FindText 旋转页不能二次旋转（坐标不应越出页面显示范围）
@@ -637,7 +636,7 @@ def test_annot_kinds(api, pdf_path):
     rc, p1 = list_annots(api, h, 1)
     rc, p2 = list_annots(api, h, 2)
     expect_eq(len(all_items), len(p0) + len(p1) + len(p2), "ListAnnotations all pages = sum")
-    expect_eq(len(p0), 9, "page0 annot total (note+freetext+ink+4 shapes)")
+    expect_eq(len(p0), 7, "page0 annot total (note+freetext+ink+4 shapes)")
 
     # 删除最后一个 + Undo/Redo
     n_before = len(p0)

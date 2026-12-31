@@ -328,7 +328,7 @@ type=auto
 - 内置 Logger 已编入库，但预览/导出主路径尚未埋点。
 - HTML 导出依赖外部 `wkhtmltopdf`，不随仓库分发，需自行下载放置。
 - HTML 导出存在两处已知问题（v2 冻结暂不改动，v3 一并修复）：① `QProcess::waitForFinished(3000)` 固定 3s 超时，未考虑 `jsDelayMs`（ECharts 等场景配大延迟必超时）；② 超时/失败路径未 kill 子进程，可能残留 wkhtmltopdf 进程。
-- v3 Phase 1 的已知占位：`PdfEdit_RenderPage` 仍为桩（M6 落地直接渲染内存工作副本；Electron SDK 暂用 `ExportBuffer → OpenViewFromMemory → RenderPage` 模拟）；`PdfEdit_SetPasswords` 为 `UNSUPPORTED` 桩；`PdfEdit_SetHistoryLimit` 的 `maxSnapshotBytes` 尚未启用。
+- v3 进度：M4 查找/标注、M5 水印/图片签名/文本框/中文字体、M6 表单/预览联动/编辑工具模式已落地并通过 Windows 四预设门禁（`smoke_v3_m2/m4/m5/m6` 172/149/144/154 项、`check_exports.py` 99 导出、Electron 冒烟 40/40，详见 `tests/README.md`）；M7（脱敏/改字/优化/v3.0 冻结）已暂缓。已知占位：`REDACT_RECT` 只输出选区不脱敏；`PdfEdit_SetPasswords` 为 `UNSUPPORTED` 桩；`PdfEdit_SetHistoryLimit` 的 `maxSnapshotBytes` 尚未启用。
 - Electron SDK 为 M3 原型：插件同步调用（JS 方法为 Promise 形态但底层同步，须放 `utilityProcess`）；Vue3 示例未做真实 Electron 自动化回归；N-API 异步化/取消/进度与完整 TS 文档归入 M7。
 - 第三方依赖（MuPDF/Poppler 预编译前缀）不随仓库提交，需按 `3rdparty/README.md` 获取或自编。
 
