@@ -30,9 +30,7 @@ QString Html2PdfExporter::findWkBinary()
 	QString binName = "wkhtmltopdf";
 #endif
 	QString curPath = QCoreApplication::applicationDirPath() + "/" + binName;
-	if (QFile::exists(curPath)) {
-		return curPath;
-	}
+	if (QFile::exists(curPath)) return curPath;
 	return binName;	// 系统path
 }
 
@@ -56,14 +54,14 @@ bool Html2PdfExporter::exportHtmlToPdf(const QString &html, const QString &outPa
 	QString wkBin = findWkBinary();
 	QStringList args;
 	args << "--page-size" << QString("%1mmx%2mm").arg(conf.pageSizeW).arg(conf.pageSizeH);
-    args << "--margin-top" << QString::number(conf.marginTopMm);
-    args << "--margin-bottom" << QString::number(conf.marginBottomMm);
-    args << "--margin-left" << QString::number(conf.marginLeftMm);
-    args << "--margin-right" << QString::number(conf.marginRightMm);
-    if(conf.landscape) args << "--orientation" << "Landscape";
-    args << "--javascript-delay" << QString::number(conf.jsDelayMs);
-    args << m_tempHtml->fileName();
-    args << outPath;
+	args << "--margin-top" << QString::number(conf.marginTopMm);
+	args << "--margin-bottom" << QString::number(conf.marginBottomMm);
+	args << "--margin-left" << QString::number(conf.marginLeftMm);
+	args << "--margin-right" << QString::number(conf.marginRightMm);
+	if(conf.landscape) args << "--orientation" << "Landscape";
+	args << "--javascript-delay" << QString::number(conf.jsDelayMs);
+	args << m_tempHtml->fileName();
+	args << outPath;
 
 	QProcess process;
 	process.start(wkBin, args);

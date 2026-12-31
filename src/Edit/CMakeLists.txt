@@ -7,8 +7,9 @@ target_sources(scpdf_core PRIVATE
   PdfEditSave.cpp
   PdfEditSave.h
   PdfEditPageOps.cpp        # M2：页面/文档操作
-  PdfEditAnnotOps.cpp       # M4/M5：标注（占位，待实现）
-  PdfEditContentOps.cpp     # M4~M7：查找/文本/表单/脱敏/改字（占位，待实现）
+  PdfEditAnnotOps.cpp       # M4：标注（文本标记/便签/FreeText/Ink/Shape/列举/删除/外观刷新）
+  PdfEditContentOps.cpp     # M4~M7：查找与文本几何（M4 已实现 FindText/TextQuadsInRects；表单/脱敏/改字待实现）
+  PdfEditGeometry.h         # M4：几何/坐标辅助（header-only）
   PdfEditFlatten.cpp        # M5/M6：标注/表单展平（占位，待实现）
   PdfEditFontProvider.cpp   # M5：内置中文字体/子集化（占位，待实现）
   PdfEditFontProvider.h     # M5 占位头

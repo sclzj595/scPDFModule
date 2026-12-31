@@ -30,6 +30,39 @@ python tests\smoke_v3_m2.py
 
 ---
 
+## smoke_v3_m4.py
+
+v3 编辑内核 M4（查找与标注类）冒烟（Windows，Python 3 标准库 + ctypes，无需安装第三方包）。
+脚本会在 `%TEMP%\scpdf_测试语料_m4` 下自动生成 3 页临时 PDF 语料（普通页两行文本、`/Rotate 90` + `/CropBox` 页、空白页），覆盖：
+
+- `PdfEdit_FindText`：全部页/指定页、忽略大小写/大小写敏感、空 query 0 命中、0-based 页码越界、quad 落在显示尺寸内（含旋转页 540×360）
+- `PdfEdit_GetTextQuadsInRects`：整页按文本行聚合（2 行）、子矩形只命中第一行、旋转页竖向文本行、空白页 0 结果、宽高非法/页码越界
+- `PdfView_GetTextQuadsInRects`：1-based 页码、与 Edit API 结果一致、page=0/越界返回 `INVALID_ARG`
+- 标注：`AddTextMarkup` 四种 kind → annotType `[8,9,11,10]`、`AddTextAnnot`（中文内容往返、20×20 便签）、`AddFreeText`（中文 + 字号）、`AddInk`（两笔画）、`AddShape` 0..3 → annotType `[3,3,4,5]`
+- `ListAnnotations`（单页/全部页）、`DeleteAnnotation` + Undo/Redo、`BeginBatch/EndBatch` 后一次 Undo 全部消除、Redo 恢复
+- `Save` 重开后注解仍在且内容保留、产物含 `/AP` 与 `/QuadPoints`、保存后 `PdfView_Open` + `RenderPage(flags=3)` 可渲染
+- 异常输入：空句柄、空 query、`text=NULL`/空串、`structSize` 不足、非法 kind/shape/空 quads/非法 `strokeStarts`、线宽高 0、页码越界、`annotIndex=999` 不污染注解列表
+
+### 用法
+
+```powershell
+# 默认测 build/qt65-mingw/bin
+python tests\smoke_v3_m4.py
+
+# 指定 DLL 目录（如 MSVC 构建）
+python tests\smoke_v3_m4.py --bin build\qt65-msvc\bin
+
+# 或通过环境变量 SCPDF_BIN_DIR 指定
+$env:SCPDF_BIN_DIR = "F:\CODE\C++_code\PdfModule\build\qt65-msvc\bin"
+python tests\smoke_v3_m4.py
+```
+
+### 门禁记录（待补）
+
+- 2026-12-31 改动在云主机落地（无 Qt 开发包，未本地构建）；待 Windows 端四预设清理重建后运行 `smoke_v3_m4.py` 并补充通过数，同时跑 `check_exports.py` 确认声明数 97→98（新增 `PdfView_GetTextQuadsInRects`）。
+
+---
+
 ## check_exports.py
 
 直接解析 DLL 的 PE 导出表（只用 Python 标准库，不依赖 `dumpbin`/`objdump`），校验 `include/scChatPdfApi.h` +

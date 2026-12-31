@@ -15,7 +15,7 @@
 #include <memory>
 
 // 双版本  Qt5 需要 poppler-qt5 库  Qt6  CMake 自动链接
-// 基类 给接口就行 
+// 基类 给接口就行
 #include "IPdfDocument.h"
 
 class QScrollArea;
@@ -25,21 +25,21 @@ class PdfPageCanvas;
 
 class PdfPreviewWidget : public QWidget
 {
-    Q_OBJECT
+	Q_OBJECT
 public:
-    explicit PdfPreviewWidget(QWidget *parent = nullptr);
-    ~PdfPreviewWidget() override;
+	explicit PdfPreviewWidget(QWidget *parent = nullptr);
+	~PdfPreviewWidget() override;
 
 	// Func
 	bool loadPdf(const QString &pdfPath, QString &errorMsg);
-    void zoomIn();
-    void zoomOut();
-    void prevPage();
-    void nextPage();
-    void setPage(int idx);
-    int pageCount() const;
-    int currentPage() const;
-    bool searchText(const QString &text);
+	void zoomIn();
+	void zoomOut();
+	void prevPage();
+	void nextPage();
+	void setPage(int idx);
+	int pageCount() const;
+	int currentPage() const;
+	bool searchText(const QString &text);
 
 	// 引擎选择：Auto = 跟随 exe 同目录 scChatPdf.ini 的 [Engine] type（未配置时优先 MuPDF）；
 	// Poppler / MuPDF = 强制指定，但未编入或不可用时由 PdfEngineFactory 自动回退到可用引擎
@@ -109,8 +109,8 @@ private:
 
 	// poppler-qt5 返回裸指针，poppler-qt6 返回 unique_ptr；统一用 unique_ptr 持有
 	std::unique_ptr<scpdf::IPdfDocument> m_pdfDoc;
-    int m_currentPage = 0;
-    double m_scale = 1.0;
+	int m_currentPage = 0;
+	double m_scale = 1.0;
 	QVector<QSizeF> m_pageSizesPt;   // 每页尺寸（pt 按 1.0 倍 = px 用，和旧版一致）
 	QVector<QRectF> m_pageRects;     // 当前缩放/模式下的逻辑矩形（画布坐标系）
 
@@ -133,8 +133,8 @@ private:
 
 	// ---------------- v2.0.0 私有实现区 结束 ----------------
 
-    scpdf::PdfEngineId m_engine = scpdf::PdfEngineId::Auto;
-    QString m_engineName;
+	scpdf::PdfEngineId m_engine = scpdf::PdfEngineId::Auto;
+	QString m_engineName;
 };
 
 #endif // PDFPREVIEWWIDGET_H

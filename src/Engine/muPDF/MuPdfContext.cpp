@@ -7,11 +7,11 @@ namespace scpdf {
 MuPdfContext::MuPdfContext(std::size_t storeBytes, int aaLevel) noexcept
 {
 	m_ctx = fz_new_context(nullptr, nullptr, storeBytes);
-	if (!m_ctx)		return;
+	if (!m_ctx) return;
 
-	// 解析器靠这个注册 
+	// 解析器靠这个注册
 	fz_register_document_handlers(m_ctx);
-    fz_set_aa_level(m_ctx, aaLevel);
+	fz_set_aa_level(m_ctx, aaLevel);
 }
 
 MuPdfContext::~MuPdfContext()

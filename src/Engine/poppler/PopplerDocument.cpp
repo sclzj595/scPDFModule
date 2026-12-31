@@ -62,7 +62,7 @@ bool toOpaqueRgb32(const QImage& src, QImage& dst, QString& why)
 	return true;
 }
 
-} // namespace 
+} // namespace
 
 struct PopplerDocument::Impl {
 	std::unique_ptr<Poppler::Document> doc;
@@ -92,7 +92,7 @@ std::unique_ptr<PopplerDocument> PopplerDocument::open(const QString &pdfPath, c
 	}
 
 	std::unique_ptr<Poppler::Document> doc;
-	// normal 
+	// normal
 	popplerGuard("load", PdfErrorCode::OpenFailed, error, [&] {	doc = adoptPopplerDocument(Poppler::Document::load(pdfPath));  });
 	// 中文字符 走宽字符 wchar
 	// poppler-qt 内部走 QFile::encodeName（本地 8 位编码），
@@ -125,7 +125,7 @@ std::unique_ptr<PopplerDocument> PopplerDocument::open(const QString &pdfPath, c
 		bool accepted = false;
 		const PopplerPassword pwd = toPopplerPassword(options.password);
 		if (!popplerGuard("unlock", PdfErrorCode::BadPassword, error,
-		                  [&] { accepted = doc->unlock(pwd, pwd); }))
+						  [&] { accepted = doc->unlock(pwd, pwd); }))
 			return nullptr;
 		if (!accepted) {
 			error = popplerError(PdfErrorCode::BadPassword, QStringLiteral("密码不正确"));
@@ -167,7 +167,7 @@ std::unique_ptr<PopplerDocument> PopplerDocument::open(const QString &pdfPath, c
 		d->info.subject = doc->info(QStringLiteral("Subject"));
 		d->info.producer = doc->info(QStringLiteral("Producer"));
 	});
-	
+
 	d->doc = std::move(doc);
 	return self;
 }
@@ -219,9 +219,7 @@ bool PopplerDocument::pageSize(int page, QSizeF &sizePt, PdfError &err) const
 	}
 
 	std::unique_ptr<Poppler::Page> p;
-	if (!popplerGuard("page-size", PdfErrorCode::Corrupt, err, [&] { p = adoptPopplerPage(d->doc->page(page)); })) {
-		return false;
-	}
+	if (!popplerGuard("page-size", PdfErrorCode::Corrupt, err, [&] { p = adoptPopplerPage(d->doc->page(page)); })) return false;
 
 	if (!p) {
 		err = popplerError(PdfErrorCode::RenderFailed, QStringLiteral("page 为空"));
@@ -229,14 +227,12 @@ bool PopplerDocument::pageSize(int page, QSizeF &sizePt, PdfError &err) const
 	}
 
 	QSizeF size;
-	if (!popplerGuard("page-size", PdfErrorCode::RenderFailed, err, [&] { size = p->pageSizeF(); })) {
-		return false;
-	}
+	if (!popplerGuard("page-size", PdfErrorCode::RenderFailed, err, [&] { size = p->pageSizeF(); })) return false;
 	if (size.width() <= 0 || size.height() <= 0) {
 		err = popplerError(PdfErrorCode::Corrupt, QStringLiteral("页面尺寸为 0"));
 		return false;
 	}
-	
+
 	sizePt = size;
 	d->sizeCache.insert(page, sizePt);
 	return true;
@@ -247,12 +243,12 @@ int PopplerDocument::pageRotation(int page) const
 #ifdef QT_DEBUG
 	Q_ASSERT(d->ownerThread == QThread::currentThread());
 #endif
-	if (!d->doc || page < 0 || page >= d->pageCount)  return 0;
+	if (!d->doc || page < 0 || page >= d->pageCount) return 0;
 	PdfError ignored;
 	std::unique_ptr<Poppler::Page> p;
 	if (!popplerGuard("page-rotation", PdfErrorCode::Corrupt, ignored, [&] { p = adoptPopplerPage(d->doc->page(page)); }))
 		return 0;
-	if (!p)  return 0;
+	if (!p) return 0;
 	int deg = 0;
 	popplerGuard("page-rotation", PdfErrorCode::Internal, ignored, [&] {
 		switch (p->orientation()) {
@@ -297,9 +293,7 @@ bool PopplerDocument::render(const PdfRenderSpec &spec, PdfRenderResult &out, Pd
 	}
 
 	std::unique_ptr<Poppler::Page> page;
-	if (!popplerGuard("page", PdfErrorCode::RenderFailed, err, [&] { page = adoptPopplerPage(d->doc->page(spec.page)); })) {
-		return false;
-	}
+	if (!popplerGuard("page", PdfErrorCode::RenderFailed, err, [&] { page = adoptPopplerPage(d->doc->page(spec.page)); })) return false;
 	if (!page) {
 		err = popplerError(PdfErrorCode::RenderFailed, QStringLiteral("page 为空"));
 		return false;
@@ -307,9 +301,7 @@ bool PopplerDocument::render(const PdfRenderSpec &spec, PdfRenderResult &out, Pd
 	// pageSize 已经按 /Rotate  换长度  和 renderImage 方向一致
 	QSizeF pagePt = d->sizeCache.value(spec.page);
 	if (pagePt.isEmpty()) {
-		if (!popplerGuard("page-size", PdfErrorCode::RenderFailed, err, [&] { pagePt = page->pageSizeF(); })) {
-			return false;
-		}
+		if (!popplerGuard("page-size", PdfErrorCode::RenderFailed, err, [&] { pagePt = page->pageSizeF(); })) return false;
 		if (pagePt.width() <= 0.0 || pagePt.height() <= 0.0) {
 			err = popplerError(PdfErrorCode::Corrupt, QStringLiteral("页面尺寸为 0"));
 			return false;
@@ -332,9 +324,7 @@ bool PopplerDocument::render(const PdfRenderSpec &spec, PdfRenderResult &out, Pd
 
 	if (!bandMode) {
 		QImage raw;
-		if (!popplerGuard("render", PdfErrorCode::RenderFailed, err, [&] { raw = page->renderToImage(xres, yres); })) {
-			return false;
-		}
+		if (!popplerGuard("render", PdfErrorCode::RenderFailed, err, [&] { raw = page->renderToImage(xres, yres); })) return false;
 		QImage rgba;
 		QString why;
 		if (!toOpaqueRgb32(raw, rgba, why)) {
@@ -417,18 +407,14 @@ bool PopplerDocument::extractText(int page, QString &text, PdfError &err)
 		return false;
 	}
 	std::unique_ptr<Poppler::Page> p;
-	if (!popplerGuard("page", PdfErrorCode::RenderFailed, err, [&] { p = adoptPopplerPage(d->doc->page(page)); })) {
-		return false;
-	}
+	if (!popplerGuard("page", PdfErrorCode::RenderFailed, err, [&] { p = adoptPopplerPage(d->doc->page(page)); })) return false;
 	if (!p) {
 		err = popplerError(PdfErrorCode::RenderFailed, QStringLiteral("页面为空"));
 		return false;
 	}
 	// 默认 PhysicalLayout 按版面顺序出  接近MuPDF的stext遍历顺序
 	QString raw;
-	if (!popplerGuard("text", PdfErrorCode::RenderFailed, err, [&] { raw = p->text(QRectF()); })) {
-		return false;
-	}
+	if (!popplerGuard("text", PdfErrorCode::RenderFailed, err, [&] { raw = p->text(QRectF()); })) return false;
 	text = raw;
 	return true;
 }
@@ -451,7 +437,7 @@ bool PopplerDocument::search(const QString &query, bool caseSensitive, QVector<P
 	// 两个引擎统一"忽略大小写"：需要精确大小写时由上层拿 extractText 的结果自己过滤
 	if (caseSensitive) {
 		err = popplerError(PdfErrorCode::Unsupported,
-		                   QStringLiteral("本引擎按忽略大小写返回，大小写敏感请在上层过滤"));
+						   QStringLiteral("本引擎按忽略大小写返回，大小写敏感请在上层过滤"));
 		return false;
 	}
 
@@ -469,9 +455,9 @@ bool PopplerDocument::search(const QString &query, bool caseSensitive, QVector<P
 
 		QList<QRectF> rects;
 		if (!popplerGuard("search", PdfErrorCode::RenderFailed, err, [&] {
-			    const auto raw = p->search(query, Poppler::Page::IgnoreCase);
-			    rects = SearchResult<std::decay_t<decltype(raw)>>::get(raw);
-		    }))
+				const auto raw = p->search(query, Poppler::Page::IgnoreCase);
+				rects = SearchResult<std::decay_t<decltype(raw)>>::get(raw);
+			}))
 			return false;
 
 		for (const QRectF &r : rects) {

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -31,15 +32,15 @@ QString lookupMeta(fz_context *ctx, fz_document *doc, const char* key)
 	fz_try(ctx) {
 		len = fz_lookup_metadata(ctx, doc, key, buf, static_cast<int>(sizeof(buf)));
 	} fz_catch(ctx) {
-        failed = 1;
-    }
+		failed = 1;
+	}
 
-	if (failed || len <= 0)		return QString();
+	if (failed || len <= 0) return QString();
 	return QString::fromUtf8(buf);
 }
 
 void appendUnicode(QString& out, int cp) {
-	if (cp <= 0)		return;
+	if (cp <= 0) return;
 	if (cp <= 0xFFFF) {
 		out.append(QChar(static_cast<ushort>(cp)));
 		return;
@@ -55,16 +56,16 @@ fz_matrix pageToBand(const QRectF& bounds, int targetW, int targetH, int bandTop
 	const double bw = bounds.width();
 	const double bh = bounds.height();
 	const double sx = (bw > 0.0) ? (static_cast<double>(targetW) / bw) : 1.0;
-    const double sy = (bh > 0.0) ? (static_cast<double>(targetH) / bh) : 1.0;
+	const double sy = (bh > 0.0) ? (static_cast<double>(targetH) / bh) : 1.0;
 
-    fz_matrix m;
-    m.a = static_cast<float>(sx);
-    m.b = 0.0f;
-    m.c = 0.0f;
-    m.d = static_cast<float>(sy);
-    m.e = static_cast<float>(-bounds.x() * sx);
-    m.f = static_cast<float>(-bounds.y() * sy - bandTop);
-    return m;
+	fz_matrix m;
+	m.a = static_cast<float>(sx);
+	m.b = 0.0f;
+	m.c = 0.0f;
+	m.d = static_cast<float>(sy);
+	m.e = static_cast<float>(-bounds.x() * sx);
+	m.f = static_cast<float>(-bounds.y() * sy - bandTop);
+	return m;
 }
 
 // ============================================================================
@@ -95,7 +96,7 @@ struct MuPdfDocument::Impl {
 	MuPdfPage loadPage(int page, PdfError &err) const
 	{
 		if (!doc) 	{
-			err = muPdfError(PdfErrorCode::NotOpen, QStringLiteral("文档未打开"));	
+			err = muPdfError(PdfErrorCode::NotOpen, QStringLiteral("文档未打开"));
 			return MuPdfPage();
 		}
 
@@ -112,9 +113,9 @@ struct MuPdfDocument::Impl {
 		fz_try(c) {
 			raw = fz_load_page(c, doc, page);
 		} fz_catch(c) {
-            failed = 1;
-            err = caughtMuPdfError(c, PdfErrorCode::RenderFailed, "load-page");
-        }
+			failed = 1;
+			err = caughtMuPdfError(c, PdfErrorCode::RenderFailed, "load-page");
+		}
 
 		if (failed || !raw) {
 			if (!failed)  err = muPdfError(PdfErrorCode::RenderFailed, QStringLiteral("加载页面失败"));
@@ -159,14 +160,14 @@ std::unique_ptr<IPdfDocument> MuPdfDocument::open(const QString &path, const Pdf
 
 	fz_try(ctx) {
 #ifdef Q_OS_WIN
-        stream = fz_open_file_w(ctx, nativePath);
+		stream = fz_open_file_w(ctx, nativePath);
 #else
-        stream = fz_open_file(ctx, nativePath);
+		stream = fz_open_file(ctx, nativePath);
 #endif
 	} fz_catch(ctx) {
-        failed = 1;
-        err = caughtMuPdfError(ctx, PdfErrorCode::OpenFailed, "open-file");
-    }
+		failed = 1;
+		err = caughtMuPdfError(ctx, PdfErrorCode::OpenFailed, "open-file");
+	}
 
 	if (failed || !stream) {
 		if (!failed)  err = muPdfError(PdfErrorCode::OpenFailed, QStringLiteral("打开文件失败"));
@@ -181,9 +182,9 @@ std::unique_ptr<IPdfDocument> MuPdfDocument::open(const QString &path, const Pdf
 	fz_try(ctx) {
 		doc = fz_open_document_with_stream(ctx, "application/pdf", stream);
 	} fz_catch(ctx) {
-        failed = 1;
-        err = caughtMuPdfError(ctx, PdfErrorCode::OpenFailed, "open-document");
-    }
+		failed = 1;
+		err = caughtMuPdfError(ctx, PdfErrorCode::OpenFailed, "open-document");
+	}
 
 	if (failed || !doc) {
 		if (!failed)  err = muPdfError(PdfErrorCode::OpenFailed, QStringLiteral("不是有效的PDF文件"));
@@ -196,18 +197,18 @@ std::unique_ptr<IPdfDocument> MuPdfDocument::open(const QString &path, const Pdf
 	fz_try(ctx) {
 		needsPassword = fz_needs_password(ctx, doc);
 	} fz_catch(ctx) {
-        failed = 1;
-        err = caughtMuPdfError(ctx, PdfErrorCode::OpenFailed, "needs-password");
-    }
+		failed = 1;
+		err = caughtMuPdfError(ctx, PdfErrorCode::OpenFailed, "needs-password");
+	}
 	if (failed) {
-        fz_drop_document(ctx, doc);
-        return nullptr;
-    }
+		fz_drop_document(ctx, doc);
+		return nullptr;
+	}
 
 	if (needsPassword) {
 		if (options.password.isEmpty()) {
 			err = muPdfError(PdfErrorCode::PasswordRequired, QStringLiteral("文档需要密码"));
-        	fz_drop_document(ctx, doc);
+			fz_drop_document(ctx, doc);
 			return nullptr;
 		}
 
@@ -217,9 +218,9 @@ std::unique_ptr<IPdfDocument> MuPdfDocument::open(const QString &path, const Pdf
 		fz_try(ctx) {
 			accepted = fz_authenticate_password(ctx, doc, pwd.constData());
 		} fz_catch(ctx) {
-            failed = 1;
-            err = caughtMuPdfError(ctx, PdfErrorCode::BadPassword, "authenticate-password");
-        }
+			failed = 1;
+			err = caughtMuPdfError(ctx, PdfErrorCode::BadPassword, "authenticate-password");
+		}
 		if (failed || !accepted) {
 			if (!failed)  err = muPdfError(PdfErrorCode::BadPassword, QStringLiteral("密码错误"));
 			fz_drop_document(ctx, doc);
@@ -233,9 +234,9 @@ std::unique_ptr<IPdfDocument> MuPdfDocument::open(const QString &path, const Pdf
 	fz_try(ctx) {
 		pages = fz_count_pages(ctx, doc);
 	} fz_catch(ctx) {
-        failed = 1;
-        err = caughtMuPdfError(ctx, PdfErrorCode::Corrupt, "count-pages");
-    }
+		failed = 1;
+		err = caughtMuPdfError(ctx, PdfErrorCode::Corrupt, "count-pages");
+	}
 	if (failed || pages <= 0) {
 		if (!failed)  err = muPdfError(PdfErrorCode::Corrupt, QStringLiteral("文档页数错误"));
 		fz_drop_document(ctx, doc);
@@ -247,14 +248,14 @@ std::unique_ptr<IPdfDocument> MuPdfDocument::open(const QString &path, const Pdf
 	d->pageCount = pages;
 	d->info.pageCount = pages;
 	d->info.engine = PdfEngineId::MuPDF;
-    d->info.engineName = QStringLiteral("MuPDF %1").arg(QString::fromLatin1(FZ_VERSION));
-    d->info.encrypted = (needsPassword != 0);
-    d->info.title = lookupMeta(ctx, doc, FZ_META_INFO_TITLE);
-    d->info.author = lookupMeta(ctx, doc, FZ_META_INFO_AUTHOR);
-    d->info.subject = lookupMeta(ctx, doc, FZ_META_INFO_SUBJECT);
-    d->info.producer = lookupMeta(ctx, doc, FZ_META_INFO_PRODUCER);
+	d->info.engineName = QStringLiteral("MuPDF %1").arg(QString::fromLatin1(FZ_VERSION));
+	d->info.encrypted = (needsPassword != 0);
+	d->info.title = lookupMeta(ctx, doc, FZ_META_INFO_TITLE);
+	d->info.author = lookupMeta(ctx, doc, FZ_META_INFO_AUTHOR);
+	d->info.subject = lookupMeta(ctx, doc, FZ_META_INFO_SUBJECT);
+	d->info.producer = lookupMeta(ctx, doc, FZ_META_INFO_PRODUCER);
 
-    return self;
+	return self;
 }
 
 const PdfDocumentInfo &MuPdfDocument::info() const
@@ -265,13 +266,13 @@ const PdfDocumentInfo &MuPdfDocument::info() const
 PdfCapabilities MuPdfDocument::capabilities() const
 {
 	PdfCapabilities c;
-    c.text = true;
-    c.search = true;
-    c.caseSensitiveSearch = false;   // fz_search 默认忽略大小写
-    c.annotations = true;            // render 默认走 fz_run_page，会带注释
-    c.progress = true;
-    c.cancellable = true;            // 粒度是"带"，不是任意字节
-    return c;
+	c.text = true;
+	c.search = true;
+	c.caseSensitiveSearch = false;   // fz_search 默认忽略大小写
+	c.annotations = true;            // render 默认走 fz_run_page，会带注释
+	c.progress = true;
+	c.cancellable = true;            // 粒度是"带"，不是任意字节
+	return c;
 }
 int MuPdfDocument::pageCount() const
 {
@@ -289,135 +290,135 @@ bool MuPdfDocument::pageSize(int page, QSizeF &sizePt, PdfError &err) const
 	}
 
 	const auto it = d->sizeCache.constFind(page);
-    if (it != d->sizeCache.constEnd()) {
-        sizePt = it.value();
-        return true;
-    }
+	if (it != d->sizeCache.constEnd()) {
+		sizePt = it.value();
+		return true;
+	}
 
-    MuPdfPage p = d->loadPage(page, err);
-    if (!p.valid())
-        return false;
+	MuPdfPage p = d->loadPage(page, err);
+	if (!p.valid())
+		return false;
 
-    QRectF bounds;
-    if (!p.boundsPt(bounds, err))
-        return false;
-    if (bounds.width() <= 0.0 || bounds.height() <= 0.0) {
-        err = muPdfError(PdfErrorCode::Corrupt, QStringLiteral("页面尺寸为 0"));
-        return false;
-    }
+	QRectF bounds;
+	if (!p.boundsPt(bounds, err))
+		return false;
+	if (bounds.width() <= 0.0 || bounds.height() <= 0.0) {
+		err = muPdfError(PdfErrorCode::Corrupt, QStringLiteral("页面尺寸为 0"));
+		return false;
+	}
 
-    sizePt = QSizeF(bounds.width(), bounds.height());
-    d->sizeCache.insert(page, sizePt);
-    return true;
+	sizePt = QSizeF(bounds.width(), bounds.height());
+	d->sizeCache.insert(page, sizePt);
+	return true;
 }
 
 bool MuPdfDocument::render(const PdfRenderSpec &spec, PdfRenderResult &out, PdfError &err)
 {
 #ifdef QT_DEBUG
-    Q_ASSERT(d->ownerThread == QThread::currentThread());
+	Q_ASSERT(d->ownerThread == QThread::currentThread());
 #endif
 
-    out = PdfRenderResult{};
-    err = PdfError{};
+	out = PdfRenderResult{};
+	err = PdfError{};
 
-    if (!d->doc) {
-        err = muPdfError(PdfErrorCode::NotOpen, QStringLiteral("文档未打开"));
-        return false;
-    }
-    const QSize ts = spec.targetSize;
-    if (ts.width() <= 0 || ts.height() <= 0) {
-        err = muPdfError(PdfErrorCode::InvalidArgument, QStringLiteral("targetSize 非法"));
-        return false;
-    }
-    if (ts.width() > kMaxRenderSide || ts.height() > kMaxRenderSide) {
-        err = muPdfError(PdfErrorCode::InvalidArgument, QStringLiteral("targetSize 超过 %1 像素上限").arg(kMaxRenderSide));
-        return false;
-    }
-    MuPdfPage page = d->loadPage(spec.page, err);
-    if (!page.valid())  return false;
+	if (!d->doc) {
+		err = muPdfError(PdfErrorCode::NotOpen, QStringLiteral("文档未打开"));
+		return false;
+	}
+	const QSize ts = spec.targetSize;
+	if (ts.width() <= 0 || ts.height() <= 0) {
+		err = muPdfError(PdfErrorCode::InvalidArgument, QStringLiteral("targetSize 非法"));
+		return false;
+	}
+	if (ts.width() > kMaxRenderSide || ts.height() > kMaxRenderSide) {
+		err = muPdfError(PdfErrorCode::InvalidArgument, QStringLiteral("targetSize 超过 %1 像素上限").arg(kMaxRenderSide));
+		return false;
+	}
+	MuPdfPage page = d->loadPage(spec.page, err);
+	if (!page.valid()) return false;
 
-    QRectF bounds;
-    if (!page.boundsPt(bounds, err))
-        return false;
-    if (bounds.width() <= 0.0 || bounds.height() <= 0.0) {
-        err = muPdfError(PdfErrorCode::Corrupt, QStringLiteral("页面尺寸为 0"));
-        return false;
-    }
-    QImage image(ts, QImage::Format_RGB32);
-    if (image.isNull()) {
-        err = muPdfError(PdfErrorCode::OutOfMemory, QStringLiteral("QImage 分配失败"));
-        return false;
-    }
-    image.fill(Qt::white);
+	QRectF bounds;
+	if (!page.boundsPt(bounds, err))
+		return false;
+	if (bounds.width() <= 0.0 || bounds.height() <= 0.0) {
+		err = muPdfError(PdfErrorCode::Corrupt, QStringLiteral("页面尺寸为 0"));
+		return false;
+	}
+	QImage image(ts, QImage::Format_RGB32);
+	if (image.isNull()) {
+		err = muPdfError(PdfErrorCode::OutOfMemory, QStringLiteral("QImage 分配失败"));
+		return false;
+	}
+	image.fill(Qt::white);
 
-    fz_context *ctx = d->ctx.get();
-    fz_set_aa_level(ctx, spec.antialias ? 8 : 0);
+	fz_context *ctx = d->ctx.get();
+	fz_set_aa_level(ctx, spec.antialias ? 8 : 0);
 
-    const int w = ts.width();
-    const int h = ts.height();
-    const int bandH = (spec.bandHeightPx > 0) ? std::min(spec.bandHeightPx, h) : h;
-    const int totalBands = (h + bandH - 1) / bandH;
+	const int w = ts.width();
+	const int h = ts.height();
+	const int bandH = (spec.bandHeightPx > 0) ? std::min(spec.bandHeightPx, h) : h;
+	const int totalBands = (h + bandH - 1) / bandH;
 
-    for (int top = 0; top < h; top += bandH) {
-        if (d->cancel.load(std::memory_order_acquire)) {
-            out.cancelled = true;
-            err = muPdfError(PdfErrorCode::Cancelled, QStringLiteral("已取消"));
-            return false;
-        }
+	for (int top = 0; top < h; top += bandH) {
+		if (d->cancel.load(std::memory_order_acquire)) {
+			out.cancelled = true;
+			err = muPdfError(PdfErrorCode::Cancelled, QStringLiteral("已取消"));
+			return false;
+		}
 
-        const int bh = std::min(bandH, h - top);
+		const int bh = std::min(bandH, h - top);
 
-        fz_pixmap *pix = nullptr;
-        fz_device *dev = nullptr;
-        fz_var(pix);
-        fz_var(dev);
+		fz_pixmap *pix = nullptr;
+		fz_device *dev = nullptr;
+		fz_var(pix);
+		fz_var(dev);
 
-        int failed = 0;
-        fz_try(ctx) {
-            fz_irect bbox = {0, 0, w, bh};
-            // BGR + alpha：4 分量，和 QImage::Format_RGB32 的内存布局逐字节一致
-            pix = fz_new_pixmap_with_bbox(ctx, fz_device_bgr(ctx), bbox, nullptr, 1);
-            fz_clear_pixmap_with_value(ctx, pix, 255);
-            const fz_matrix ctm = pageToBand(bounds, w, h, top);
-            dev = fz_new_draw_device(ctx, ctm, pix);
+		int failed = 0;
+		fz_try(ctx) {
+			fz_irect bbox = {0, 0, w, bh};
+			// BGR + alpha：4 分量，和 QImage::Format_RGB32 的内存布局逐字节一致
+			pix = fz_new_pixmap_with_bbox(ctx, fz_device_bgr(ctx), bbox, nullptr, 1);
+			fz_clear_pixmap_with_value(ctx, pix, 255);
+			const fz_matrix ctm = pageToBand(bounds, w, h, top);
+			dev = fz_new_draw_device(ctx, ctm, pix);
 
-            if (spec.annotations)  	fz_run_page(ctx, page.get(), dev, kUnitMatrix, nullptr);
-            else                 	fz_run_page_contents(ctx, page.get(), dev, kUnitMatrix, nullptr);
-            fz_close_device(ctx, dev);
-        }
-        fz_always(ctx) {
-            fz_drop_device(ctx, dev);
-            dev = nullptr;
-        }
-        fz_catch(ctx) {
-            failed = 1;
-            err = caughtMuPdfError(ctx, PdfErrorCode::RenderFailed, "render-band");
-        }
-        if (failed) {
-            if (pix) fz_drop_pixmap(ctx, pix);
-            return false;
-        }
-        if (!pix) {
-            err = muPdfError(PdfErrorCode::RenderFailed, QStringLiteral("pixmap 为空"));
-            return false;
-        }
+			if (spec.annotations)  	fz_run_page(ctx, page.get(), dev, kUnitMatrix, nullptr);
+			else                 	fz_run_page_contents(ctx, page.get(), dev, kUnitMatrix, nullptr);
+			fz_close_device(ctx, dev);
+		}
+		fz_always(ctx) {
+			fz_drop_device(ctx, dev);
+			dev = nullptr;
+		}
+		fz_catch(ctx) {
+			failed = 1;
+			err = caughtMuPdfError(ctx, PdfErrorCode::RenderFailed, "render-band");
+		}
+		if (failed) {
+			if (pix) fz_drop_pixmap(ctx, pix);
+			return false;
+		}
+		if (!pix) {
+			err = muPdfError(PdfErrorCode::RenderFailed, QStringLiteral("pixmap 为空"));
+			return false;
+		}
 
-        QString why;
-        MuPdfPixmap bandPix(ctx, pix);
-        if (!bandPix.blitTo(image, top, &why)) {
-            err = muPdfError(PdfErrorCode::RenderFailed, why);
-            return false;
-        }
+		QString why;
+		MuPdfPixmap bandPix(ctx, pix);
+		if (!bandPix.blitTo(image, top, &why)) {
+			err = muPdfError(PdfErrorCode::RenderFailed, why);
+			return false;
+		}
 
-        ++out.bandsRendered;
-        if (spec.onProgress && !spec.onProgress(out.bandsRendered, totalBands)) {
-            out.cancelled = true;
-            err = muPdfError(PdfErrorCode::Cancelled, QStringLiteral("已取消"));
-            return false;
-        }
-    }
-    out.image = image;
-    return true;
+		++out.bandsRendered;
+		if (spec.onProgress && !spec.onProgress(out.bandsRendered, totalBands)) {
+			out.cancelled = true;
+			err = muPdfError(PdfErrorCode::Cancelled, QStringLiteral("已取消"));
+			return false;
+		}
+	}
+	out.image = image;
+	return true;
 }
 
 bool MuPdfDocument::extractText(int page, QString &text, PdfError &err)
@@ -429,7 +430,7 @@ bool MuPdfDocument::extractText(int page, QString &text, PdfError &err)
 	err = PdfError{};
 
 	MuPdfPage p = d->loadPage(page, err);
-	if (!p.valid())  return false;
+	if (!p.valid()) return false;
 
 	fz_context *ctx = d->ctx.get();
 	fz_stext_page *stext = nullptr;
@@ -441,7 +442,7 @@ bool MuPdfDocument::extractText(int page, QString &text, PdfError &err)
 	} fz_catch(ctx) {
 		failed = 1;
 		err = caughtMuPdfError(ctx, PdfErrorCode::RenderFailed, "stext");
-	} 
+	}
 
 	if (failed || !stext) {
 		if (!failed) err = muPdfError(PdfErrorCode::RenderFailed, QStringLiteral("stext 为空"));
@@ -469,17 +470,17 @@ int MuPdfDocument::pageRotation(int page) const
 #ifdef QT_DEBUG
 	Q_ASSERT(d->ownerThread == QThread::currentThread());
 #endif
-	if (!d->doc || page < 0 || page >= pageCount())  return 0;
+	if (!d->doc || page < 0 || page >= pageCount()) return 0;
 	PdfError ignored;
 	MuPdfPage p = d->loadPage(page, ignored);
-	if (!p.valid())  return 0;
+	if (!p.valid()) return 0;
 	return p.rotationDeg();
 }
 
 bool MuPdfDocument::search(const QString &query, bool caseSensitive, QVector<PdfSearchHit> &hits, PdfError &err)
 {
 #ifdef QT_DEBUG
-    Q_ASSERT(d->ownerThread == QThread::currentThread());
+	Q_ASSERT(d->ownerThread == QThread::currentThread());
 #endif
 
 	hits.clear();
@@ -501,7 +502,7 @@ bool MuPdfDocument::search(const QString &query, bool caseSensitive, QVector<Pdf
 			return false;
 		}
 		MuPdfPage page = d->loadPage(pageIndex, err);
-		if (!page.valid())  return false;
+		if (!page.valid()) return false;
 
 		int found = 0;
 		int failed = 0;
@@ -515,10 +516,10 @@ bool MuPdfDocument::search(const QString &query, bool caseSensitive, QVector<Pdf
 
 		for (int i = 0; i < found; ++i) {
 			const fz_quad &q = quads[static_cast<std::size_t>(i)];
-            const float x0 = std::min(std::min(q.ul.x, q.ur.x), std::min(q.ll.x, q.lr.x));
-            const float y0 = std::min(std::min(q.ul.y, q.ur.y), std::min(q.ll.y, q.lr.y));
-            const float x1 = std::max(std::max(q.ul.x, q.ur.x), std::max(q.ll.x, q.lr.x));
-            const float y1 = std::max(std::max(q.ul.y, q.ur.y), std::max(q.ll.y, q.lr.y));
+			const float x0 = std::min(std::min(q.ul.x, q.ur.x), std::min(q.ll.x, q.lr.x));
+			const float y0 = std::min(std::min(q.ul.y, q.ur.y), std::min(q.ll.y, q.lr.y));
+			const float x1 = std::max(std::max(q.ul.x, q.ur.x), std::max(q.ll.x, q.lr.x));
+			const float y1 = std::max(std::max(q.ul.y, q.ur.y), std::max(q.ll.y, q.lr.y));
 
 			PdfSearchHit hit;
 			hit.page = pageIndex;
@@ -528,6 +529,93 @@ bool MuPdfDocument::search(const QString &query, bool caseSensitive, QVector<Pdf
 			if (hits.size() >= kMaxHitsTotal) return true;	// 剩下的给UI翻页之后  再去查
 		}
 	}
+	return true;
+}
+
+bool MuPdfDocument::textLineRectsInRects(int page, const QVector<QRectF> &rects, QVector<QRectF> &out, PdfError &err)
+{
+#ifdef QT_DEBUG
+	Q_ASSERT(d->ownerThread == QThread::currentThread());
+#endif
+
+	out.clear();
+	err = PdfError{};
+	if (!d->doc) {
+		err = muPdfError(PdfErrorCode::NotOpen, QStringLiteral("文档未打开"));
+		return false;
+	}
+
+	std::vector<fz_rect> selectors;
+	selectors.reserve(static_cast<std::size_t>(rects.size()));
+	for (const QRectF &r : rects) {
+		if (!std::isfinite(r.left()) || !std::isfinite(r.top()) ||
+			!std::isfinite(r.width()) || !std::isfinite(r.height()) ||
+			r.width() <= 0.0 || r.height() <= 0.0) {
+			err = muPdfError(PdfErrorCode::InvalidArgument,
+							 QStringLiteral("矩形非法（宽高必须大于 0）"));
+			return false;
+		}
+		selectors.push_back(fz_make_rect(static_cast<float>(r.left()), static_cast<float>(r.top()),
+										 static_cast<float>(r.right()), static_cast<float>(r.bottom())));
+	}
+
+	MuPdfPage p = d->loadPage(page, err);
+	if (!p.valid()) return false;
+
+	fz_context *ctx = d->ctx.get();
+	fz_stext_page *stext = nullptr;
+	int failed = 0;
+	fz_var(stext);
+	fz_try(ctx) {
+		stext = fz_new_stext_page_from_page(ctx, p.get(), nullptr);
+	} fz_catch(ctx) {
+		failed = 1;
+		err = caughtMuPdfError(ctx, PdfErrorCode::RenderFailed, "text-line-rects");
+	}
+	if (failed || !stext) {
+		if (!failed) err = muPdfError(PdfErrorCode::RenderFailed, QStringLiteral("stext 为空"));
+		return false;
+	}
+
+	// 逐文本行聚合：把与选择矩形相交的字符 quad 求并集 bbox，每行输出一个 quad
+	out.reserve(64);
+	for (fz_stext_block *block = stext->first_block; block; block = block->next) {
+		if (block->type != FZ_STEXT_BLOCK_TEXT) continue;
+		for (fz_stext_line *line = block->u.t.first_line; line; line = line->next) {
+			bool hitAny = false;
+			float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+			for (fz_stext_char *ch = line->first_char; ch; ch = ch->next) {
+				const fz_quad &q = ch->quad;
+				const float cx0 = std::min(std::min(q.ul.x, q.ur.x), std::min(q.ll.x, q.lr.x));
+				const float cy0 = std::min(std::min(q.ul.y, q.ur.y), std::min(q.ll.y, q.lr.y));
+				const float cx1 = std::max(std::max(q.ul.x, q.ur.x), std::max(q.ll.x, q.lr.x));
+				const float cy1 = std::max(std::max(q.ul.y, q.ur.y), std::max(q.ll.y, q.lr.y));
+				if (!selectors.empty()) {
+					bool hit = false;
+					for (const fz_rect &sel : selectors) {
+						if (cx0 < sel.x1 && cx1 > sel.x0 && cy0 < sel.y1 && cy1 > sel.y0) {
+							hit = true;
+							break;
+						}
+					}
+					if (!hit) continue;
+				}
+				if (!hitAny) {
+					x0 = cx0; y0 = cy0; x1 = cx1; y1 = cy1;
+					hitAny = true;
+				} else {
+					x0 = std::min(x0, cx0);
+					y0 = std::min(y0, cy0);
+					x1 = std::max(x1, cx1);
+					y1 = std::max(y1, cy1);
+				}
+			}
+			if (hitAny)
+				out.append(QRectF(QPointF(x0, y0), QPointF(x1, y1)));
+		}
+	}
+
+	fz_drop_stext_page(ctx, stext);
 	return true;
 }
 

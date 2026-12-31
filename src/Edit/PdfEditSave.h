@@ -23,12 +23,12 @@ PdfEditSaveOptions pdfEditDefaultSaveOptions();
 // opt.mode == 2（Incremental）先试增量，失败自动回退 Full。
 // encryptMode == 2（重设加密）强制走全量（增量与重设加密不兼容）。
 bool pdfEditSerialize(fz_context *ctx, pdf_document *doc,
-                      const PdfEditSaveOptions &opt, QByteArray &out, QString &err);
+					  const PdfEditSaveOptions &opt, QByteArray &out, QString &err);
 
 // 原子写文件：可选 .bak 备份 → QSaveFile 临时文件 → commit 替换。
 // 目标目录不存在时自动创建。
 bool pdfEditAtomicWrite(const QString &path, const QByteArray &data,
-                        bool makeBackup, QString &err);
+						bool makeBackup, QString &err);
 
 } // namespace scpdf
 

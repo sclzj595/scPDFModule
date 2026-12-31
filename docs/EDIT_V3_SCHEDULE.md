@@ -87,6 +87,7 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 | 任务 | ① `FindText`（复用 `fz_search_page` 产出 quads，支持指定页/全部页、大小写；同时挂到 `PdfEdit_*` 与 `PdfView_*` 供两套 overlay 共用）② `GetTextQuadsInRects`（按文本行命中，给框选高亮/脱敏用；同上双入口）③ 文本标记 `AddTextMarkup`（高亮/下划线/删除线/波浪线，quad）④ `AddTextAnnot`（便签）、`AddFreeText`、`AddInk`（分段手绘）、`AddShape`（线/箭头/矩形/椭圆）⑤ 保存前统一 `pdf_update_page` 生成 appearance ⑥ `ListAnnotations` / `DeleteAnnotation` ⑦ 标注操作接入撤销栈与批量事务 |
 | 交付物 | 查找/文本几何/标注类 C API + 单测 + viewer 验证入口 |
 | 验收 | 搜索结果 → 高亮/下划线位置与预览像素级对齐（含旋转/裁剪/缩放）；外部阅读器显示标注；删除/重做正确；`AddInk` 多笔画连续 |
+| 进度 | 2026-12-31 工作区落地（未提交）：`src/Edit/PdfEditGeometry.h`（几何辅助）、`PdfEditContentOps.cpp`（`findText` 用 `fz_match_page_cb`、`textQuadsInRects` 按文本行聚合）、`PdfEditAnnotOps.cpp`（标注全套 + `listAnnotations`/`deleteAnnotation` + `updateAnnotationAppearances` + 失败回滚）、`PdfEditSession` 接入快照/撤销与保存前 appearance 刷新；引擎层 `IPdfDocument::textLineRectsInRects`（MuPDF 实现，Poppler 默认 Unsupported）+ `PdfViewSession::textQuadsInRects`；C API 桥接 `PdfModuleEditApi.cpp`（含新导出 `PdfView_GetTextQuadsInRects`，声明数 97→98）；viewer「标注」演示菜单；新增 `tests/smoke_v3_m4.py`。云主机无 Qt 开发包未本地构建，待 Windows 端四预设清理重建并跑 `smoke_v3_m4.py` / `check_exports.py` 后补门禁记录 |
 | 依赖 | M1/M2（M3 之前可并行开发，合回分支后集成） |
 
 ### M5 水印 / 图片签名 / 文本框 / 中文字体

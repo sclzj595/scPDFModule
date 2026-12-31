@@ -93,7 +93,12 @@ void PdfView_FreeImage(PdfImageView* view);
 int  PdfView_FindText(PdfViewHandle h, const char* query, int page /*-1=全部*/,
                       int caseSensitive, PdfEditTextHit** outHits, int* outCount,
                       char* err, int errLen);
-// 注：PdfView_GetTextQuadsInRects 属于 M4 规划，当前头文件尚未声明
+// 取页面指定矩形内文本行 quads（框选高亮/脱敏用）；page 1-based；rects=NULL/count=0 表示整页；
+// quads 用 PdfEdit_FreeQuads 释放；当前仅 MuPDF 实现（Poppler 返回 PDF_EDIT_ERR_UNSUPPORTED）
+int  PdfView_GetTextQuadsInRects(PdfViewHandle h, int page,
+                                 const PdfEditRect* rects, int rectCount,
+                                 PdfEditQuad** outQuads, int* outCount,
+                                 char* err, int errLen);
 
 // 编辑态渲染（从 PdfEditHandle 的内存工作副本渲染，不落盘；当前为桩，M6 落地）
 int  PdfEdit_RenderPage(PdfEditHandle hEdit, int page,
@@ -276,6 +281,6 @@ edit.close();
 - **M0**：增加无窗口渲染 POC（确认不创建 Qt 应用对象能出 RGBA 缓冲）。
 - **M1**：增加 `PdfView_*` 基础无窗口视图 API（打开/页信息/`RenderPage`/释放），与编辑内核并行（已随 M2 落地：`src/api/PdfModuleEditApi.cpp` 桥接 + `src/View/PdfViewSession`，`OpenFromMemory` 已实现）。
 - **M2/M3**：M3 交付 Electron SDK 雏形（N-API 插件 + `@scpdf/pdf-core` 类型封装 + Vue3 最小渲染示例），让 Electron 新项目可在 M3 就接入只读 + 页面/文档级编辑。
-- **M4**：`FindText/GetTextQuadsInRects` 同时挂到 `PdfView_*` 与 `PdfEdit_*`，供 Vue3 overlay 与 Qt overlay 共用（`PdfView_FindText` 已先行落地；`PdfEdit_FindText` / `GetTextQuadsInRects` 仍为桩）。
+- **M4**：`FindText/GetTextQuadsInRects` 同时挂到 `PdfView_*` 与 `PdfEdit_*`，供 Vue3 overlay 与 Qt overlay 共用（2026-12-31 工作区已落地：`PdfEdit_FindText/GetTextQuadsInRects/AddTextMarkup/AddTextAnnot/AddFreeText/AddInk/AddShape/ListAnnotations/DeleteAnnotation` 与 `PdfView_GetTextQuadsInRects`；标注接入撤销栈/批量事务，保存与快照前统一 `pdf_update_page` 刷新 appearance；viewer 增加「标注」演示菜单；新增 `tests/smoke_v3_m4.py`，待在 Windows 端四预设构建后跑门禁）。
 - **M6**：Qt 宿主用 DLL 内置 overlay + `BindPreview` 自动刷新；Electron 宿主用 Vue3 overlay + `PdfEdit_RenderPage` 脏页刷新；两者共用回调与编辑内核。
 - **M7**：补齐 Electron SDK 最终版、JS 类型文档与双宿主验收（Vue3 overlay 覆盖高亮/脱敏/文本/签名等）。

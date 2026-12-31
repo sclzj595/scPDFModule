@@ -22,10 +22,10 @@ void PdfRenderWorker::openDocument(const QString &path, int engineId, const QStr
 
 	PdfOpenOptions opt;
 	opt.engine = static_cast<PdfEngineId>(engineId);
-    opt.password = password;
+	opt.password = password;
 
-    PdfError err;
-    m_doc = PdfEngineFactory::open(path, opt, err);
+	PdfError err;
+	m_doc = PdfEngineFactory::open(path, opt, err);
 	if (!m_doc) {
 		// 发一下singal
 		emit openFailed(static_cast<int>(err.code), err.message);
@@ -41,37 +41,37 @@ void PdfRenderWorker::requestPage(quint64 reqId, int page, QSize targetSize, boo
 		return;
 	}
 	m_cancelRequested.store(false, std::memory_order_release);
-    m_doc->resetCancel();
+	m_doc->resetCancel();
 
-    PdfRenderSpec spec;
-    spec.page = page;
-    spec.targetSize = targetSize;
-    spec.annotations = annotations;
-    spec.antialias = true;
-    spec.onProgress = [this](int, int) {
-        return !m_cancelRequested.load(std::memory_order_acquire);
-    };
+	PdfRenderSpec spec;
+	spec.page = page;
+	spec.targetSize = targetSize;
+	spec.annotations = annotations;
+	spec.antialias = true;
+	spec.onProgress = [this](int, int) {
+		return !m_cancelRequested.load(std::memory_order_acquire);
+	};
 
-    PdfRenderResult out;
-    PdfError err;
-    if (!m_doc->render(spec, out, err)) {
-        emit pageFailed(reqId, static_cast<int>(err.code), err.message);
-        return;
-    }
-    if (out.cancelled) {
-        emit pageFailed(reqId, static_cast<int>(PdfErrorCode::Cancelled), QStringLiteral("已取消"));
-        return;
-    }
-    emit pageReady(reqId, page, out.image);
+	PdfRenderResult out;
+	PdfError err;
+	if (!m_doc->render(spec, out, err)) {
+		emit pageFailed(reqId, static_cast<int>(err.code), err.message);
+		return;
+	}
+	if (out.cancelled) {
+		emit pageFailed(reqId, static_cast<int>(PdfErrorCode::Cancelled), QStringLiteral("已取消"));
+		return;
+	}
+	emit pageReady(reqId, page, out.image);
 }
 
 void PdfRenderWorker::closeDocument()
 {
 	if (m_doc) {
-        m_doc->requestCancel();
-        m_doc.reset();   // 必须和 open 在同一线程析构
-    }
-    m_cancelRequested.store(false, std::memory_order_release);
+		m_doc->requestCancel();
+		m_doc.reset();   // 必须和 open 在同一线程析构
+	}
+	m_cancelRequested.store(false, std::memory_order_release);
 }
 
 } // namespace scpdf

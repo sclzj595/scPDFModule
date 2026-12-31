@@ -16,18 +16,19 @@ public:
 	~MuPdfDocument() override;
 
 	const PdfDocumentInfo &info() const override;
-    PdfCapabilities capabilities() const override;
-    int pageCount() const override;
+	PdfCapabilities capabilities() const override;
+	int pageCount() const override;
 
-    bool pageSize(int page, QSizeF &sizePt, PdfError &err) const override;
-    int pageRotation(int page) const override;
-    bool render(const PdfRenderSpec &spec, PdfRenderResult &out, PdfError &err) override;
-    bool extractText(int page, QString &text, PdfError &err) override;
-    bool search(const QString &query, bool caseSensitive, QVector<PdfSearchHit> &hits, PdfError &err) override;
+	bool pageSize(int page, QSizeF &sizePt, PdfError &err) const override;
+	int pageRotation(int page) const override;
+	bool render(const PdfRenderSpec &spec, PdfRenderResult &out, PdfError &err) override;
+	bool extractText(int page, QString &text, PdfError &err) override;
+	bool search(const QString &query, bool caseSensitive, QVector<PdfSearchHit> &hits, PdfError &err) override;
+	bool textLineRectsInRects(int page, const QVector<QRectF> &rects, QVector<QRectF> &out, PdfError &err) override;
 
-    void requestCancel() override;
-    void resetCancel() override;
-    bool isCancelRequested() const override;
+	void requestCancel() override;
+	void resetCancel() override;
+	bool isCancelRequested() const override;
 
 private:
 	MuPdfDocument();
