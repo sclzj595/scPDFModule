@@ -179,7 +179,7 @@ bool PdfEditSession::deletePages(const int *pages, int count, QString &err)
 		return fail(PDF_EDIT_ERR_INTERNAL, mupMsg.isEmpty() ? QStringLiteral("删除页面失败") : mupMsg, err);
 	}
 
-	markModified();
+	markStructureModified();
 	return true;
 }
 
@@ -221,7 +221,7 @@ bool PdfEditSession::movePage(int from, int to, QString &err)
 		return fail(PDF_EDIT_ERR_INTERNAL, mupMsg.isEmpty() ? QStringLiteral("移动页面失败") : mupMsg, err);
 	}
 
-	markModified();
+	markStructureModified();
 	return true;
 }
 
@@ -263,7 +263,7 @@ bool PdfEditSession::insertBlankPage(int at, double widthPt, double heightPt, QS
 		return fail(PDF_EDIT_ERR_INTERNAL, mupMsg.isEmpty() ? QStringLiteral("插入空白页失败") : mupMsg, err);
 	}
 
-	markModified();
+	markStructureModified();
 	return true;
 }
 
@@ -355,7 +355,7 @@ bool PdfEditSession::insertPdf(int at, const QString &srcPath, const QString &sr
 		return fail(PDF_EDIT_ERR_INTERNAL, mupMsg.isEmpty() ? QStringLiteral("插入PDF页面失败") : mupMsg, err);
 	}
 
-	markModified();
+	markStructureModified();
 	return true;
 }
 
@@ -448,7 +448,7 @@ bool PdfEditSession::setCropBox(int page, const PdfEditRect *rect, QString &err)
 		return fail(PDF_EDIT_ERR_INTERNAL, mupMsg.isEmpty() ? QStringLiteral("设置 CropBox 失败") : mupMsg, err);
 	}
 
-	markModified();
+	markStructureModified();
 	return true;
 }
 

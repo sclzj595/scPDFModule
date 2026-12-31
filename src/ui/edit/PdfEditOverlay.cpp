@@ -14,6 +14,8 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
+#include <QPolygonF>
+#include <QStringList>
 #include <QTextEdit>
 #include <QtMath>
 
@@ -78,6 +80,7 @@ void PdfEditOverlay::setTool(int tool, const PdfEditAnnotStyle &style)
 	m_style = style;
 	m_style.h.structSize = static_cast<int>(sizeof(PdfEditAnnotStyle));
 	m_style.h.version = PDF_EDIT_API_VERSION;
+	clearSelection();
 	cancelGesture();
 	setAttribute(Qt::WA_TransparentForMouseEvents, m_tool == 0);
 	setCursor(m_tool == 0 ? Qt::ArrowCursor : Qt::CrossCursor);
@@ -86,6 +89,9 @@ void PdfEditOverlay::setTool(int tool, const PdfEditAnnotStyle &style)
 
 void PdfEditOverlay::refreshFromPreview()
 {
+	if (m_selectionPage >= 0 && m_preview && m_selectionPage >= m_preview->pageCount()) {
+		clearSelection();
+	}
 	if (m_textEditor && m_preview) {
 		const QRectF pr = m_preview->pageRectInCanvas(m_textPage);
 		if (pr.isEmpty()) {
@@ -165,11 +171,39 @@ void PdfEditOverlay::reportError(const QString &msg)
 	if (!msg.isEmpty()) emit errorOccurred(msg);
 }
 
+void PdfEditOverlay::clearSelection()
+{
+	if (m_selectionQuads.isEmpty() && m_selectionPage < 0) return;
+	m_selectionQuads.clear();
+	m_selectionPage = -1;
+	if (m_backend) m_backend->notifySelectionChanged();
+	update();
+}
+
 void PdfEditOverlay::paintEvent(QPaintEvent *event)
 {
 	Q_UNUSED(event);
 	QPainter p(this);
 	p.setRenderHint(QPainter::Antialiasing, true);
+
+	if (m_selectionPage >= 0 && !m_selectionQuads.isEmpty() && m_preview) {
+		const QRectF pr = m_preview->pageRectInCanvas(m_selectionPage);
+		const double s = m_preview->viewScale();
+		if (!pr.isEmpty() && s > 0.0) {
+			QColor fill(59, 130, 246, 80);
+			QColor stroke(37, 99, 235, 180);
+			for (const PdfEditQuad &q : m_selectionQuads) {
+				QPolygonF poly;
+				poly << QPointF(pr.left() + q.ul.x * s, pr.top() + q.ul.y * s)
+					 << QPointF(pr.left() + q.ur.x * s, pr.top() + q.ur.y * s)
+					 << QPointF(pr.left() + q.lr.x * s, pr.top() + q.lr.y * s)
+					 << QPointF(pr.left() + q.ll.x * s, pr.top() + q.ll.y * s);
+				p.setPen(QPen(stroke, 1.0));
+				p.setBrush(fill);
+				p.drawPolygon(poly);
+			}
+		}
+	}
 
 	if (m_tool == 5 && m_hasRedact) {
 		const QRectF cr = pageRectToCanvasRect(m_redactPage, m_redactRect);
@@ -351,9 +385,17 @@ void PdfEditOverlay::mouseReleaseEvent(QMouseEvent *event)
 
 	QString err;
 	if (m_tool == 1) {
-		// SELECT_TEXT：仅查询命中文字（M6 选区输出；不改文档）
+		// SELECT_TEXT：命中文字四角保留为选区（高亮绘制），并通知会话 selectionChanged
 		const QVector<PdfEditQuad> quads = m_backend->textQuadsInRect(m_active.page, pageRect);
-		if (quads.isEmpty()) reportError(QStringLiteral("选区内没有文字"));
+		if (quads.isEmpty()) {
+			clearSelection();
+			reportError(QStringLiteral("选区内没有文字"));
+		} else {
+			m_selectionPage = m_active.page;
+			m_selectionQuads = quads;
+			m_backend->notifySelectionChanged();
+			update();
+		}
 	} else if (m_tool == 2 || m_tool == 3 || m_tool == 4) {
 		const int kind = (m_tool == 2) ? 0 : (m_tool == 3 ? 1 : 2);
 		const QVector<PdfEditQuad> quads = m_backend->textQuadsInRect(m_active.page, pageRect);
@@ -475,6 +517,10 @@ void PdfEditOverlay::commitFormClick(const PageHit &hit)
 		if (!err.isEmpty()) reportError(err);
 		return;
 	}
+	if (type == 4) {
+		reportError(QStringLiteral("签名域不支持直接编辑"));
+		return;
+	}
 	QString newValue;
 	if (type == 1) {
 		// 复选框：Off/false → Yes，否则 Off
@@ -483,6 +529,27 @@ void PdfEditOverlay::commitFormClick(const PageHit &hit)
 						   value.compare(QStringLiteral("false"), Qt::CaseInsensitive) == 0 ||
 						   value == QLatin1String("0");
 		newValue = isOff ? QStringLiteral("Yes") : QStringLiteral("Off");
+	} else if (type == 2 || type == 3) {
+		// 单选/下拉：只列出后端返回的字段选项，不再允许自由输入
+		QVector<QString> options;
+		if (!m_backend->formFieldOptions(name, options, err)) {
+			reportError(err.isEmpty() ? QStringLiteral("读取字段选项失败") : err);
+			return;
+		}
+		if (options.isEmpty()) {
+			reportError(QStringLiteral("该字段没有可选项"));
+			return;
+		}
+		QStringList items;
+		int cur = 0;
+		for (int i = 0; i < options.size(); ++i) {
+			items << options.at(i);
+			if (options.at(i) == value) cur = i;
+		}
+		bool ok = false;
+		newValue = QInputDialog::getItem(this, QStringLiteral("选择表单字段"), name,
+										 items, cur, false, &ok);
+		if (!ok || newValue.isEmpty()) return;
 	} else {
 		bool ok = false;
 		newValue = QInputDialog::getText(this, QStringLiteral("填写表单字段"), name,

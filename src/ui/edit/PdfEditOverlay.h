@@ -54,6 +54,7 @@ private:
 	QRectF canvasRectToPageRect(const PageHit &hit, const QRectF &canvasRect) const;
 	QRectF pageRectToCanvasRect(int page, const QRectF &pageRect) const;
 	void reportError(const QString &msg);
+	void clearSelection();
 
 	void beginTextBox(const PageHit &hit, const QRectF &pageRect);
 	void finishTextEditor(bool commit);
@@ -75,6 +76,10 @@ private:
 	// INK 手势：页面坐标点序列
 	int m_inkPage = -1;
 	QVector<QPointF> m_inkPoints;
+
+	// SELECT_TEXT M6 文本选区（页面坐标四角；用于高亮显示与选区变更回调）
+	QVector<PdfEditQuad> m_selectionQuads;
+	int m_selectionPage = -1;
 
 	// REDACT_RECT M6 选区（仅维护/输出，不执行脱敏）
 	bool m_hasRedact = false;

@@ -9,6 +9,7 @@
 
 #include <mupdf/pdf.h>
 
+#include <algorithm>
 #include <cstdlib>
 
 namespace scpdf {
@@ -76,6 +77,8 @@ void PdfEditSession::close()
 	m_modified = false;
 	m_documentEncrypted = false;
 	m_baseline = QByteArray();
+	clearPreviewDirty();
+	m_batchChanged = false;
 	m_lastCode = PDF_EDIT_OK;
 	m_lastMsg.clear();
 }
@@ -346,7 +349,7 @@ bool PdfEditSession::setPageRotation(int page, int degrees, QString &err)
 		return fail(PDF_EDIT_ERR_INTERNAL,
 					QStringLiteral("写入页旋转失败（page=%1）").arg(page), err);
 	}
-	markModified();
+	markStructureModified();
 	return true;
 }
 
@@ -386,7 +389,8 @@ bool PdfEditSession::setMetadata(const QString &key, const QString &value, QStri
 		if (!m_inBatch && !m_undo.isEmpty()) m_undo.removeLast();
 		return fail(PDF_EDIT_ERR_INTERNAL, QStringLiteral("写入元数据失败"), err);
 	}
-	markModified();
+	// 元数据不影响页面外观：照常发变更回调/记号，但不触发预览重绘
+	markModifiedInternal(-2, false);
 	return true;
 }
 
@@ -519,6 +523,7 @@ bool PdfEditSession::undo()
 	}
 	// 撤销到底（undo 空了）就回到了基线状态
 	m_modified = !m_undo.isEmpty();
+	invalidatePreviewAll(true);
 	notifyChanged(1);
 	schedulePreviewRefresh();
 	return true;
@@ -553,6 +558,7 @@ bool PdfEditSession::redo()
 		return false;
 	}
 	m_modified = true;
+	invalidatePreviewAll(true);
 	notifyChanged(1);
 	schedulePreviewRefresh();
 	return true;
@@ -607,7 +613,7 @@ bool PdfEditSession::endBatch(QString &err)
 	if (m_batchChanged) {
 		m_batchChanged = false;
 		notifyChanged(0);
-		schedulePreviewRefresh();
+		if (m_previewDirty) schedulePreviewRefresh();
 	}
 	err.clear();
 	return true;
@@ -628,6 +634,7 @@ bool PdfEditSession::cancelBatch(QString &err)
 	}
 	m_modified = !m_undo.isEmpty();
 	m_batchChanged = false;
+	invalidatePreviewAll(true);
 	notifyChanged(0);
 	schedulePreviewRefresh();
 	return true;
@@ -723,6 +730,56 @@ bool PdfEditSession::setFormFieldValue(const QString &fieldName, const QString &
 	}
 }
 
+FormHitStatus PdfEditSession::findFormFieldAt(int page, double x, double y,
+											QString &name, QString &value, int &type, QString &err)
+{
+	name.clear();
+	value.clear();
+	type = 0;
+	err.clear();
+	if (!valid()) {
+		fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+		return FormHitError;
+	}
+	FormFieldRecord rec;
+	std::string opErr;
+	const FormHitStatus st = formFindFieldAt(m_ctx.get(), m_doc, page, x, y, rec, opErr);
+	if (st == FormHitError) {
+		fail(PDF_EDIT_ERR_INTERNAL,
+			 opErr.empty() ? QStringLiteral("查询表单字段失败") : QString::fromUtf8(opErr.c_str()), err);
+		return st;
+	}
+	if (st == FormHitNone) {
+		m_lastCode = PDF_EDIT_OK;
+		m_lastMsg.clear();
+		return st;
+	}
+	name = QString::fromUtf8(rec.name.c_str());
+	value = QString::fromUtf8(rec.value.c_str());
+	type = rec.type;
+	m_lastCode = PDF_EDIT_OK;
+	m_lastMsg.clear();
+	return st;
+}
+
+bool PdfEditSession::formFieldOptions(const QString &fieldName, QVector<QString> &options, QString &err)
+{
+	options.clear();
+	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (fieldName.trimmed().isEmpty()) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("字段名不能为空"), err);
+	std::vector<std::string> opts;
+	std::string opErr;
+	if (!scpdf::formFieldOptions(m_ctx.get(), m_doc, fieldName.toUtf8().toStdString(), opts, opErr)) {
+		return fail(PDF_EDIT_ERR_INTERNAL,
+					opErr.empty() ? QStringLiteral("读取字段选项失败") : QString::fromUtf8(opErr.c_str()), err);
+	}
+	for (const std::string &s : opts) options.append(QString::fromUtf8(s.c_str()));
+	err.clear();
+	m_lastCode = PDF_EDIT_OK;
+	m_lastMsg.clear();
+	return true;
+}
+
 bool PdfEditSession::flattenForm(int flags, QString &err)
 {
 	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
@@ -794,7 +851,11 @@ bool PdfEditSession::bindPreview(PreviewReloadFn reload, QString &err)
 	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
 	if (!reload) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("预览刷新回调为空"), err);
 	m_previewReload = std::move(reload);
-	m_previewDirty = false;
+	if (m_previewDirty && m_autoPreviewRefresh) {
+		schedulePreviewRefresh();
+	} else if (!m_previewDirty) {
+		clearPreviewDirty();
+	}
 	err.clear();
 	m_lastCode = PDF_EDIT_OK;
 	m_lastMsg.clear();
@@ -804,13 +865,41 @@ bool PdfEditSession::bindPreview(PreviewReloadFn reload, QString &err)
 void PdfEditSession::unbindPreview()
 {
 	stopPreviewTimer();
+	// 若还有仅通过脏页渲染器更新、尚未写回预览引擎文档的修改，解绑前强制整篇重载一次，
+	// 保证移除渲染器后预览仍停留在最新编辑结果（失败忽略，不覆盖最后一次业务错误）。
+	bool flushDirty = m_previewReload && m_previewDirty;
+	if (flushDirty && m_previewFlushCheck) flushDirty = m_previewFlushCheck();
+	if (flushDirty) {
+		const int keepCode = m_lastCode;
+		const QString keepMsg = m_lastMsg;
+		m_forceFullPreview = true;
+		QString ignored;
+		refreshPreview(ignored);
+		m_forceFullPreview = false;
+		m_lastCode = keepCode;
+		m_lastMsg = keepMsg;
+	}
+	m_previewDirtyFn = nullptr;
+	m_previewFlushCheck = nullptr;
 	m_previewReload = nullptr;
-	m_previewDirty = false;
+	clearPreviewDirty();
 	if (m_previewCleanup) {
 		const auto cleanup = m_previewCleanup;
 		m_previewCleanup = nullptr;
 		cleanup();
 	}
+}
+
+void PdfEditSession::setAutoPreviewRefresh(bool enabled)
+{
+	if (m_autoPreviewRefresh == enabled) return;
+	m_autoPreviewRefresh = enabled;
+	if (!enabled) {
+		stopPreviewTimer();
+		return;
+	}
+	// 关闭期间累积的脏页/结构变更在重新开启时立即补刷
+	if (m_previewDirty && m_previewReload) schedulePreviewRefresh();
 }
 
 void PdfEditSession::setToolSink(std::function<void(int, const PdfEditAnnotStyle &)> sink)
@@ -826,7 +915,16 @@ bool PdfEditSession::setTool(int tool, const PdfEditAnnotStyle *annotStyle, QStr
 	m_toolStyle = PdfEditAnnotStyle{};
 	m_toolStyle.h.structSize = static_cast<int>(sizeof(PdfEditAnnotStyle));
 	m_toolStyle.h.version = PDF_EDIT_API_VERSION;
-	if (annotStyle) m_toolStyle = *annotStyle;
+	const char *fontPath = nullptr;
+	if (annotStyle) {
+		fontPath = annotStyle->fontPath;
+		m_toolStyle = *annotStyle;
+		m_toolStyle.h.structSize = static_cast<int>(sizeof(PdfEditAnnotStyle));
+		m_toolStyle.h.version = PDF_EDIT_API_VERSION;
+	}
+	// TEXTBOX 字体请求可能是宿主临时字符串：复制到会话缓冲并让 m_toolStyle 指向它
+	m_toolFontPath = fontPath ? QByteArray(fontPath) : QByteArray();
+	m_toolStyle.fontPath = fontPath ? m_toolFontPath.constData() : nullptr;
 	if (m_toolSink) {
 		const auto sink = m_toolSink;
 		sink(m_tool, m_toolStyle);
@@ -849,7 +947,10 @@ void PdfEditSession::notifyChanged(int reason)
 	m_inNotify = true;
 	const PdfEditChangedCallback cb = m_changedCb;
 	void *const ud = m_changedUser;
-	if (cb) cb(reinterpret_cast<PdfEditHandle>(this), reason, ud);
+	PdfEditHandle pub = reinterpret_cast<PdfEditHandle>(m_publicHandle ? m_publicHandle : static_cast<void *>(this));
+	m_callbackDepth++;
+	if (cb) cb(pub, reason, ud);
+	m_callbackDepth--;
 	m_inNotify = false;
 }
 
@@ -862,24 +963,83 @@ void PdfEditSession::setProgressCallback(PdfEditProgressCallback cb, void *userD
 bool PdfEditSession::progressCancelled(int done, int total, const char *stage)
 {
 	if (!m_progressCb) return false;
-	return m_progressCb(done, total, stage ? stage : "", m_progressUser) != 0;
+	m_callbackDepth++;
+	const bool cancelled = m_progressCb(done, total, stage ? stage : "", m_progressUser) != 0;
+	m_callbackDepth--;
+	return cancelled;
+}
+
+void PdfEditSession::clearPreviewDirty()
+{
+	m_previewDirty = false;
+	m_structureDirty = false;
+	m_allPagesDirty = false;
+	m_dirtyPages.clear();
+}
+
+void PdfEditSession::invalidatePreviewAll(bool structure)
+{
+	m_allPagesDirty = true;
+	m_dirtyPages.clear();
+	if (structure) m_structureDirty = true;
+	m_previewDirty = true;
+}
+
+void PdfEditSession::markModifiedInternal(int dirtyPage, bool structure)
+{
+	m_modified = true;
+	if (structure) {
+		m_structureDirty = true;
+		m_allPagesDirty = true;
+		m_dirtyPages.clear();
+	} else if (dirtyPage >= 0) {
+		m_dirtyPages.insert(dirtyPage);
+	} else if (dirtyPage == -1) {
+		m_allPagesDirty = true;
+	}
+	if (dirtyPage != -2) m_previewDirty = true;
+	if (m_inBatch) {
+		m_batchChanged = true;
+		return;
+	}
+	notifyChanged(0);
+	if (dirtyPage != -2) schedulePreviewRefresh();
 }
 
 void PdfEditSession::markModified()
 {
-	m_modified = true;
-	if (m_inBatch) {
-		m_batchChanged = true;
-		m_previewDirty = true;
-		return;
-	}
-	notifyChanged(0);
-	schedulePreviewRefresh();
+	markModifiedInternal(-1, false);
+}
+
+void PdfEditSession::markModifiedPage(int page)
+{
+	markModifiedInternal(page, false);
+}
+
+void PdfEditSession::markStructureModified()
+{
+	markModifiedInternal(-1, true);
 }
 
 void PdfEditSession::markSelectionChanged()
 {
 	notifyChanged(2);
+}
+
+QVector<int> PdfEditSession::dirtyPageList() const
+{
+	QVector<int> pages;
+	if (m_allPagesDirty) {
+		pages.reserve(m_pageCount);
+		for (int i = 0; i < m_pageCount; ++i) pages.append(i);
+		return pages;
+	}
+	pages.reserve(m_dirtyPages.size());
+	for (int p : m_dirtyPages) {
+		if (p >= 0 && p < m_pageCount) pages.append(p);
+	}
+	std::sort(pages.begin(), pages.end());
+	return pages;
 }
 
 void PdfEditSession::schedulePreviewRefresh()
@@ -889,11 +1049,12 @@ void PdfEditSession::schedulePreviewRefresh()
 		m_previewDirty = true;
 		return;
 	}
+	if (!m_previewDirty) return;
 	if (!m_previewTimer) {
 		m_previewTimer = new QTimer();
 		m_previewTimer->setSingleShot(true);
 		QObject::connect(m_previewTimer, &QTimer::timeout, m_previewTimer, [this]() {
-			if (!m_previewReload || !m_autoPreviewRefresh) return;
+			if (!m_previewReload || !m_autoPreviewRefresh || !m_previewDirty) return;
 			QString ignored;
 			refreshPreview(ignored);
 		});
@@ -914,8 +1075,25 @@ bool PdfEditSession::refreshPreview(QString &err)
 {
 	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
 	if (!m_previewReload) return fail(PDF_EDIT_ERR_STATE, QStringLiteral("未绑定预览"), err);
+	stopPreviewTimer();
+
+	// M6 复审：普通内容级修改优先交给预览侧脏页局部刷新（渲染器直读工作副本，不清空其它页缓存、
+	// 不整篇序列化/重载）；页树/尺寸/结构变化、强制刷新或预览未加载文档时再走整篇明文重载。
+	if (!m_forceFullPreview && !m_structureDirty && m_previewDirtyFn) {
+		const QVector<int> pages = dirtyPageList();
+		if (!pages.isEmpty() && m_previewDirtyFn(pages)) {
+			m_dirtyPages.clear();
+			m_allPagesDirty = false;
+			m_previewDirty = false;
+			err.clear();
+			m_lastCode = PDF_EDIT_OK;
+			m_lastMsg.clear();
+			return true;
+		}
+	}
 
 	// 预览刷新绝不走子集化（避免每次编辑都临时裁剪字体）；与 Save 一致去加密输出明文 buffer
+	// （保留原加密的 PDF 若直接导出加密字节，预览无密码打开会失败）
 	PdfEditSaveOptions o = pdfEditDefaultSaveOptions();
 	o.mode = 1;
 	o.garbage = 0;
@@ -926,11 +1104,13 @@ bool PdfEditSession::refreshPreview(QString &err)
 	QByteArray data;
 	if (!serializeCurrent(o, data, err, /*subsetFonts=*/false)) return false;
 	QString hookErr;
+	if (!m_previewReload) return fail(PDF_EDIT_ERR_STATE, QStringLiteral("未绑定预览"), err);
 	if (!m_previewReload(data, hookErr)) {
 		return fail(PDF_EDIT_ERR_INTERNAL,
 					hookErr.isEmpty() ? QStringLiteral("预览重载失败") : hookErr, err);
 	}
-	m_previewDirty = false;
+	clearPreviewDirty();
+	m_forceFullPreview = false;
 	err.clear();
 	m_lastCode = PDF_EDIT_OK;
 	m_lastMsg.clear();

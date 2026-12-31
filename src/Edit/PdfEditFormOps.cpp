@@ -8,6 +8,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace scpdf {
 
@@ -52,6 +53,17 @@ std::string fieldValueOf(fz_context *ctx, pdf_annot *w)
 	return v ? std::string(v) : std::string();
 }
 
+// 按钮 on-state 名；无有效 on-state 时回退 Yes
+std::string buttonOnName(fz_context *ctx, pdf_annot *w)
+{
+	pdf_obj *onObj = pdf_button_field_on_state(ctx, pdf_annot_obj(ctx, w));
+	if (onObj) {
+		const char *nm = pdf_to_name(ctx, onObj);
+		if (nm && *nm && std::strcmp(nm, "Off") != 0) return std::string(nm);
+	}
+	return std::string("Yes");
+}
+
 // 校验并归一化复选框值；返回空串表示非法
 std::string normalizeCheckbox(fz_context *ctx, pdf_annot *w, const std::string &value)
 {
@@ -64,14 +76,7 @@ std::string normalizeCheckbox(fz_context *ctx, pdf_annot *w, const std::string &
 	} else {
 		return std::string();   // 非法布尔值
 	}
-
-	std::string onName = "Yes";
-	pdf_obj *fieldObj = pdf_annot_obj(ctx, w);
-	pdf_obj *onObj = pdf_button_field_on_state(ctx, fieldObj);
-	if (onObj) {
-		const char *nm = pdf_to_name(ctx, onObj);
-		if (nm && *nm && std::strcmp(nm, "Off") != 0) onName = nm;
-	}
+	const std::string onName = buttonOnName(ctx, w);
 	return on ? onName : std::string("Off");
 }
 
@@ -87,6 +92,28 @@ bool choiceValueAllowed(fz_context *ctx, pdf_annot *w, const std::string &value)
 		if ((ev && value == ev) || (disp && value == disp)) return true;
 	}
 	return false;
+}
+
+// 读取某页 widget 的选择项：单选收集 on-state，下拉/列表收集 /Opt 显示值
+void appendWidgetOptions(fz_context *ctx, pdf_annot *w, int fieldType,
+						 std::vector<std::string> &out, std::unordered_set<std::string> &seen)
+{
+	auto addOne = [&](const char *s) {
+		if (!s || !*s) return;
+		std::string v(s);
+		if (seen.insert(v).second) out.push_back(v);
+	};
+	pdf_obj *fieldObj = pdf_annot_obj(ctx, w);
+	if (fieldType == 2) {
+		addOne(buttonOnName(ctx, w).c_str());
+	} else if (fieldType == 3) {
+		const int n = pdf_choice_field_option_count(ctx, fieldObj);
+		for (int i = 0; i < n; ++i) {
+			const char *disp = pdf_choice_field_option(ctx, fieldObj, 0, i);
+			const char *exp = pdf_choice_field_option(ctx, fieldObj, 1, i);
+			addOne((disp && *disp) ? disp : exp);
+		}
+	}
 }
 
 } // namespace
@@ -135,17 +162,20 @@ bool formListFields(fz_context *ctx, pdf_document *doc,
 					index[name] = out.size();
 					out.push_back(rec);
 				} else {
-					// 同名多 widget（单选组/跨页字段）：合并矩形与状态
+					// 同名多 widget：仅同页合并矩形；跨页字段 page=-1，rect 保留首个 widget
 					FormFieldRecord &rec = out[it->second];
-					if (rec.page != p) rec.page = -1;
-					const double nx0 = std::min(rec.x, static_cast<double>(r.x0));
-					const double ny0 = std::min(rec.y, static_cast<double>(r.y0));
-					const double nx1 = std::max(rec.x + rec.w, static_cast<double>(r.x1));
-					const double ny1 = std::max(rec.y + rec.h, static_cast<double>(r.y1));
-					rec.x = nx0;
-					rec.y = ny0;
-					rec.w = nx1 - nx0;
-					rec.h = ny1 - ny0;
+					if (rec.page == p) {
+						const double nx0 = std::min(rec.x, static_cast<double>(r.x0));
+						const double ny0 = std::min(rec.y, static_cast<double>(r.y0));
+						const double nx1 = std::max(rec.x + rec.w, static_cast<double>(r.x1));
+						const double ny1 = std::max(rec.y + rec.h, static_cast<double>(r.y1));
+						rec.x = nx0;
+						rec.y = ny0;
+						rec.w = nx1 - nx0;
+						rec.h = ny1 - ny0;
+					} else if (rec.page != -1) {
+						rec.page = -1;
+					}
 					rec.readOnly = rec.readOnly || ro;
 					if (rec.value.empty() && !value.empty()) rec.value = value;
 				}
@@ -174,45 +204,49 @@ FormSetStatus formSetFieldValue(fz_context *ctx, pdf_document *doc,
 
 	const int pages = pdf_count_pages(ctx, doc);
 	bool found = false;
-	bool readOnly = false;
-	int firstType = -1;
-	std::string effective = value;
-	std::string firstTypeError;
+	bool anyReadOnly = false;
+	bool anySignature = false;
+	int fieldType = -1;
+	bool invalidValue = false;
+	std::string invalidMsg;
 	bool failed = false;
 
-	// 第一遍：定位字段、检查只读/类型、校验并归一化值
-	for (int p = 0; p < pages && !failed && !found; ++p) {
+	// 第一遍：扫描同名全部 widget 做字段级校验（只读/签名/类型/选项），避免只校验首个 widget
+	bool checkboxValidated = false;
+	bool choiceAllowed = false;
+	bool choiceChecked = false;
+	std::unordered_set<std::string> radioStates;
+	bool radioSeen = false;
+
+	for (int p = 0; p < pages && !failed; ++p) {
 		pdf_page *pg = nullptr;
 		fz_var(pg);
 		fz_try(ctx) {
 			pg = pdf_load_page(ctx, doc, p);
 			for (pdf_annot *w = pdf_first_widget(ctx, pg); w; w = pdf_next_widget(ctx, w)) {
 				if (fieldNameOf(ctx, w) != name) continue;
-				found = true;
-				firstType = mapFieldType(ctx, w);
-				readOnly = pdf_widget_is_readonly(ctx, w) != 0;
-				if (readOnly) {
-					firstTypeError = "字段为只读";
-					break;
+				const int t = mapFieldType(ctx, w);
+				if (t < 0) continue;
+				if (!found) {
+					found = true;
+					fieldType = t;
 				}
-				if (firstType == 4 || pdf_widget_type(ctx, w) == PDF_WIDGET_TYPE_SIGNATURE) {
-					firstType = 4;
-					firstTypeError = "签名域不支持直接设值";
-					break;
-				}
-				if (firstType == 1) {
-					effective = normalizeCheckbox(ctx, w, value);
-					if (effective.empty()) {
-						firstType = -2;
-						firstTypeError = "复选框值应为 true/false（或 Yes/Off）";
+				if (pdf_widget_is_readonly(ctx, w) != 0) anyReadOnly = true;
+				if (t == 4 || pdf_widget_type(ctx, w) == PDF_WIDGET_TYPE_SIGNATURE) anySignature = true;
+				if (t == 1 && !checkboxValidated) {
+					checkboxValidated = true;
+					if (normalizeCheckbox(ctx, w, value).empty()) {
+						invalidValue = true;
+						invalidMsg = "复选框值应为 true/false（或 Yes/Off）";
 					}
-				} else if (firstType == 3) {
-					if (!choiceValueAllowed(ctx, w, value)) {
-						firstType = -2;
-						firstTypeError = "下拉/列表值不在字段选项内";
-					}
+				} else if (t == 3) {
+					choiceChecked = true;
+					if (choiceValueAllowed(ctx, w, value)) choiceAllowed = true;
+				} else if (t == 2) {
+					radioSeen = true;
+					const std::string on = buttonOnName(ctx, w);
+					if (!on.empty()) radioStates.insert(on);
 				}
-				break;
 			}
 		}
 		fz_catch(ctx) {
@@ -228,22 +262,34 @@ FormSetStatus formSetFieldValue(fz_context *ctx, pdf_document *doc,
 		err = "未找到表单字段: " + name;
 		return FormSetNotFound;
 	}
-	if (readOnly) {
-		err = firstTypeError;
-		return FormSetReadOnly;
-	}
-	if (firstType == 4) {
-		err = firstTypeError;
+	if (anySignature || fieldType == 4) {
+		err = "签名域不支持直接设值";
 		return FormSetUnsupported;
 	}
-	if (firstType == -2) {
-		err = firstTypeError;
+	if (anyReadOnly) {
+		err = "字段为只读";
+		return FormSetReadOnly;
+	}
+	if (fieldType == 3 && choiceChecked && !value.empty() && !choiceAllowed) {
+		invalidValue = true;
+		invalidMsg = "下拉/列表值不在字段选项内";
+	}
+	if (fieldType == 2 && radioSeen && !value.empty() && value != "Off" &&
+		radioStates.find(value) == radioStates.end()) {
+		invalidValue = true;
+		invalidMsg = "单选值不在字段选项内";
+	}
+	if (invalidValue) {
+		err = invalidMsg;
 		return FormSetInvalidValue;
 	}
 
-	// 第二遍：写入同名全部 widget 并刷新页面外观
+	// 第二遍：写入同名全部 widget 并刷新页面外观；写入被拒与异常分开返回
 	bool wrote = false;
-	for (int p = 0; p < pages && !failed; ++p) {
+	bool rejected = false;
+	bool hitReadOnly = false;
+	std::string rejectMsg;
+	for (int p = 0; p < pages && !failed && !rejected; ++p) {
 		pdf_page *pg = nullptr;
 		fz_var(pg);
 		fz_try(ctx) {
@@ -252,19 +298,27 @@ FormSetStatus formSetFieldValue(fz_context *ctx, pdf_document *doc,
 			for (pdf_annot *w = pdf_first_widget(ctx, pg); w; w = pdf_next_widget(ctx, w)) {
 				if (fieldNameOf(ctx, w) != name) continue;
 				if (pdf_widget_is_readonly(ctx, w)) {
-					readOnly = true;
+					hitReadOnly = true;
 					continue;
 				}
 				const enum pdf_widget_type t = pdf_widget_type(ctx, w);
 				if (t == PDF_WIDGET_TYPE_SIGNATURE) continue;
+				std::string effective = value;
+				if (t == PDF_WIDGET_TYPE_CHECKBOX) {
+					effective = normalizeCheckbox(ctx, w, value);
+					if (effective.empty()) {
+						rejected = true;
+						rejectMsg = "复选框值应为 true/false（或 Yes/Off）";
+						break;
+					}
+				}
 				const int rc = pdf_set_annot_field_value(ctx, doc, w, effective.c_str(), 1);
 				if (rc == 0) {
 					// 部分 MuPDF 版本对“值未变化”也返回 0；再确认实际值
 					const std::string now = fieldValueOf(ctx, w);
 					if (now != effective) {
-						firstType = -2;
-						firstTypeError = "MuPDF 拒绝写入该字段值";
-						failed = true;
+						rejected = true;
+						rejectMsg = "MuPDF 拒绝写入该字段值";
 						break;
 					}
 				}
@@ -272,7 +326,7 @@ FormSetStatus formSetFieldValue(fz_context *ctx, pdf_document *doc,
 				touched = true;
 				wrote = true;
 			}
-			if (!failed && touched) pdf_update_page(ctx, pg);
+			if (!failed && !rejected && touched) pdf_update_page(ctx, pg);
 		}
 		fz_catch(ctx) {
 			failed = true;
@@ -282,23 +336,123 @@ FormSetStatus formSetFieldValue(fz_context *ctx, pdf_document *doc,
 		if (pg) pdf_drop_page(ctx, pg);
 	}
 
-	if (failed) {
-		if (err.empty()) err = firstTypeError;
-		return FormSetError;
+	if (failed) return FormSetError;
+	if (rejected) {
+		err = rejectMsg;
+		return FormSetInvalidValue;
 	}
-	if (readOnly && !wrote) {
+	if (hitReadOnly) {
 		err = "字段为只读";
 		return FormSetReadOnly;
-	}
-	if (firstType == -2) {
-		err = firstTypeError;
-		return FormSetInvalidValue;
 	}
 	if (!wrote) {
 		err = "字段不可写入";
 		return FormSetUnsupported;
 	}
 	return FormSetOk;
+}
+
+FormHitStatus formFindFieldAt(fz_context *ctx, pdf_document *doc, int page,
+							  double x, double y, FormFieldRecord &out, std::string &err)
+{
+	out = FormFieldRecord{};
+	err.clear();
+	if (!ctx || !doc) {
+		err = "表单命中参数非法";
+		return FormHitError;
+	}
+	const int pages = pdf_count_pages(ctx, doc);
+	if (page < 0 || page >= pages) {
+		err = "page 越界";
+		return FormHitError;
+	}
+
+	FormHitStatus status = FormHitNone;
+	pdf_page *pg = nullptr;
+	bool failed = false;
+	fz_var(pg);
+	fz_try(ctx) {
+		pg = pdf_load_page(ctx, doc, page);
+		for (pdf_annot *w = pdf_first_widget(ctx, pg); w; w = pdf_next_widget(ctx, w)) {
+			const int t = mapFieldType(ctx, w);
+			if (t < 0) continue;
+			const fz_rect r = pdf_bound_widget(ctx, w);
+			if (x < static_cast<double>(r.x0) || x > static_cast<double>(r.x1) ||
+				y < static_cast<double>(r.y0) || y > static_cast<double>(r.y1)) {
+				continue;
+			}
+			out.page = page;
+			out.x = static_cast<double>(r.x0);
+			out.y = static_cast<double>(r.y0);
+			out.w = static_cast<double>(r.x1 - r.x0);
+			out.h = static_cast<double>(r.y1 - r.y0);
+			out.type = t;
+			out.readOnly = pdf_widget_is_readonly(ctx, w) != 0;
+			out.name = fieldNameOf(ctx, w);
+			out.value = fieldValueOf(ctx, w);
+			if (out.name.empty()) {
+				status = FormHitNone;
+				continue;
+			}
+			if (out.type == 4) status = FormHitSignature;
+			else if (out.readOnly) status = FormHitReadOnly;
+			else status = FormHitOk;
+			break;
+		}
+	}
+	fz_catch(ctx) {
+		failed = true;
+		const char *m = fz_caught_message(ctx);
+		err = m ? m : "查询表单命中失败";
+	}
+	if (pg) pdf_drop_page(ctx, pg);
+	if (failed) return FormHitError;
+	return status;
+}
+
+bool formFieldOptions(fz_context *ctx, pdf_document *doc, const std::string &name,
+					  std::vector<std::string> &out, std::string &err)
+{
+	out.clear();
+	err.clear();
+	if (!ctx || !doc || name.empty()) {
+		err = "字段名不能为空";
+		return false;
+	}
+	const int pages = pdf_count_pages(ctx, doc);
+	int fieldType = -1;
+	bool failed = false;
+	std::unordered_set<std::string> seen;
+	for (int p = 0; p < pages && !failed; ++p) {
+		pdf_page *pg = nullptr;
+		fz_var(pg);
+		fz_try(ctx) {
+			pg = pdf_load_page(ctx, doc, p);
+			for (pdf_annot *w = pdf_first_widget(ctx, pg); w; w = pdf_next_widget(ctx, w)) {
+				if (fieldNameOf(ctx, w) != name) continue;
+				const int t = mapFieldType(ctx, w);
+				if (t < 0) continue;
+				if (fieldType < 0) fieldType = t;
+				if (t == 2 || t == 3) {
+					appendWidgetOptions(ctx, w, t, out, seen);
+				} else if (t == 1) {
+					// 复选框只提供 Off/on 二态，不进入下拉选项
+				}
+			}
+		}
+		fz_catch(ctx) {
+			failed = true;
+			const char *m = fz_caught_message(ctx);
+			err = m ? m : "读取字段选项失败";
+		}
+		if (pg) pdf_drop_page(ctx, pg);
+	}
+	if (failed) {
+		out.clear();
+		return false;
+	}
+	(void)fieldType;
+	return true;
 }
 
 FormFlattenStatus formFlatten(fz_context *ctx, pdf_document *doc, int flags,

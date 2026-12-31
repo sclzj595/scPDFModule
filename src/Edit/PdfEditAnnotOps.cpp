@@ -193,7 +193,7 @@ bool PdfEditSession::addTextMarkup(int page, const PdfEditQuad *quads, int quadC
 		return fail(PDF_EDIT_ERR_INTERNAL,
 					msg.isEmpty() ? QStringLiteral("添加文本标记失败") : msg, err);
 	}
-	markModified();
+	markModifiedPage(page);
 	return true;
 }
 
@@ -249,7 +249,7 @@ bool PdfEditSession::addTextAnnot(int page, PdfEditPoint at, const QString &text
 		return fail(PDF_EDIT_ERR_INTERNAL,
 					msg.isEmpty() ? QStringLiteral("添加便签失败") : msg, err);
 	}
-	markModified();
+	markModifiedPage(page);
 	return true;
 }
 
@@ -347,7 +347,7 @@ bool PdfEditSession::addFreeText(int page, PdfEditRect rect, const QString &text
 		return fail(PDF_EDIT_ERR_INTERNAL,
 					msg.isEmpty() ? QStringLiteral("添加 FreeText 失败") : msg, err);
 	}
-	markModified();
+	markModifiedPage(page);
 	return true;
 }
 
@@ -415,7 +415,7 @@ bool PdfEditSession::addInk(int page, const PdfEditPoint *points, int pointCount
 		return fail(PDF_EDIT_ERR_INTERNAL,
 					msg.isEmpty() ? QStringLiteral("添加手绘失败") : msg, err);
 	}
-	markModified();
+	markModifiedPage(page);
 	return true;
 }
 
@@ -488,7 +488,7 @@ bool PdfEditSession::addShape(int page, int shape, PdfEditRect rect, const PdfEd
 		return fail(PDF_EDIT_ERR_INTERNAL,
 					msg.isEmpty() ? QStringLiteral("添加形状失败") : msg, err);
 	}
-	markModified();
+	markModifiedPage(page);
 	return true;
 }
 
@@ -642,7 +642,7 @@ bool PdfEditSession::deleteAnnotation(int page, int annotIndex, QString &err)
 		return fail(PDF_EDIT_ERR_INTERNAL,
 					msg.isEmpty() ? QStringLiteral("删除注解失败") : msg, err);
 	}
-	markModified();
+	markModifiedPage(page);
 	return true;
 }
 

@@ -238,6 +238,8 @@ bool PdfPreviewWidget::eventFilter(QObject *watched, QEvent *event)
 
 bool PdfPreviewWidget::loadPdf(const QString &pdfPath, QString &errorMsg)
 {
+	// 新文档加载时解除旧的编辑会话渲染器；reloadFromMemory 保留（编辑会话绑定期间重载）
+	m_editPageRenderer = nullptr;
 	scpdf::PdfOpenOptions opt;
 	opt.engine = m_engine;   // Auto 时由 PdfEngineFactory 读取 scChatPdf.ini 并自动回退
 
@@ -261,6 +263,7 @@ bool PdfPreviewWidget::loadPdf(const QString &pdfPath, QString &errorMsg)
 
 bool PdfPreviewWidget::loadFromMemory(const QByteArray &data, QString &errorMsg)
 {
+	m_editPageRenderer = nullptr;
 	scpdf::PdfOpenOptions opt;
 	opt.engine = m_engine;
 	scpdf::PdfError err;
@@ -831,6 +834,46 @@ void PdfPreviewWidget::invalidateImageCache()
 	m_lruBytes = 0;
 }
 
+void PdfPreviewWidget::invalidatePageCache(int page)
+{
+	auto it = m_imgCache.find(page);
+	if (it != m_imgCache.end()) {
+		m_lruBytes -= it.value().bytes;
+		m_imgCache.erase(it);
+	}
+	m_lruOrder.removeOne(page);
+}
+
+void PdfPreviewWidget::setEditPageRenderer(EditPageRenderFn fn)
+{
+	m_editPageRenderer = std::move(fn);
+	invalidateImageCache();
+	if (m_canvas) m_canvas->update();
+	schedulePrerender();
+}
+
+void PdfPreviewWidget::clearEditPageRenderer()
+{
+	if (!m_editPageRenderer) return;
+	m_editPageRenderer = nullptr;
+	invalidateImageCache();
+	if (m_canvas) m_canvas->update();
+	schedulePrerender();
+}
+
+bool PdfPreviewWidget::refreshDirtyPages(const QVector<int> &pages)
+{
+	if (!m_pdfDoc || !m_editPageRenderer) return false;
+	for (int p : pages) {
+		if (p < 0 || p >= static_cast<int>(m_pageSizesPt.size())) return false;
+	}
+	for (int p : pages) invalidatePageCache(p);
+	if (m_canvas) m_canvas->update();
+	refreshEditOverlay();
+	schedulePrerender();
+	return true;
+}
+
 void PdfPreviewWidget::touchLru(int page)
 {
 	const int idx = m_lruOrder.indexOf(page);
@@ -873,17 +916,27 @@ QImage PdfPreviewWidget::pageImage(int page)
 		m_lruOrder.removeOne(page);
 	}
 
-	scpdf::PdfRenderSpec spec;
-	spec.page = page;
-	spec.targetSize = target;
-	spec.annotations = true;
-	spec.antialias = true;
+	QImage img;
+	if (m_editPageRenderer) {
+		QString renderErr;
+		img = m_editPageRenderer(page, target.width(), target.height(), renderErr);
+		if (!img.isNull() && img.size() != target) {
+			img = img.scaled(target, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+		}
+	}
+	if (img.isNull()) {
+		// 未绑定编辑会话渲染器或该页局部渲染失败时回退预览引擎自身文档
+		scpdf::PdfRenderSpec spec;
+		spec.page = page;
+		spec.targetSize = target;
+		spec.annotations = true;
+		spec.antialias = true;
 
-	scpdf::PdfRenderResult result;
-	scpdf::PdfError err;
-	if (!m_pdfDoc->render(spec, result, err) || result.image.isNull()) return QImage();
-
-	QImage img = result.image;
+		scpdf::PdfRenderResult result;
+		scpdf::PdfError err;
+		if (!m_pdfDoc->render(spec, result, err) || result.image.isNull()) return QImage();
+		img = result.image;
+	}
 	img.setDevicePixelRatio(dpr);
 
 	CachedImage entry;

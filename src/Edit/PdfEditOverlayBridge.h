@@ -34,7 +34,9 @@ public:
 				  double opacity, int keepAspect, QString &err) override;
 	bool findFormFieldAt(int page, const QPointF &pt, QString &name,
 						 QString &value, int &type, QString &err) override;
+	bool formFieldOptions(const QString &name, QVector<QString> &options, QString &err) override;
 	bool setFormFieldValue(const QString &name, const QString &value, QString &err) override;
+	void notifySelectionChanged() override;
 
 private:
 	PdfEditSession *m_session = nullptr;

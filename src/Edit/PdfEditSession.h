@@ -14,6 +14,7 @@
 #include "PdfEditRenderOps.h"
 
 #include <QByteArray>
+#include <QSet>
 #include <QString>
 #include <QVector>
 
@@ -138,6 +139,11 @@ public:
 	bool listFormFields(std::vector<FormFieldRecord> &out, QString &err);
 	// 设置字段值：更新同名全部 widget 并刷新外观；只读/签名/非法值返回对应错误码
 	bool setFormFieldValue(const QString &fieldName, const QString &value, QString &err);
+	// 按页面显示坐标精确命中实际 widget（overlay 表单点击用；不依赖合并后的字段矩形）
+	FormHitStatus findFormFieldAt(int page, double x, double y,
+								  QString &name, QString &value, int &type, QString &err);
+	// 单选/下拉字段可选值（UTF-8 文本；用于 overlay 选择框而非自由输入）
+	bool formFieldOptions(const QString &fieldName, QVector<QString> &options, QString &err);
 	// 展平表单：MuPDF pdf_bake_document 矢量烘焙（widgets 转页面内容并移除 AcroForm）
 	bool flattenForm(int flags, QString &err);
 	// 渲染工作副本指定页为 RGBA8888（page 0-based；缓冲由调用方 free）
@@ -146,15 +152,21 @@ public:
 
 	// ---- 预览联动 / 工具 / 回调（M6）----
 	using PreviewReloadFn = std::function<bool(const QByteArray &, QString &)>;
+	// 脏页钩子：返回 true 表示预览已用会话渲染器局部重绘指定页（免整篇序列化/重载）
+	using PreviewDirtyFn = std::function<bool(const QVector<int> &)>;
 	// 绑定预览刷新钩子（C API 层传入捕获 QPointer<PdfModuleCore> 的 lambda）
 	bool bindPreview(PreviewReloadFn reload, QString &err);
+	void setPreviewDirtySink(PreviewDirtyFn fn) { m_previewDirtyFn = std::move(fn); }
+	// 解绑前脏页回写检查：预览仍绑定本会话渲染器时才整篇重载（宿主已加载新文档则跳过）
+	void setPreviewFlushCheck(std::function<bool()> fn) { m_previewFlushCheck = std::move(fn); }
 	void unbindPreview();
-	void setAutoPreviewRefresh(bool enabled) { m_autoPreviewRefresh = enabled; }
+	// 打开自动刷新时若存在未刷新的脏页/结构变更，会立即补刷一次
+	void setAutoPreviewRefresh(bool enabled);
 	// 预览侧清理钩子（移除 overlay/释放桥接对象；unbind/close 时调用一次）
 	void setPreviewCleanup(std::function<void()> cleanup) { m_previewCleanup = std::move(cleanup); }
 	bool autoPreviewRefresh() const { return m_autoPreviewRefresh; }
 	bool hasPreview() const { return static_cast<bool>(m_previewReload); }
-	// 立即导出工作副本（非子集化）并交给预览重载
+	// 立即刷新预览：内容级变更优先走脏页局部刷新；页树/结构变更或显式强制时走明文整篇重载
 	bool refreshPreview(QString &err);
 	// 工具状态（0~13，见 scChatPdfEditApi.h）；style 可空保留默认
 	bool setTool(int tool, const PdfEditAnnotStyle *annotStyle, QString &err);
@@ -165,11 +177,17 @@ public:
 	// 变更回调（reason: 0 内容变化 1 undo/redo 状态 2 选区变化）
 	void setChangedCallback(PdfEditChangedCallback cb, void *userData);
 	void notifyChanged(int reason);
+	// 当前是否处于宿主回调（Changed/Progress）内（供 C API 判断 Close 是否需要延后销毁）
+	bool inCallback() const { return m_callbackDepth > 0; }
+	// C API 句柄包装指针（回调返回给宿主的 PdfEditHandle；直接使用 Session 时为空则回退 this）
+	void setPublicHandle(void *handle) { m_publicHandle = handle; }
 	// 长任务进度回调（返回非 0 取消）
 	void setProgressCallback(PdfEditProgressCallback cb, void *userData);
 	bool progressCancelled(int done, int total, const char *stage);
 	// 批量事务结束/回滚后补发一次变更与预览刷新
-	void markModified();
+	void markModified();                  // 内容变化：全部页脏（非结构变更）
+	void markModifiedPage(int page);      // 指定 0-based 页内容变化
+	void markStructureModified();         // 页树/旋转/裁剪等结构变化：下次整篇重载
 	void markSelectionChanged();
 
 	// ---- 序列化 / 保存 ----
@@ -199,6 +217,11 @@ private:
 	// 预览防抖定时器（100ms 单次触发；懒创建，close/析构释放）
 	void schedulePreviewRefresh();
 	void stopPreviewTimer();
+	// 预览脏状态助手
+	void markModifiedInternal(int dirtyPage, bool structure);
+	void invalidatePreviewAll(bool structure);
+	void clearPreviewDirty();
+	QVector<int> dirtyPageList() const;
 
 	MuPdfContext m_ctx;
 	PdfEditFontProvider m_fonts;        // M5：字体缓存/解析令牌；closeDoc 时必须先于 m_doc 释放
@@ -223,12 +246,21 @@ private:
 
 	// ---- M6：预览联动 / 工具 / 回调（私有实现区）----
 	PreviewReloadFn m_previewReload;
+	PreviewDirtyFn m_previewDirtyFn;
+	std::function<bool()> m_previewFlushCheck;
 	std::function<void()> m_previewCleanup;
 	QTimer *m_previewTimer = nullptr;
 	bool m_autoPreviewRefresh = true;
 	bool m_previewDirty = false;
+	bool m_structureDirty = false;       // 页数/尺寸/旋转/裁剪变化：需要整篇重载
+	bool m_allPagesDirty = false;        // 所有页内容脏（可走脏页钩子或整篇重载）
+	bool m_forceFullPreview = false;     // unbind/显式强制走整篇重载
+	QSet<int> m_dirtyPages;              // 内容级脏页（0-based）
 	bool m_batchChanged = false;
 	bool m_inNotify = false;
+	int m_callbackDepth = 0;             // 宿主回调嵌套深度（Changed/Progress）
+	void *m_publicHandle = nullptr;
+	QByteArray m_toolFontPath;           // m_toolStyle.fontPath 的持有缓冲
 
 	PdfEditChangedCallback m_changedCb = nullptr;
 	void *m_changedUser = nullptr;

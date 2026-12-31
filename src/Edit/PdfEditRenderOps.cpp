@@ -51,6 +51,7 @@ bool pdfEditRenderPageRGBA(fz_context *ctx, pdf_document *doc, int page,
 	fz_var(pix);
 	fz_var(dev);
 	failed = 0;
+	const int oldAa = fz_aa_level(ctx);
 
 	fz_try(ctx) {
 		pg = pdf_load_page(ctx, doc, page);
@@ -102,6 +103,8 @@ bool pdfEditRenderPageRGBA(fz_context *ctx, pdf_document *doc, int page,
 			fz_drop_device(ctx, dev);
 			dev = nullptr;
 		}
+		// M6 复审：恢复调用前的抗锯齿级别，避免污染同一 fz_context 的后续渲染
+		fz_set_aa_level(ctx, oldAa);
 	}
 	fz_catch(ctx) {
 		failed = 1;

@@ -14,6 +14,8 @@
   - PdfEdit_FlattenForm：进度取消、矢量烘焙、字段清空、文字保留、Undo/Redo 恢复
   - PdfEdit_SetProgressCallback：ExportBuffer / Save / FlattenForm 取消返回 CANCELLED
   - PdfEdit_SetTool / GetTool / SetAutoPreviewRefresh / RefreshPreview
+  - M6 复审：跨页同名字段 page=-1/rect 不跨页合并、扩展 AnnotStyle(fontPath/bold)、
+    Changed/Progress 回调内同步 Close 后安全销毁
   - 未 Attach 预览时的 PdfModule_Preview_LoadFromMemory / PdfEdit_BindPreview 状态码
   - 保存重开：字段值持久化、展平后重开无 AcroForm/字段
 """
@@ -65,6 +67,14 @@ class AnnotStyle(ctypes.Structure):
         ("fontSizePt", ctypes.c_double),
         ("alignment", ctypes.c_int),
         ("rotationDeg", ctypes.c_double),
+    ]
+
+
+class AnnotStyleExt(ctypes.Structure):
+    # M6 复审追加：TEXTBOX 字体请求与 bold（尾部可选字段）
+    _fields_ = AnnotStyle._fields_ + [
+        ("fontPath", ctypes.c_char_p),
+        ("bold", ctypes.c_int),
     ]
 
 
@@ -522,6 +532,16 @@ def test_tool_preview_and_errors(api, pdf_path, pdf_bytes):
     expect_eq(api["PdfEdit_SetTool"](h, 2, ctypes.byref(st)), OK,
               "SetTool with valid AnnotStyle OK")
     expect_eq(api["PdfEdit_GetTool"](h), 2, "GetTool returns 2 after style set")
+    ext = AnnotStyleExt()
+    ext.h.structSize = ctypes.sizeof(AnnotStyleExt)
+    ext.h.version = 1
+    ext.fontPath = b"@document"
+    ext.bold = 1
+    expect_eq(api["PdfEdit_SetTool"](h, 7, ctypes.byref(ext)), OK,
+              "SetTool extended AnnotStyle (fontPath/bold) OK")
+    expect_eq(api["PdfEdit_GetTool"](h), 7, "GetTool returns 7 after extended style")
+    expect_eq(api["PdfEdit_SetTool"](h, 2, ctypes.byref(st)), OK,
+              "SetTool restore old-size AnnotStyle OK")
 
     # 未绑定预览 / 未 Attach 时
     expect_eq(api["PdfEdit_SetAutoPreviewRefresh"](h, 1), OK, "SetAutoPreviewRefresh OK")
@@ -549,6 +569,106 @@ def test_tool_preview_and_errors(api, pdf_path, pdf_bytes):
     api["PdfEdit_Close"](h)
 
 
+def make_shared_field_pdf():
+    """两页各有一个同名 widget：用于验证 ListFormFields page=-1 且 rect 不跨页合并。"""
+    objs = {
+        1: b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 8 0 R] >> >>",
+        2: b"<< /Type /Pages /Kids [3 0 R 7 0 R] /Count 2 >>",
+        3: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 5 0 R >> >> /Annots [4 0 R] >>",
+        4: b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (shared) /V (one) /Rect [50 50 150 90] /P 3 0 R /DA (/Helv 12 Tf 0 g) /F 4 >>",
+        5: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        7: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 500] /Resources << /Font << /F1 5 0 R >> >> /Annots [8 0 R] >>",
+        8: b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (shared) /V (one) /Rect [300 400 400 440] /P 7 0 R /DA (/Helv 12 Tf 0 g) /F 4 >>",
+    }
+    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offs = {}
+    for n in sorted(objs):
+        offs[n] = len(out)
+        out += f"{n} 0 obj\n".encode() + objs[n] + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 9\n0000000000 65535 f \n"
+    for n in range(1, 9):
+        if n in offs:
+            out += f"{offs[n]:010d} 00000 n \n".encode()
+        else:
+            out += b"0000000000 65535 f \n"
+    out += f"trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    return bytes(out)
+
+
+def test_shared_field_metadata(api, tmpdir):
+    print("== test_shared_field_metadata ==")
+    path = os.path.join(tmpdir, "m6_shared_fields.pdf")
+    with open(path, "wb") as f:
+        f.write(make_shared_field_pdf())
+    rc, h, err = open_edit(api, path)
+    check(rc == OK and h.value, f"open shared-field pdf rc={rc} err={err}")
+    rc, fields = list_fields(api, h)
+    expect_eq((rc, len(fields)), (OK, 1), "cross-page same-name field dedup to 1")
+    if fields:
+        f = fields[0]
+        expect_eq(f["page"], -1, "cross-page field page=-1")
+        check(abs(f["rect"][0] - 50.0) < 0.6 and abs(f["rect"][1] - 210.0) < 0.6
+              and abs(f["rect"][2] - 100.0) < 0.6 and abs(f["rect"][3] - 40.0) < 0.6,
+              f"cross-page rect keeps first widget display rect (got {f['rect']})")
+    expect_eq(api["PdfEdit_SetFormFieldValue"](h, b"shared", "两页都改".encode("utf-8")),
+              OK, "set cross-page shared field OK")
+    rc, fields = list_fields(api, h)
+    check(bool(fields) and fields[0]["value"] == "两页都改", "shared field value updated")
+    api["PdfEdit_Close"](h)
+
+
+def test_callback_close_reentrancy(api, pdf_path, tmpdir):
+    print("== test_callback_close_reentrancy ==")
+    # ChangedCallback 内同步 Close：API 返回后安全销毁，且回调内后续 API 调用返回 NOT_OPEN
+    rc, h, err = open_edit(api, pdf_path)
+    check(rc == OK and h.value, f"open for callback close rc={rc} err={err}")
+    state = {"called": 0, "inner_rc": None}
+    ChangedCB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
+
+    def on_changed(hh, reason, ud):
+        state["called"] += 1
+        api["PdfEdit_Close"](hh)
+        state["inner_rc"] = api["PdfEdit_GetTool"](hh)
+
+    cb = ChangedCB(on_changed)
+    expect_eq(api["PdfEdit_SetChangedCallback"](h, ctypes.cast(cb, ctypes.c_void_p), None),
+              OK, "SetChangedCallback for close test OK")
+    rc = api["PdfEdit_SetFormFieldValue"](h, b"fullname", b"callback-close")
+    expect_eq(rc, OK, "SetFormFieldValue with Close in callback returns OK")
+    check(state["called"] >= 1, "Changed callback called before close")
+    expect_eq(state["inner_rc"], NOT_OPEN, "API after Close inside callback -> NOT_OPEN")
+    # h 已在 SetFormFieldValue 返回时销毁，后续不能再调用
+
+    # ProgressCallback 内同步 Close：ExportBuffer 正常完成并产出缓冲
+    rc, h2, err = open_edit(api, pdf_path)
+    check(rc == OK and h2.value, f"open for progress close rc={rc} err={err}")
+    pstate = {"called": 0}
+    ProgressCB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                  ctypes.c_char_p, ctypes.c_void_p)
+
+    def on_progress(done, total, stage, ud):
+        if pstate["called"] == 0:
+            pstate["called"] += 1
+            api["PdfEdit_Close"](h2)
+        return 0
+
+    pcb = ProgressCB(on_progress)
+    expect_eq(api["PdfEdit_SetProgressCallback"](h2, ctypes.cast(pcb, ctypes.c_void_p), None),
+              OK, "SetProgressCallback for close test OK")
+    out_ptr = ctypes.c_void_p()
+    out_len = ctypes.c_int(0)
+    errbuf = ctypes.create_string_buffer(ERR_BUF)
+    rc = api["PdfEdit_ExportBuffer"](h2, None, ctypes.byref(out_ptr), ctypes.byref(out_len),
+                                     errbuf, ERR_BUF)
+    expect_eq(rc, OK, f"ExportBuffer with Close in progress returns OK (err={errbuf.value!r})")
+    check(out_len.value > 0 and bool(out_ptr.value), "ExportBuffer buffer valid after session closed")
+    if out_ptr.value:
+        api["PdfEdit_FreeBuffer"](out_ptr)
+    expect_eq(pstate["called"], 1, "progress callback called once")
+    # h2 已销毁，后续不能再调用
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--bin", default=os.environ.get("SCPDF_BIN_DIR", DEFAULT_BIN_DIR))
@@ -574,6 +694,8 @@ def main():
     test_render(api, pdf_path)
     test_flatten_progress_and_save(api, pdf_path, tmpdir)
     test_tool_preview_and_errors(api, pdf_path, pdf_bytes)
+    test_shared_field_metadata(api, tmpdir)
+    test_callback_close_reentrancy(api, pdf_path, tmpdir)
 
     print(f"\n{PASS_COUNT} passed, {FAIL_COUNT} failed")
     if FAIL_COUNT:

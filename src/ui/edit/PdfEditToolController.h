@@ -35,7 +35,10 @@ public:
 	// 在页面坐标 pt 命中的表单字段：name/value/type 由后端回填（type 同 PdfEditFormFieldInfo）
 	virtual bool findFormFieldAt(int page, const QPointF &pt, QString &name,
 								 QString &value, int &type, QString &err) = 0;
+	virtual bool formFieldOptions(const QString &name, QVector<QString> &options, QString &err) = 0;
 	virtual bool setFormFieldValue(const QString &name, const QString &value, QString &err) = 0;
+	// 文本选区更新（M6：SELECT_TEXT 命中后通知会话 markSelectionChanged）
+	virtual void notifySelectionChanged() = 0;
 };
 
 class PdfEditToolController : public QObject

@@ -163,7 +163,7 @@ bool PdfEditSession::addTextBox(int page, PdfEditRect rect, const QString &text,
 								  : QStringLiteral("添加文本框失败: %1").arg(QString::fromUtf8(opErr.c_str())),
 					err);
 	}
-	markModified();
+	markModifiedPage(page);
 	m_lastCode = PDF_EDIT_OK;
 	m_lastMsg.clear();
 	err.clear();
@@ -207,7 +207,7 @@ bool PdfEditSession::addImage(int page, PdfEditRect rect, const QString &imgPath
 								  : QStringLiteral("添加图片失败: %1").arg(QString::fromUtf8(opErr.c_str())),
 					err);
 	}
-	markModified();
+	markModifiedPage(page);
 	m_lastCode = PDF_EDIT_OK;
 	m_lastMsg.clear();
 	err.clear();

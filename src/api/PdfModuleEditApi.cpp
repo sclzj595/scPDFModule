@@ -24,6 +24,7 @@
 
 #include "scChatPdfEditApi.h"
 
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -36,7 +37,9 @@
 #include "PdfModuleCore.h"
 #include "PdfViewSession.h"
 
+#include <QImage>
 #include <QPointer>
+#include <QTimer>
 #endif
 
 namespace {
@@ -59,12 +62,48 @@ int unsupported(char *err, int errLen)
 
 #if SCPDF_HAS_EDIT
 
-inline void *toSession(PdfEditHandle h) { return reinterpret_cast<void *>(h); }
+// M6 复审：C API 句柄包装。回调内调用 PdfEdit_Close 时不能立即 delete 正在外出的调用栈，
+// 通过引用计数把销毁推迟到最外层 API 调用返回之后（closeRequested + refs==0）。
+struct EditHandleBox {
+	scpdf::PdfEditSession *session = nullptr;
+	int refs = 1;                 // 句柄自身持有的 1 份引用
+	bool closeRequested = false;
+};
 
-scpdf::PdfEditSession *session(PdfEditHandle h)
+void destroyEditBox(EditHandleBox *box)
 {
-	return reinterpret_cast<scpdf::PdfEditSession *>(h);
+	if (!box) return;
+	if (box->session) {
+		box->session->unbindPreview();
+		delete box->session;
+		box->session = nullptr;
+	}
+	delete box;
 }
+
+struct EditHandleGuard {
+	EditHandleBox *box = nullptr;
+	scpdf::PdfEditSession *session = nullptr;
+
+	explicit EditHandleGuard(PdfEditHandle h)
+	{
+		box = static_cast<EditHandleBox *>(h);
+		if (box && box->session && !box->closeRequested) {
+			box->refs++;
+			session = box->session;
+		} else {
+			box = nullptr;        // 不参与已关闭句柄的引用计数
+		}
+	}
+	~EditHandleGuard()
+	{
+		if (!box) return;
+		box->refs--;
+		if (box->closeRequested && box->refs <= 0) destroyEditBox(box);
+	}
+	EditHandleGuard(const EditHandleGuard &) = delete;
+	EditHandleGuard &operator=(const EditHandleGuard &) = delete;
+};
 
 scpdf::PdfViewSession *viewSession(PdfViewHandle h)
 {
@@ -88,9 +127,20 @@ bool normalizeAnnotStyle(const PdfEditAnnotStyle *in, PdfEditAnnotStyle &out)
 	out = PdfEditAnnotStyle{};
 	out.h.structSize = static_cast<int>(sizeof(PdfEditAnnotStyle));
 	out.h.version = PDF_EDIT_API_VERSION;
+	out.fontPath = nullptr;
+	out.bold = 0;
 	if (!in) return true;
-	if (in->h.structSize < static_cast<int>(sizeof(PdfEditAnnotStyle))) return false;
-	out = *in;
+	// M6 追加的 fontPath/bold 为尾部可选字段：兼容旧调用方按旧 sizeof(AnnotStyle) 传入。
+	// 仅按完整字段拷贝尾部成员，避免 structSize 落在字段中间时拷出半截指针。
+	const size_t baseSize = offsetof(PdfEditAnnotStyle, fontPath);
+	if (in->h.structSize < static_cast<int>(baseSize)) return false;
+	const size_t inSize = static_cast<size_t>(in->h.structSize);
+	const size_t copyBase = inSize < baseSize ? inSize : baseSize;
+	std::memcpy(&out, in, copyBase);
+	if (inSize >= offsetof(PdfEditAnnotStyle, fontPath) + sizeof(in->fontPath))
+		out.fontPath = in->fontPath;
+	if (inSize >= offsetof(PdfEditAnnotStyle, bold) + sizeof(in->bold))
+		out.bold = in->bold;
 	out.h.structSize = static_cast<int>(sizeof(PdfEditAnnotStyle));
 	out.h.version = PDF_EDIT_API_VERSION;
 	return true;
@@ -160,7 +210,10 @@ PDF_API int PdfEdit_Open(const char *pdfPath, const char *password, PdfEditHandl
 	*outHandle = nullptr;
 
 	auto *s = new (std::nothrow) scpdf::PdfEditSession();
-	if (!s) {
+	auto *box = new (std::nothrow) EditHandleBox();
+	if (!s || !box) {
+		delete box;
+		delete s;
 		setErr(err, errLen, "内存不足");
 		return PDF_EDIT_ERR_OOM;
 	}
@@ -171,9 +224,12 @@ PDF_API int PdfEdit_Open(const char *pdfPath, const char *password, PdfEditHandl
 		setErr(err, errLen, s->lastErrorMessage().toUtf8().constData());
 		const int code = s->lastErrorCode();
 		delete s;
+		delete box;
 		return code;
 	}
-	*outHandle = toSession(s);
+	box->session = s;
+	s->setPublicHandle(box);
+	*outHandle = box;
 	return PDF_EDIT_OK;
 #else
 	(void)pdfPath; (void)password; (void)outHandle;
@@ -192,7 +248,10 @@ PDF_API int PdfEdit_OpenFromMemory(const void *data, int len, const char *passwo
 	*outHandle = nullptr;
 
 	auto *s = new (std::nothrow) scpdf::PdfEditSession();
-	if (!s) {
+	auto *box = new (std::nothrow) EditHandleBox();
+	if (!s || !box) {
+		delete box;
+		delete s;
 		setErr(err, errLen, "内存不足");
 		return PDF_EDIT_ERR_OOM;
 	}
@@ -205,9 +264,12 @@ PDF_API int PdfEdit_OpenFromMemory(const void *data, int len, const char *passwo
 		setErr(err, errLen, s->lastErrorMessage().toUtf8().constData());
 		const int code = s->lastErrorCode();
 		delete s;
+		delete box;
 		return code;
 	}
-	*outHandle = toSession(s);
+	box->session = s;
+	s->setPublicHandle(box);
+	*outHandle = box;
 	return PDF_EDIT_OK;
 #else
 	(void)data; (void)len; (void)password; (void)outHandle;
@@ -218,11 +280,21 @@ PDF_API int PdfEdit_OpenFromMemory(const void *data, int len, const char *passwo
 PDF_API void PdfEdit_Close(PdfEditHandle h)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
-	if (s) {
-		// 先解绑预览（移除 overlay/清理桥接对象），再销毁会话
-		s->unbindPreview();
-		delete s;
+	EditHandleBox *box = static_cast<EditHandleBox *>(h);
+	if (!box || box->closeRequested) return;
+	box->closeRequested = true;
+	box->refs--;      // 归还句柄自身引用；若仍在回调/API 调用栈内，由最外层 Guard 析构销毁
+	if (box->refs <= 0) {
+		if (box->session && box->session->inCallback()) {
+			// overlay 交互触发的回调没有 C API Guard 包住事件处理函数：
+			// 推迟到当前 Qt 事件返回后再销毁，避免在 Overlay/会话成员函数中途删除自身
+			EditHandleBox *deferred = box;
+			QTimer::singleShot(0, [deferred]() {
+				if (deferred->closeRequested && deferred->refs <= 0) destroyEditBox(deferred);
+			});
+		} else {
+			destroyEditBox(box);
+		}
 	}
 #else
 	(void)h;
@@ -232,7 +304,8 @@ PDF_API void PdfEdit_Close(PdfEditHandle h)
 PDF_API int PdfEdit_GetPageCount(PdfEditHandle h)
 {
 #if SCPDF_HAS_EDIT
-	const scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	const scpdf::PdfEditSession *s = guard.session;
 	return s ? s->pageCount() : 0;
 #else
 	(void)h;
@@ -243,7 +316,8 @@ PDF_API int PdfEdit_GetPageCount(PdfEditHandle h)
 PDF_API int PdfEdit_GetPageInfo(PdfEditHandle h, int page, PdfEditPageInfo *out)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s || !out || out->h.structSize < static_cast<int>(sizeof(PdfEditPageInfo))) return PDF_EDIT_ERR_INVALID_ARG;
 	QString e;
 	if (!s->getPageInfo(page, *out, e)) return s->lastErrorCode();
@@ -257,7 +331,8 @@ PDF_API int PdfEdit_GetPageInfo(PdfEditHandle h, int page, PdfEditPageInfo *out)
 PDF_API int PdfEdit_IsModified(PdfEditHandle h)
 {
 #if SCPDF_HAS_EDIT
-	const scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	const scpdf::PdfEditSession *s = guard.session;
 	return (s && s->isModified()) ? 1 : 0;
 #else
 	(void)h;
@@ -268,7 +343,8 @@ PDF_API int PdfEdit_IsModified(PdfEditHandle h)
 PDF_API int PdfEdit_LastError(PdfEditHandle h, char *buf, int bufLen)
 {
 #if SCPDF_HAS_EDIT
-	const scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	const scpdf::PdfEditSession *s = guard.session;
 	if (!s || !buf || bufLen <= 0) return 0;
 	const QByteArray ba = s->lastErrorMessage().toUtf8();
 	if (ba.isEmpty()) return 0;
@@ -289,7 +365,8 @@ PDF_API int PdfEdit_LastError(PdfEditHandle h, char *buf, int bufLen)
 PDF_API int PdfEdit_Undo(PdfEditHandle h)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	return s->undo() ? PDF_EDIT_OK : s->lastErrorCode();
 #else
@@ -301,7 +378,8 @@ PDF_API int PdfEdit_Undo(PdfEditHandle h)
 PDF_API int PdfEdit_Redo(PdfEditHandle h)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	return s->redo() ? PDF_EDIT_OK : s->lastErrorCode();
 #else
@@ -313,7 +391,8 @@ PDF_API int PdfEdit_Redo(PdfEditHandle h)
 PDF_API int PdfEdit_CanUndo(PdfEditHandle h)
 {
 #if SCPDF_HAS_EDIT
-	const scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	const scpdf::PdfEditSession *s = guard.session;
 	return (s && s->canUndo()) ? 1 : 0;
 #else
 	(void)h;
@@ -324,7 +403,8 @@ PDF_API int PdfEdit_CanUndo(PdfEditHandle h)
 PDF_API int PdfEdit_CanRedo(PdfEditHandle h)
 {
 #if SCPDF_HAS_EDIT
-	const scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	const scpdf::PdfEditSession *s = guard.session;
 	return (s && s->canRedo()) ? 1 : 0;
 #else
 	(void)h;
@@ -335,7 +415,8 @@ PDF_API int PdfEdit_CanRedo(PdfEditHandle h)
 PDF_API int PdfEdit_SetHistoryLimit(PdfEditHandle h, int maxSteps, int maxSnapshotBytes)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	if (maxSteps > 0) {
 		s->setMaxSteps(maxSteps);
@@ -352,7 +433,8 @@ PDF_API int PdfEdit_SetHistoryLimit(PdfEditHandle h, int maxSteps, int maxSnapsh
 PDF_API int PdfEdit_BeginBatch(PdfEditHandle h, const char *name)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	QString e;
 	if (!s->beginBatch(name, e)) return s->lastErrorCode();
@@ -366,7 +448,8 @@ PDF_API int PdfEdit_BeginBatch(PdfEditHandle h, const char *name)
 PDF_API int PdfEdit_EndBatch(PdfEditHandle h)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	QString e;
 	if (!s->endBatch(e)) return s->lastErrorCode();
@@ -380,7 +463,8 @@ PDF_API int PdfEdit_EndBatch(PdfEditHandle h)
 PDF_API int PdfEdit_CancelBatch(PdfEditHandle h)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	QString e;
 	if (!s->cancelBatch(e)) return s->lastErrorCode();
@@ -399,7 +483,8 @@ PDF_API int PdfEdit_Save(PdfEditHandle h, const char *outPath,
 						 const PdfEditSaveOptions *opt, char *err, int errLen)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s || !outPath) {
 		setErr(err, errLen, "参数非法");
 		return PDF_EDIT_ERR_INVALID_ARG;
@@ -420,7 +505,8 @@ PDF_API int PdfEdit_ExportBuffer(PdfEditHandle h, const PdfEditSaveOptions *opt,
 								 void **outData, int *outLen, char *err, int errLen)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s || !outData || !outLen) {
 		setErr(err, errLen, "参数非法");
 		return PDF_EDIT_ERR_INVALID_ARG;
@@ -481,7 +567,8 @@ PDF_API int PdfEdit_SetPasswords(PdfEditHandle h, const char *userPassword,
 PDF_API int PdfEdit_DeletePages(PdfEditHandle h, const int *pages, int count)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	QString e;
 	if (!s->deletePages(pages, count, e)) return s->lastErrorCode();
@@ -495,7 +582,8 @@ PDF_API int PdfEdit_DeletePages(PdfEditHandle h, const int *pages, int count)
 PDF_API int PdfEdit_MovePage(PdfEditHandle h, int from, int to)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	QString e;
 	if (!s->movePage(from, to, e)) return s->lastErrorCode();
@@ -509,7 +597,8 @@ PDF_API int PdfEdit_MovePage(PdfEditHandle h, int from, int to)
 PDF_API int PdfEdit_RotatePage(PdfEditHandle h, int page, int degrees)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	QString e;
 	if (!s->setPageRotation(page, degrees, e)) return s->lastErrorCode();
@@ -529,7 +618,8 @@ PDF_API int PdfEdit_SetPageRotation(PdfEditHandle h, int page, int degrees)
 PDF_API int PdfEdit_InsertBlankPage(PdfEditHandle h, int at, double widthPt, double heightPt)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	QString e;
 	if (!s->insertBlankPage(at, widthPt, heightPt, e)) return s->lastErrorCode();
@@ -545,7 +635,8 @@ PDF_API int PdfEdit_InsertPdf(PdfEditHandle h, int at, const char *srcPath,
 							  char *err, int errLen)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s || !srcPath) {
 		setErr(err, errLen, "参数非法");
 		return PDF_EDIT_ERR_INVALID_ARG;
@@ -569,7 +660,8 @@ PDF_API int PdfEdit_ExtractPages(PdfEditHandle h, const int *pages, int count,
 								 char *err, int errLen)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s || !outPath) {
 		setErr(err, errLen, "参数非法");
 		return PDF_EDIT_ERR_INVALID_ARG;
@@ -589,7 +681,8 @@ PDF_API int PdfEdit_ExtractPages(PdfEditHandle h, const int *pages, int count,
 PDF_API int PdfEdit_SetCropBox(PdfEditHandle h, int page, const PdfEditRect *rect)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	QString e;
 	if (!s->setCropBox(page, rect, e)) return s->lastErrorCode();
@@ -603,7 +696,8 @@ PDF_API int PdfEdit_SetCropBox(PdfEditHandle h, int page, const PdfEditRect *rec
 PDF_API int PdfEdit_SetMetadata(PdfEditHandle h, const char *key, const char *value)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	if (!key) return PDF_EDIT_ERR_INVALID_ARG;
 	QString e;
@@ -624,7 +718,8 @@ PDF_API int PdfEdit_FindText(PdfEditHandle h, const char *query, int page,
 							 char *err, int errLen)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	if (!query || !outHits || !outCount) {
 		setErr(err, errLen, "参数非法");
@@ -692,7 +787,8 @@ PDF_API int PdfEdit_GetTextQuadsInRects(PdfEditHandle h, int page,
 										char *err, int errLen)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	if (!outQuads || !outCount || rectCount < 0 || (rectCount > 0 && !rects)) {
 		setErr(err, errLen, "参数非法");
@@ -736,7 +832,8 @@ PDF_API int PdfEdit_AddTextMarkup(PdfEditHandle h, int page,
 								  int kind, const PdfEditAnnotStyle *style)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	PdfEditAnnotStyle st;
 	if (!normalizeAnnotStyle(style, st)) return PDF_EDIT_ERR_INVALID_ARG;
@@ -753,7 +850,8 @@ PDF_API int PdfEdit_AddTextAnnot(PdfEditHandle h, int page, PdfEditPoint at,
 								 const char *text, const PdfEditAnnotStyle *style)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	if (!text) return PDF_EDIT_ERR_INVALID_ARG;
 	PdfEditAnnotStyle st;
@@ -771,7 +869,8 @@ PDF_API int PdfEdit_AddFreeText(PdfEditHandle h, int page, PdfEditRect rect,
 								const char *text, const PdfEditAnnotStyle *style)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	if (!text) return PDF_EDIT_ERR_INVALID_ARG;
 	PdfEditAnnotStyle st;
@@ -791,7 +890,8 @@ PDF_API int PdfEdit_AddInk(PdfEditHandle h, int page,
 						   const PdfEditAnnotStyle *style)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	PdfEditAnnotStyle st;
 	if (!normalizeAnnotStyle(style, st)) return PDF_EDIT_ERR_INVALID_ARG;
@@ -808,7 +908,8 @@ PDF_API int PdfEdit_AddShape(PdfEditHandle h, int page, int shape,
 							 PdfEditRect rect, const PdfEditAnnotStyle *style)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	PdfEditAnnotStyle st;
 	if (!normalizeAnnotStyle(style, st)) return PDF_EDIT_ERR_INVALID_ARG;
@@ -825,7 +926,8 @@ PDF_API int PdfEdit_AddImage(PdfEditHandle h, int page, PdfEditRect rect,
 							 const char *imgPath, double opacity, int keepAspect)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	if (!imgPath || !imgPath[0]) return PDF_EDIT_ERR_INVALID_ARG;
 	QString e;
@@ -841,7 +943,8 @@ PDF_API int PdfEdit_AddWatermark(PdfEditHandle h, const PdfEditWatermarkStyle *s
 								 const int *pages, int pageCount)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	if (pageCount < 0 || (pageCount > 0 && !pages)) return PDF_EDIT_ERR_INVALID_ARG;
 	PdfEditWatermarkStyle st;
@@ -859,7 +962,8 @@ PDF_API int PdfEdit_ListAnnotations(PdfEditHandle h, int page,
 									PdfEditAnnotInfo **out, int *count)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	if (!out || !count) return PDF_EDIT_ERR_INVALID_ARG;
 	*out = nullptr;
@@ -916,7 +1020,8 @@ PDF_API void PdfEdit_FreeAnnotations(PdfEditAnnotInfo *list, int count)
 PDF_API int PdfEdit_DeleteAnnotation(PdfEditHandle h, int page, int annotIndex)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	QString e;
 	if (!s->deleteAnnotation(page, annotIndex, e)) return s->lastErrorCode();
@@ -930,7 +1035,8 @@ PDF_API int PdfEdit_DeleteAnnotation(PdfEditHandle h, int page, int annotIndex)
 PDF_API int PdfEdit_FlattenAnnotations(PdfEditHandle h, const int *pages, int pageCount, int flags)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	if (pageCount < 0 || (pageCount > 0 && !pages)) return PDF_EDIT_ERR_INVALID_ARG;
 	QString e;
@@ -950,7 +1056,8 @@ PDF_API int PdfEdit_AddTextBox(PdfEditHandle h, int page, PdfEditRect rect,
 							   const char *text, const PdfEditTextStyle *style)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	if (!text) return PDF_EDIT_ERR_INVALID_ARG;
 	PdfEditTextStyle st;
@@ -969,7 +1076,8 @@ PDF_API int PdfEdit_ResolveTextFont(PdfEditHandle h, int page, const PdfEditRect
 									 PdfEditFontMatchInfo *out)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	if (!out || out->h.structSize < static_cast<int>(sizeof(PdfEditFontMatchInfo))) {
 		return PDF_EDIT_ERR_INVALID_ARG;
@@ -989,7 +1097,8 @@ PDF_API int PdfEdit_ResolveTextFont(PdfEditHandle h, int page, const PdfEditRect
 PDF_API int PdfEdit_ListFormFields(PdfEditHandle h, PdfEditFormFieldInfo **out, int *count)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	if (!out || !count) return PDF_EDIT_ERR_INVALID_ARG;
 	*out = nullptr;
@@ -1071,7 +1180,8 @@ PDF_API void PdfEdit_FreeFormFields(PdfEditFormFieldInfo *fields, int count)
 PDF_API int PdfEdit_SetFormFieldValue(PdfEditHandle h, const char *fieldName, const char *value)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	if (!fieldName) return PDF_EDIT_ERR_INVALID_ARG;
 	QString e;
@@ -1089,7 +1199,8 @@ PDF_API int PdfEdit_SetFormFieldValue(PdfEditHandle h, const char *fieldName, co
 PDF_API int PdfEdit_FlattenForm(PdfEditHandle h, int flags)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(h);
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	QString e;
 	if (!s->flattenForm(flags, e)) return s->lastErrorCode();
@@ -1196,7 +1307,8 @@ PDF_API int PdfModule_Preview_ReloadFromMemory(PdfHandle h, const void *data, in
 PDF_API int PdfEdit_BindPreview(PdfEditHandle hEdit, PdfHandle hPreview)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(hEdit);
+	EditHandleGuard guard(hEdit);
+	scpdf::PdfEditSession *s = guard.session;
 	PdfModuleCore *core = reinterpret_cast<PdfModuleCore *>(hPreview);
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	if (!core) return PDF_EDIT_ERR_INVALID_ARG;
@@ -1220,16 +1332,66 @@ PDF_API int PdfEdit_BindPreview(PdfEditHandle hEdit, PdfHandle hPreview)
 
 	// 安装 Qt 手势 overlay（后端直接调用会话；overlay 由预览控件持有生命周期）
 	scpdf::PdfEditSession *sessionPtr = s;
+	PdfPreviewWidget *preview = core->previewWidget();
 	auto *backend = new scpdf::PdfEditSessionOverlayBackend(sessionPtr);
-	auto *overlay = new PdfEditOverlay(backend, core->previewWidget());
+	auto *overlay = new PdfEditOverlay(backend, preview);
 	core->installEditOverlay(overlay);
 	core->applyEditTool(s->tool(), s->toolAnnotStyle());
+
+	// M6 复审：内容级编辑通过会话工作副本渲染器只刷新脏页；整篇重载只在页树/结构变化时触发
+	preview->setEditPageRenderer([sessionPtr](int page, int widthPx, int heightPx, QString &err) -> QImage {
+		err.clear();
+		if (!sessionPtr || !sessionPtr->valid()) {
+			err = QStringLiteral("会话已关闭");
+			return QImage();
+		}
+		scpdf::EditRenderBuffer buf;
+		QString e;
+		if (!sessionPtr->renderPage(page, widthPx, heightPx, 3, buf, e)) {
+			err = e;
+			return QImage();
+		}
+		QImage img(buf.width, buf.height, QImage::Format_RGBA8888);
+		if (img.isNull() || !buf.data) {
+			std::free(buf.data);
+			err = QStringLiteral("分配预览图像失败");
+			return QImage();
+		}
+		const int rowBytes = buf.width * 4;
+		for (int y = 0; y < buf.height; ++y) {
+			std::memcpy(img.scanLine(y), buf.data + static_cast<size_t>(y) * static_cast<size_t>(buf.stride),
+						static_cast<size_t>(rowBytes));
+		}
+		std::free(buf.data);
+		return img;
+	});
+	s->setPreviewDirtySink([corePtr](const QVector<int> &pages) -> bool {
+		if (!corePtr || !corePtr->previewWidget()) return false;
+		return corePtr->previewWidget()->refreshDirtyPages(pages);
+	});
+	s->setPreviewFlushCheck([corePtr]() -> bool {
+		return corePtr && corePtr->previewWidget() && corePtr->previewWidget()->hasEditPageRenderer();
+	});
+
+	// M6 复审：overlay 错误与涂黑选区信号接到 Core，避免声明后悬空无人接收
+	if (PdfEditOverlay *installed = preview->editOverlay()) {
+		QObject::connect(installed, &PdfEditOverlay::errorOccurred,
+						 core, &PdfModuleCore::editOverlayError);
+		QObject::connect(installed, &PdfEditOverlay::redactionReady,
+						 core, &PdfModuleCore::editRedactionReady);
+	}
 
 	s->setToolSink([corePtr](int tool, const PdfEditAnnotStyle &style) {
 		if (corePtr) corePtr->applyEditTool(tool, style);
 	});
 	s->setPreviewCleanup([corePtr]() {
-		if (corePtr) corePtr->removeEditOverlay();
+		if (!corePtr) return;
+		if (corePtr->previewWidget()) {
+			corePtr->previewWidget()->clearEditPageRenderer();
+			corePtr->removeEditOverlay();
+		} else {
+			corePtr->removeEditOverlay();
+		}
 	});
 	return PDF_EDIT_OK;
 #else
@@ -1241,7 +1403,8 @@ PDF_API int PdfEdit_BindPreview(PdfEditHandle hEdit, PdfHandle hPreview)
 PDF_API int PdfEdit_SetAutoPreviewRefresh(PdfEditHandle hEdit, int enabled)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(hEdit);
+	EditHandleGuard guard(hEdit);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	s->setAutoPreviewRefresh(enabled != 0);
 	return PDF_EDIT_OK;
@@ -1254,7 +1417,8 @@ PDF_API int PdfEdit_SetAutoPreviewRefresh(PdfEditHandle hEdit, int enabled)
 PDF_API int PdfEdit_RefreshPreview(PdfEditHandle hEdit)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(hEdit);
+	EditHandleGuard guard(hEdit);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	QString e;
 	if (!s->refreshPreview(e)) return s->lastErrorCode();
@@ -1268,7 +1432,8 @@ PDF_API int PdfEdit_RefreshPreview(PdfEditHandle hEdit)
 PDF_API int PdfEdit_SetTool(PdfEditHandle hEdit, int tool, const PdfEditAnnotStyle *annotStyle)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(hEdit);
+	EditHandleGuard guard(hEdit);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	PdfEditAnnotStyle st;
 	if (annotStyle && !normalizeAnnotStyle(annotStyle, st)) return PDF_EDIT_ERR_INVALID_ARG;
@@ -1284,7 +1449,8 @@ PDF_API int PdfEdit_SetTool(PdfEditHandle hEdit, int tool, const PdfEditAnnotSty
 PDF_API int PdfEdit_GetTool(PdfEditHandle hEdit)
 {
 #if SCPDF_HAS_EDIT
-	const scpdf::PdfEditSession *s = session(hEdit);
+	EditHandleGuard guard(hEdit);
+	const scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	return s->tool();
 #else
@@ -1296,7 +1462,8 @@ PDF_API int PdfEdit_GetTool(PdfEditHandle hEdit)
 PDF_API int PdfEdit_SetChangedCallback(PdfEditHandle hEdit, PdfEditChangedCallback cb, void *userData)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(hEdit);
+	EditHandleGuard guard(hEdit);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	s->setChangedCallback(cb, userData);
 	return PDF_EDIT_OK;
@@ -1309,7 +1476,8 @@ PDF_API int PdfEdit_SetChangedCallback(PdfEditHandle hEdit, PdfEditChangedCallba
 PDF_API int PdfEdit_SetProgressCallback(PdfEditHandle hEdit, PdfEditProgressCallback cb, void *userData)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(hEdit);
+	EditHandleGuard guard(hEdit);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	s->setProgressCallback(cb, userData);
 	return PDF_EDIT_OK;
@@ -1565,7 +1733,8 @@ PDF_API int PdfEdit_RenderPage(PdfEditHandle hEdit, int page, int widthPx, int h
 							   int flags, PdfImageView *out, char *err, int errLen)
 {
 #if SCPDF_HAS_EDIT
-	scpdf::PdfEditSession *s = session(hEdit);
+	EditHandleGuard guard(hEdit);
+	scpdf::PdfEditSession *s = guard.session;
 	if (!s) {
 		setErr(err, errLen, "会话未打开");
 		return PDF_EDIT_ERR_NOT_OPEN;

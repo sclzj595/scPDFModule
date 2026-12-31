@@ -127,7 +127,7 @@ python tests\smoke_v3_m6.py --bin build\qt65-msvc\bin
 
 ### 门禁记录（待补）
 
-- 2026-12-31 改动在云主机落地（无 Qt 开发包，未本地构建）；纯 MuPDF harness 已验证表单枚举/设值/展平与 RenderPage；待 Windows 端四预设清理重建后运行 `smoke_v3_m6.py`、`check_exports.py` 及 GUI viewer/Vue3 示例联调。
+- 2026-12-31 改动在云主机落地（无 Qt 开发包，未本地构建）；M6 复审修复：表单跨页同名字段不再合并跨页 bbox、`formFindFieldAt` 精确按 widget 命中并补 `formFieldOptions`、`RenderOps` 渲染后恢复 AA 级别、预览内容级编辑走脏页局部刷新（会话工作副本渲染器，结构变化才整篇明文重载）、回调内 `PdfEdit_Close` 延迟销毁防 UAF、overlay 文本选区保留并触发 `markSelectionChanged`、单选/下拉改选项框、`TEXTBOX` 透传 `AnnotStyle` 新增 `fontPath/bold`（旧 structSize 兼容）、Electron 表单枚举异常路径释放 fields。纯 MuPDF harness 26 项通过（表单枚举/选项/只读/非法值/跨页同名字段去重与精确命中/渲染 AA 恢复）；`smoke_v3_m6.py` 新增跨页字段、扩展样式、Changed/Progress 回调内 Close 用例并通过 py_compile；待 Windows 端四预设清理重建后运行 `smoke_v3_m6.py`、`check_exports.py` 及 GUI viewer/Vue3 示例联调。
 
 ---
 

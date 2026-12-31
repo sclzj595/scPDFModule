@@ -282,7 +282,7 @@ bool MainWindow::reopenEditSession(const QString &path)
 		const int brc = PdfEdit_BindPreview(m_edit, m_handle);
 		if (brc != PDF_EDIT_OK) {
 			statusBar()->showMessage(
-				QStringLiteral("预览绑定未启用（rc=%1），刷新仍走 LoadFromMemory").arg(brc), 5000);
+				QStringLiteral("预览绑定未启用（rc=%1），刷新回退为明文导出").arg(brc), 5000);
 		}
 	}
 	return true;
@@ -343,12 +343,36 @@ bool MainWindow::refreshPreviewFromEdit()
 {
 	if (!m_edit || !m_handle) return false;
 
+	// M6 复审：优先复用会话自己的预览刷新（内容级走脏页局部重绘、结构变化走明文非子集化重载）；
+	// 它与自动刷新防抖共用脏状态，显式刷新会清掉脏标记，定时器不会重复全量刷新。
+	const int rc = PdfEdit_RefreshPreview(m_edit);
+	if (rc == PDF_EDIT_OK) {
+		updatePageInfo();
+		return true;
+	}
+	if (rc != PDF_EDIT_ERR_STATE) {
+		char err[PDF_ERROR_BUF_LEN] = {0};
+		PdfEdit_LastError(m_edit, err, PDF_ERROR_BUF_LEN);
+		checkEditResult(QStringLiteral("刷新预览"), rc, err);
+		return false;
+	}
+
+	// 仅当预览未绑定（例如 BindPreview 失败）时保留导出回退：去加密明文 + 非子集化避免每次裁剪字体
+	PdfEditSaveOptions opt = {};
+	opt.h.structSize = static_cast<int>(sizeof(PdfEditSaveOptions));
+	opt.h.version = PDF_EDIT_API_VERSION;
+	opt.mode = 1;
+	opt.garbage = 0;
+	opt.compress = 1;
+	opt.makeBackup = 0;
+	opt.encryptMode = 1;
+
 	char err[PDF_ERROR_BUF_LEN] = {0};
 	void *pdfData = nullptr;
 	int len = 0;
-	const int rc = PdfEdit_ExportBuffer(m_edit, nullptr, &pdfData, &len, err, PDF_ERROR_BUF_LEN);
-	if (rc != PDF_EDIT_OK) {
-		checkEditResult(QStringLiteral("刷新预览"), rc, err);
+	const int erc = PdfEdit_ExportBuffer(m_edit, &opt, &pdfData, &len, err, PDF_ERROR_BUF_LEN);
+	if (erc != PDF_EDIT_OK) {
+		checkEditResult(QStringLiteral("刷新预览"), erc, err);
 		return false;
 	}
 

@@ -86,6 +86,14 @@ public:
 	double viewScale() const { return m_scale; }
 	QWidget *canvasWidget() const;
 
+	// M6 复审：编辑会话工作副本渲染器（绑定预览时由 C API 注入）与脏页局部刷新。
+	// 内容级修改只失效并重绘脏页，不清空其它页缓存、不整篇序列化/重载。
+	using EditPageRenderFn = std::function<QImage(int page, int widthPx, int heightPx, QString &err)>;
+	void setEditPageRenderer(EditPageRenderFn fn);
+	void clearEditPageRenderer();
+	bool hasEditPageRenderer() const { return static_cast<bool>(m_editPageRenderer); }
+	bool refreshDirtyPages(const QVector<int> &pages);
+
 protected:
 	bool eventFilter(QObject *watched, QEvent *event) override;
 
@@ -122,6 +130,7 @@ private:
 	void touchLru(int page);
 	void evictCacheIfNeeded(int keepPage);
 	void invalidateImageCache();
+	void invalidatePageCache(int page);
 	bool loadDocumentInternal(std::unique_ptr<scpdf::IPdfDocument> doc, bool preserveView, QString &errorMsg);
 	void refreshEditOverlay();
 
@@ -150,6 +159,7 @@ private:
 	std::function<void(int)> m_pageChangedCb;   // 当前页变化 backtrack
 
 	PdfEditOverlay *m_editOverlay = nullptr;    // M6：编辑工具 overlay（非拥有指针语义：由 remove 删除）
+	EditPageRenderFn m_editPageRenderer;        // M6 复审：编辑会话页渲染器（可为空）
 
 	// ---------------- v2.0.0 私有实现区 结束 ----------------
 

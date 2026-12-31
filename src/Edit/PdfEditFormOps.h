@@ -42,7 +42,8 @@ enum FormSetStatus {
 	FormSetError
 };
 
-// 枚举表单字段（page=-1 字段去重合并；无表单返回空数组且 true）
+// 枚举表单字段（按全限定字段名去重；同页多 widget 合并矩形，跨页字段 page=-1 且
+// rect 保留首个 widget 的矩形，不跨页拼接坐标；无表单返回空数组且 true）
 bool formListFields(fz_context *ctx, pdf_document *doc,
 					std::vector<FormFieldRecord> &out, std::string &err);
 
@@ -50,6 +51,21 @@ bool formListFields(fz_context *ctx, pdf_document *doc,
 FormSetStatus formSetFieldValue(fz_context *ctx, pdf_document *doc,
 								const std::string &name, const std::string &value,
 								std::string &err);
+
+// 按页面显示坐标 pt 精确命中实际 widget（用于 Qt overlay 表单点击；不使用合并后的字段矩形）
+enum FormHitStatus {
+	FormHitNone = 0,
+	FormHitOk,
+	FormHitReadOnly,
+	FormHitSignature,
+	FormHitError
+};
+FormHitStatus formFindFieldAt(fz_context *ctx, pdf_document *doc, int page,
+							  double x, double y, FormFieldRecord &out, std::string &err);
+
+// 字段可选值：单选组返回各 widget 的 on-state 名，下拉/列表返回 /Opt 显示值（回退导出值）
+bool formFieldOptions(fz_context *ctx, pdf_document *doc, const std::string &name,
+					  std::vector<std::string> &out, std::string &err);
 
 enum FormFlattenStatus {
 	FormFlattenOk = 0,

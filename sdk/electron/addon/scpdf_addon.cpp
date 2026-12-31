@@ -1179,7 +1179,11 @@ napi_value EditListFormFields(napi_env env, napi_callback_info info)
 		return nullptr;
 	}
 	napi_value arr = nullptr;
-	NAPI_TRY(napi_create_array_with_length(env, static_cast<size_t>(count), &arr));
+	if (!Check(env, napi_create_array_with_length(env, static_cast<size_t>(count), &arr),
+			   "napi_create_array_with_length")) {
+		PdfEdit_FreeFormFields(fields, count);
+		return nullptr;
+	}
 	for (int i = 0; i < count; ++i) {
 		const PdfEditFormFieldInfo &f = fields[i];
 		napi_value obj = MakeObj(env);

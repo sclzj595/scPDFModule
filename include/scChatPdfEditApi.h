@@ -148,6 +148,9 @@ typedef struct {
 	double fontSizePt;               // 便签/FreeText 字号
 	int    alignment;                // 0 左 1 中 2 右
 	double rotationDeg;              // 旋转角
+	// M6 复审追加（TEXTBOX 工具用；旧调用方按旧 structSize 传入时按 NULL/0 兼容）
+	const char* fontPath;            // 字体请求（语义同 PdfEditTextStyle.fontPath；NULL=内置）
+	int    bold;                     // 粗体（0/1；依赖字体）
 } PdfEditAnnotStyle;
 
 typedef struct {

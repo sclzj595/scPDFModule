@@ -110,10 +110,11 @@ bool PdfEditSessionOverlayBackend::addTextBox(int page, const QRectF &rect, cons
 	PdfEditTextStyle ts;
 	ts.h.structSize = static_cast<int>(sizeof(PdfEditTextStyle));
 	ts.h.version = PDF_EDIT_API_VERSION;
-	ts.fontPath = nullptr;
+	// M6 复审：不再固定内置字体/丢粗体；透传 SetTool 传入的字体请求与 bold
+	ts.fontPath = style.fontPath;
 	ts.fontSizePt = style.fontSizePt > 0.0 ? style.fontSizePt : 12.0;
 	ts.color = style.color;
-	ts.bold = 0;
+	ts.bold = style.bold ? 1 : 0;
 	ts.alignment = style.alignment;
 	ts.lineHeight = 1.2;
 	ts.opacity = style.opacity > 0.0 ? style.opacity : 1.0;
@@ -139,30 +140,34 @@ bool PdfEditSessionOverlayBackend::findFormFieldAt(int page, const QPointF &pt, 
 		err = QStringLiteral("会话未打开");
 		return false;
 	}
-	std::vector<FormFieldRecord> fields;
-	if (!m_session->listFormFields(fields, err)) return false;
-	for (const FormFieldRecord &f : fields) {
-		if (f.page != page && f.page != -1) continue;
-		const double x0 = f.x;
-		const double y0 = f.y;
-		const double x1 = f.x + f.w;
-		const double y1 = f.y + f.h;
-		if (pt.x() < x0 || pt.x() > x1 || pt.y() < y0 || pt.y() > y1) continue;
-		if (f.readOnly) {
-			err = QStringLiteral("字段为只读");
-			return false;
-		}
-		if (f.type == 4) {
-			err = QStringLiteral("签名域暂不支持直接填写");
-			return false;
-		}
-		name = QString::fromUtf8(f.name.c_str());
-		value = QString::fromUtf8(f.value.c_str());
-		type = f.type;
-		return true;
-	}
 	err.clear();
+	// 按真实 widget 矩形逐页命中（同名跨页字段/单选组不能用列表里合并后的 bbox 判定）
+	const FormHitStatus st = m_session->findFormFieldAt(page, pt.x(), pt.y(), name, value, type, err);
+	if (st == FormHitOk) return true;
+	if (st == FormHitReadOnly) {
+		err = QStringLiteral("字段为只读");
+	} else if (st == FormHitSignature) {
+		err = QStringLiteral("签名域暂不支持直接填写");
+	} else if (st == FormHitError && err.isEmpty()) {
+		err = QStringLiteral("查询表单字段失败");
+	}
+	// FormHitNone 时 err 保持为空（点击空白处不弹错误）
 	return false;
+}
+
+bool PdfEditSessionOverlayBackend::formFieldOptions(const QString &name, QVector<QString> &options,
+													QString &err)
+{
+	if (!m_session || !m_session->valid()) {
+		err = QStringLiteral("会话未打开");
+		return false;
+	}
+	return m_session->formFieldOptions(name, options, err);
+}
+
+void PdfEditSessionOverlayBackend::notifySelectionChanged()
+{
+	if (m_session && m_session->valid()) m_session->markSelectionChanged();
 }
 
 bool PdfEditSessionOverlayBackend::setFormFieldValue(const QString &name, const QString &value, QString &err)

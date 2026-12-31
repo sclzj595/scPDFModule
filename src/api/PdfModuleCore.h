@@ -2,6 +2,7 @@
 #define PDFMODULECORE_H
 
 #include <QObject>
+#include <QRectF>
 
 #include "Html2PdfExporter.h"
 #include "PdfPreviewWidget.h"
@@ -42,6 +43,11 @@ public:
 	// ======== [公共接口 - v2.0.0 冻结 结束] ========
 
 	PdfPreviewWidget* previewWidget() const { return m_preview; }
+
+signals:
+	// M6 复审：Qt 宿主可通过 PdfModuleCore 接收 overlay 交互错误/待涂黑区域（仅内部 Qt 层信号）
+	void editOverlayError(const QString &message);
+	void editRedactionReady(int page, const QRectF &rectPage);
 
 protected:
 	bool eventFilter(QObject* obj, QEvent* event) override;
