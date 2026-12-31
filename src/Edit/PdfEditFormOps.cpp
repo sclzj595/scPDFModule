@@ -94,6 +94,30 @@ bool choiceValueAllowed(fz_context *ctx, pdf_annot *w, const std::string &value)
 	return false;
 }
 
+// 下拉/列表：把调用方传入的 export 或 display 统一映射为 PDF /Opt 的 export 值再写入 /V；
+// /Opt 为 [[(export)(display)] ...] 时 /V 必须写 export，否则 MuPDF/阅读器选项匹配会失效。
+std::string choiceExportValue(fz_context *ctx, pdf_annot *w, const std::string &value)
+{
+	if (value.empty()) return value;
+	pdf_obj *fieldObj = pdf_annot_obj(ctx, w);
+	const int n = pdf_choice_field_option_count(ctx, fieldObj);
+	if (n <= 0) return value;
+	// 先按 export 精确匹配（export 本身优先，避免某选项 display 与另一选项 export 相同）
+	for (int i = 0; i < n; ++i) {
+		const char *ev = pdf_choice_field_option(ctx, fieldObj, 1, i);
+		if (ev && value == ev) return value;
+	}
+	// 再按 display 匹配并取对应 export；旧式 /Opt 单字符串数组无独立 display 时 ev 即 display
+	for (int i = 0; i < n; ++i) {
+		const char *disp = pdf_choice_field_option(ctx, fieldObj, 0, i);
+		if (!disp || value != disp) continue;
+		const char *ev = pdf_choice_field_option(ctx, fieldObj, 1, i);
+		if (ev && *ev) return std::string(ev);
+		return value;
+	}
+	return value;
+}
+
 // 读取某页 widget 的选择项：单选收集 on-state，下拉/列表收集 /Opt 显示值
 void appendWidgetOptions(fz_context *ctx, pdf_annot *w, int fieldType,
 						 std::vector<std::string> &out, std::unordered_set<std::string> &seen)
@@ -311,6 +335,8 @@ FormSetStatus formSetFieldValue(fz_context *ctx, pdf_document *doc,
 						rejectMsg = "复选框值应为 true/false（或 Yes/Off）";
 						break;
 					}
+				} else if (t == PDF_WIDGET_TYPE_COMBOBOX || t == PDF_WIDGET_TYPE_LISTBOX) {
+					effective = choiceExportValue(ctx, w, value);
 				}
 				const int rc = pdf_set_annot_field_value(ctx, doc, w, effective.c_str(), 1);
 				if (rc == 0) {
@@ -452,6 +478,50 @@ bool formFieldOptions(fz_context *ctx, pdf_document *doc, const std::string &nam
 		return false;
 	}
 	(void)fieldType;
+	return true;
+}
+
+bool formFieldDisplayValue(fz_context *ctx, pdf_document *doc, const std::string &name,
+						   const std::string &rawValue, std::string &out, std::string &err)
+{
+	out = rawValue;
+	err.clear();
+	if (!ctx || !doc || name.empty()) {
+		err = "字段名不能为空";
+		return false;
+	}
+	const int pages = pdf_count_pages(ctx, doc);
+	bool failed = false;
+	bool matched = false;
+	for (int p = 0; p < pages && !failed && !matched; ++p) {
+		pdf_page *pg = nullptr;
+		fz_var(pg);
+		fz_try(ctx) {
+			pg = pdf_load_page(ctx, doc, p);
+			for (pdf_annot *w = pdf_first_widget(ctx, pg); w && !matched; w = pdf_next_widget(ctx, w)) {
+				if (fieldNameOf(ctx, w) != name) continue;
+				if (mapFieldType(ctx, w) != 3) continue;
+				pdf_obj *fieldObj = pdf_annot_obj(ctx, w);
+				const int n = pdf_choice_field_option_count(ctx, fieldObj);
+				for (int i = 0; i < n; ++i) {
+					const char *ev = pdf_choice_field_option(ctx, fieldObj, 1, i);
+					const char *disp = pdf_choice_field_option(ctx, fieldObj, 0, i);
+					if (ev && rawValue == ev) {
+						out = (disp && *disp) ? std::string(disp) : rawValue;
+						matched = true;
+						break;
+					}
+				}
+			}
+		}
+		fz_catch(ctx) {
+			failed = true;
+			const char *m = fz_caught_message(ctx);
+			err = m ? m : "读取字段选项失败";
+		}
+		if (pg) pdf_drop_page(ctx, pg);
+	}
+	if (failed) return false;
 	return true;
 }
 

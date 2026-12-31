@@ -35,6 +35,8 @@ public:
 	bool findFormFieldAt(int page, const QPointF &pt, QString &name,
 						 QString &value, int &type, QString &err) override;
 	bool formFieldOptions(const QString &name, QVector<QString> &options, QString &err) override;
+	bool formFieldDisplayValue(const QString &name, const QString &rawValue,
+							   QString &display, QString &err) override;
 	bool setFormFieldValue(const QString &name, const QString &value, QString &err) override;
 	void notifySelectionChanged() override;
 

@@ -975,9 +975,20 @@ bool overlaySetFreeTextAppearance(fz_context *ctx, pdf_document *doc, int page,
 	const double fontSize = style.fontSizePt;
 	const double lineHeight = style.lineHeight;
 	const double pad = 4.0;
-	const double maxWidth = std::max(1.0, bw - pad * 2.0);
+	// FreeText 旋转语义：按 90° 步进归一化，将文本排版在交换宽高后的局部空间，
+	// 再整体旋转回显示矩形中心，保证 /Rotate 有实际视觉效果且不超出文本框。
+	int rotDeg = style.rotateDeg;
+	rotDeg = ((rotDeg % 360) + 360) % 360;
+	rotDeg = (static_cast<int>(std::lround(rotDeg / 90.0)) * 90) % 360;
+	const bool swapDim = (rotDeg == 90 || rotDeg == 270);
+	const double layoutW = swapDim ? bh : bw;
+	const double layoutH = swapDim ? bw : bh;
+	const double maxWidth = std::max(1.0, layoutW - pad * 2.0);
 	const std::vector<std::vector<unsigned int>> lines =
 		layoutLines(ctx, df, utf8Text, fontSize, lineHeight, maxWidth, true);
+	const Mat textToDisplay = matMul(
+		matTranslate(dx0 + bw * 0.5, dy0 + bh * 0.5),
+		matMul(matRotateDeg(rotDeg), matTranslate(-layoutW * 0.5, -layoutH * 0.5)));
 
 	const double cr = style.hasColor ? style.colorR / 255.0 : 0.0;
 	const double cg = style.hasColor ? style.colorG / 255.0 : 0.0;
@@ -1002,22 +1013,24 @@ bool overlaySetFreeTextAppearance(fz_context *ctx, pdf_document *doc, int page,
 		ops += fmtNum(dx0 + inset) + " " + fmtNum(dy0 + inset) + " " +
 			   fmtNum(std::max(0.0, bw - sw)) + " " + fmtNum(std::max(0.0, bh - sw)) + " re S\nQ\n";
 	}
+	ops += "q\n";
+	ops += matStr(textToDisplay) + " cm\n";
 	ops += "BT\n";
 	ops += fmtNum(cr) + " " + fmtNum(cg) + " " + fmtNum(cb) + " rg\n";
 	ops += "/" + df.resName + " " + fmtNum(fontSize) + " Tf\n";
 	const double ascent = 0.88;
 	for (size_t i = 0; i < lines.size(); ++i) {
 		const double lineW = measureLineWidth(ctx, df, lines[i], fontSize);
-		double x = dx0 + pad;
-		if (style.alignment == 1) x = dx0 + (bw - lineW) * 0.5;
-		else if (style.alignment == 2) x = dx0 + bw - pad - lineW;
-		if (x < dx0 + pad) x = dx0 + pad;
-		const double baseline = dy0 + pad + fontSize * ascent +
+		double x = pad;
+		if (style.alignment == 1) x = (layoutW - lineW) * 0.5;
+		else if (style.alignment == 2) x = layoutW - pad - lineW;
+		if (x < pad) x = pad;
+		const double baseline = pad + fontSize * ascent +
 								static_cast<double>(i) * fontSize * lineHeight;
 		const Mat tm = matMul(matTranslate(x, baseline), matScale(1.0, -1.0));
 		ops += matStr(tm) + " Tm <" + buildTextRunOps(ctx, df, lines[i], fontSize) + "> Tj\n";
 	}
-	ops += "ET\nQ\n";
+	ops += "ET\nQ\nQ\n";
 
 	pdf_obj *res = nullptr;
 	pdf_obj *fontDict = nullptr;
@@ -1044,6 +1057,7 @@ bool overlaySetFreeTextAppearance(fz_context *ctx, pdf_document *doc, int page,
 		std::string da = "/" + df.resName + " " + fmtNum(fontSize) + " Tf " +
 						 fmtNum(cr) + " " + fmtNum(cg) + " " + fmtNum(cb) + " rg";
 		pdf_dict_put_text_string(ctx, pdf_annot_obj(ctx, annot), PDF_NAME(DA), da.c_str());
+		if (rotDeg != 0) pdf_dict_put_int(ctx, pdf_annot_obj(ctx, annot), PDF_NAME(Rotate), rotDeg);
 	}
 	fz_always(ctx) {
 		if (fontDict) pdf_drop_obj(ctx, fontDict);
@@ -1249,7 +1263,19 @@ bool overlayAddWatermark(fz_context *ctx, pdf_document *doc,
 		const double pageW = pa.displayRect.x1 - pa.displayRect.x0;
 		const double pageH = pa.displayRect.y1 - pa.displayRect.y0;
 		const double fontSize = style.fontSizePt;
-		const double textW = measureLineWidth(ctx, df, decodeUtf8(style.text), fontSize);
+		// 水印文字支持 \n 多行：按行拆分、逐行居中，整体绕中心旋转
+		const std::vector<std::vector<unsigned int>> wmLines =
+			layoutLines(ctx, df, style.text, fontSize, 1.0, 0.0, false);
+		std::vector<double> wmLineWidths;
+		wmLineWidths.reserve(wmLines.size());
+		double textW = 1.0;
+		for (const std::vector<unsigned int> &ln : wmLines) {
+			const double lw = measureLineWidth(ctx, df, ln, fontSize);
+			wmLineWidths.push_back(lw);
+			textW = std::max(textW, lw);
+		}
+		const double wmLineStep = fontSize * 1.25;
+		const double wmBlockH = std::max(fontSize, wmLineStep * static_cast<double>(wmLines.size()));
 
 		std::string ops = "q\n" + matStr(pa.top) + " cm\n";
 		if (!gsName.empty()) ops += "/" + gsName + " gs\n";
@@ -1257,16 +1283,20 @@ bool overlayAddWatermark(fz_context *ctx, pdf_document *doc,
 			   fmtNum(fontSize) + " Tf\n";
 
 		auto emitAt = [&](double cx, double cy) {
-			// 以 (cx,cy) 为中心：T(cx,cy) * R * F * T(-W/2, -0.35*size)
-			Mat m = matMul(matTranslate(cx, cy), matRotateDeg(style.rotationDeg));
-			m = matMul(m, matScale(1.0, -1.0));
-			m = matMul(m, matTranslate(-textW * 0.5, -fontSize * 0.35));
-			ops += matStr(m) + " Tm <" + buildTextRunOps(ctx, df, decodeUtf8(style.text), fontSize) + "> Tj\n";
+			// 以 (cx,cy) 为中心：T(cx,cy) * R * [逐行平移] * F * T(-行宽/2, -0.35*size)
+			const Mat base = matMul(matTranslate(cx, cy), matRotateDeg(style.rotationDeg));
+			for (size_t i = 0; i < wmLines.size(); ++i) {
+				const double dy = (static_cast<double>(i) - (wmLines.size() - 1) * 0.5) * wmLineStep;
+				Mat m = matMul(base, matTranslate(0.0, dy));
+				m = matMul(m, matScale(1.0, -1.0));
+				m = matMul(m, matTranslate(-wmLineWidths[i] * 0.5, -fontSize * 0.35));
+				ops += matStr(m) + " Tm <" + buildTextRunOps(ctx, df, wmLines[i], fontSize) + "> Tj\n";
+			}
 		};
 
 		if (style.tile != 0) {
 			const double stepX = std::max(textW + 60.0, 120.0);
-			const double stepY = std::max(fontSize * 2.4, 64.0);
+			const double stepY = std::max(wmBlockH + fontSize * 1.4, 64.0);
 			for (double cy = stepY * 0.5; cy < pageH + stepY; cy += stepY) {
 				for (double cx = stepX * 0.5; cx < pageW + stepX; cx += stepX) {
 					emitAt(cx, cy);

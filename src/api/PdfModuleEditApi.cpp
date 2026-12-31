@@ -1338,6 +1338,11 @@ PDF_API int PdfEdit_BindPreview(PdfEditHandle hEdit, PdfHandle hPreview)
 	core->installEditOverlay(overlay);
 	core->applyEditTool(s->tool(), s->toolAnnotStyle());
 
+	// 宿主/用户用 loadPdf/loadFromMemory 加载其它文档时，预览控件通知会话解除绑定
+	preview->setEditDetachHook([sessionPtr]() {
+		if (sessionPtr) sessionPtr->detachPreviewBinding();
+	});
+
 	// M6 复审：内容级编辑通过会话工作副本渲染器只刷新脏页；整篇重载只在页树/结构变化时触发
 	preview->setEditPageRenderer([sessionPtr](int page, int widthPx, int heightPx, QString &err) -> QImage {
 		err.clear();
@@ -1387,6 +1392,7 @@ PDF_API int PdfEdit_BindPreview(PdfEditHandle hEdit, PdfHandle hPreview)
 	s->setPreviewCleanup([corePtr]() {
 		if (!corePtr) return;
 		if (corePtr->previewWidget()) {
+			corePtr->previewWidget()->setEditDetachHook(nullptr);
 			corePtr->previewWidget()->clearEditPageRenderer();
 			corePtr->removeEditOverlay();
 		} else {

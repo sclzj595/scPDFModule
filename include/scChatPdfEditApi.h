@@ -15,7 +15,9 @@
 //   6. 坐标一律"页面显示坐标 pt（左上原点，已含 /Rotate 与 CropBox）"，
 //      与 v2 预览/搜索的 quad 一致。
 //   7. 编辑会话（PdfEditHandle）须在同一线程创建、使用、销毁；
-//      回调在该线程派发，回调内禁止同步 Close/Destroy。
+//      回调在该线程派发；M6 复审起允许回调内同步调用 PdfEdit_Close（C API 延后到最外层
+//      API 返回时销毁，Overlay 直调路径排队销毁，见 docs/HOST_INTEGRATION.md），
+//      但仍禁止在回调内销毁宿主预览对象。
 //
 // 实现状态（随排期推进）：
 //   - 已实现（M1）：Open/Close/GetPageCount/GetPageInfo/IsModified/LastError/
@@ -35,7 +37,8 @@
 //                   RenderPage/PdfModule_Preview_LoadFromMemory/ReloadFromMemory/
 //                   BindPreview/SetAutoPreviewRefresh/RefreshPreview/SetTool/GetTool/
 //                   SetChangedCallback/SetProgressCallback；Qt 预览控件内置编辑 overlay，
-//                   Electron 插件提供 editRenderPage/editListFormFields/editSetFormFieldValue/editFlattenForm；
+//                   Electron 插件当前仅提供 editRenderPage/editListFormFields/editSetFormFieldValue/editFlattenForm
+//                   （M4 编辑侧查找/标注与 M5 内容/字体接口尚未暴露 N-API，见 sdk/electron/README.md）；
 //                   其余接口（脱敏/改字/优化/加密权限）仍为桩，返回 PDF_EDIT_ERR_UNSUPPORTED（M7）。
 //
 //  @author  lzj  2026-12-28（M2 追加 MediaBox 字段与页面操作实现）
@@ -292,11 +295,14 @@ PDF_API int  PdfEdit_CancelBatch(PdfEditHandle h);
 // mode: 0=Auto（当前阶段等价 Full；后续按改动类型自动选增量）、1=Full、2=Incremental
 //       （仅追加型改动安全；失败自动回退 Full）。
 // opt 可传 NULL（等价默认：Full、garbage=2、compress=1、makeBackup=1、保留原加密）。
+// 加密：encryptMode=0 保留基线的加密状态；若原文档加密但当前工作副本已因 undo/redo/cancelBatch/
+// 失败回滚重载为明文，原密码/权限不可恢复，返回 PDF_EDIT_ERR_STATE(-11)，请显式改 1 去加密或 2 重设密码。
 // 成功后撤销历史清空、IsModified 归零。
 PDF_API int  PdfEdit_Save(PdfEditHandle h, const char* outPath,
 						  const PdfEditSaveOptions* opt, char* err, int errLen);
 
 // 序列化当前工作副本到内存（不落盘；供宿主做预览刷新/上传）。
+// encryptMode 语义与 PdfEdit_Save 相同（含 0=保留原加密时的 STATE 校验）。
 // *outData 用 PdfEdit_FreeBuffer 释放。
 PDF_API int  PdfEdit_ExportBuffer(PdfEditHandle h, const PdfEditSaveOptions* opt,
 								  void** outData, int* outLen, char* err, int errLen);
@@ -437,7 +443,7 @@ PDF_API int  PdfEdit_GetTool(PdfEditHandle hEdit);
 typedef void (*PdfEditChangedCallback)(PdfEditHandle hEdit, int reason, void* userData);
 PDF_API int  PdfEdit_SetChangedCallback(PdfEditHandle hEdit, PdfEditChangedCallback cb, void* userData);
 
-// 长任务进度（返回 0 继续，非 0 取消）
+// 长任务进度（返回 0 继续，非 0 取消）；Save 的取消检查均在写盘前完成，取消不会落盘
 typedef int (*PdfEditProgressCallback)(int done, int total, const char* stage, void* userData);
 PDF_API int  PdfEdit_SetProgressCallback(PdfEditHandle hEdit, PdfEditProgressCallback cb, void* userData);
 

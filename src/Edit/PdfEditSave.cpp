@@ -96,8 +96,10 @@ bool pdfEditSerialize(fz_context *ctx, pdf_document *doc,
 		fz_buffer *buf = nullptr;
 		fz_output *outp = nullptr;
 		int failed = 0;
+		QString caughtMsg;
 		fz_var(buf);
 		fz_var(outp);
+		fz_var(caughtMsg);
 
 		fz_try(ctx) {
 			buf = fz_new_buffer(ctx, 1 << 16);
@@ -112,6 +114,9 @@ bool pdfEditSerialize(fz_context *ctx, pdf_document *doc,
 		}
 		fz_catch(ctx) {
 			failed = 1;
+			// 异常消息必须在 fz_catch 块内取，fz_try 外再次 fz_caught_message 已拿不到内容
+			const char *m = fz_caught_message(ctx);
+			if (m) caughtMsg = QString::fromUtf8(m);
 		}
 
 		if (!failed && buf) {
@@ -135,18 +140,8 @@ bool pdfEditSerialize(fz_context *ctx, pdf_document *doc,
 		// 增量失败 → 第二轮全量兜底
 		if (attempt == 0 && wantIncremental) continue;
 
-		// 全量也失败：取 MuPDF 异常消息
-		int hasMsg = 0;
-		fz_try(ctx) {
-			err = QString::fromUtf8(fz_caught_message(ctx));
-			hasMsg = 1;
-		}
-		fz_catch(ctx) {
-			(void)hasMsg;
-		}
-		if (err.isEmpty()) {
-			err = QStringLiteral("PDF 序列化失败");
-		}
+		// 全量也失败：使用上面 fz_catch 中捕获的 MuPDF 异常消息
+		err = caughtMsg.isEmpty() ? QStringLiteral("PDF 序列化失败") : caughtMsg;
 		return false;
 	}
 	return false;

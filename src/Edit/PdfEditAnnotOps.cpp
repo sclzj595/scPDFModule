@@ -687,12 +687,22 @@ bool PdfEditSession::updateAnnotationAppearances(QString &err)
 	return true;
 }
 
-// 注解修改失败时回滚刚压入的快照（事务内回滚事务起点并结束事务）
+// 修改失败时回滚快照，并恢复撤销/事务/预览状态（事务内回滚到事务起点并结束事务）
 void PdfEditSession::rollbackFailedMutation()
 {
+	const bool hadBatchChanges = m_inBatch && m_batchChanged;
+	const bool hadPreviewDirty = m_previewDirty || m_structureDirty || m_allPagesDirty ||
+								 !m_dirtyPages.isEmpty() || m_forceFullPreview;
 	QString ignored;
 	if (!m_undo.isEmpty())    replaceDocFromData(m_undo.takeLast(), /*needAuth=*/false, ignored);
 	m_inBatch = false;
+	m_batchChanged = false;
+	m_modified = !m_undo.isEmpty();
+	if (hadPreviewDirty) {
+		invalidatePreviewAll(true);
+		schedulePreviewRefresh();
+	}
+	if (hadBatchChanges) notifyChanged(0);
 }
 
 } // namespace scpdf

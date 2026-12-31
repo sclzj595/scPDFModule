@@ -63,6 +63,7 @@ void PdfEditSession::closeDoc()
 	// 流/文档已释放，缓冲可以安全清空
 	m_currentData = QByteArray();
 	m_pageCount = 0;
+	m_documentEncrypted = false;
 }
 
 void PdfEditSession::close()
@@ -76,6 +77,7 @@ void PdfEditSession::close()
 	m_inBatch = false;
 	m_modified = false;
 	m_documentEncrypted = false;
+	m_sourceEncrypted = false;
 	m_baseline = QByteArray();
 	clearPreviewDirty();
 	m_batchChanged = false;
@@ -113,26 +115,28 @@ bool PdfEditSession::replaceDocFromData(const QByteArray &data, bool needAuth, Q
 					err.isEmpty() ? QStringLiteral("不是有效的PDF文件") : err, err);
 	}
 
+	int needs = 0;
+	failed = 0;
+	fz_var(needs);
+	fz_var(failed);
+	fz_try(c) {
+		needs = pdf_needs_password(c, doc);
+	}
+	fz_catch(c) {
+		failed = 1;
+	}
+	if (failed) {
+		fz_drop_document(c, reinterpret_cast<fz_document *>(doc));
+		fz_drop_stream(c, stm);
+		return fail(PDF_EDIT_ERR_INTERNAL, QStringLiteral("读取文档状态失败"), err);
+	}
 	if (needAuth) {
-		int needs = 0;
 		int accepted = 0;
 		int canEdit = 1;
-		int failed = 0;
-		fz_var(needs);
+		failed = 0;
 		fz_var(accepted);
 		fz_var(canEdit);
 		fz_var(failed);
-		fz_try(c) {
-			needs = pdf_needs_password(c, doc);
-		}
-		fz_catch(c) {
-			failed = 1;
-		}
-		if (failed) {
-			fz_drop_document(c, reinterpret_cast<fz_document *>(doc));
-			fz_drop_stream(c, stm);
-			return fail(PDF_EDIT_ERR_INTERNAL, QStringLiteral("读取文档状态失败"), err);
-		}
 
 		if (needs) {
 			if (m_password.isEmpty()) {
@@ -170,9 +174,10 @@ bool PdfEditSession::replaceDocFromData(const QByteArray &data, bool needAuth, Q
 			fz_drop_stream(c, stm);
 			return fail(PDF_EDIT_ERR_PERMISSION, QStringLiteral("文档权限不允许编辑"), err);
 		}
-		// M5：记录原 PDF 是否加密（即使空密码可打开，pdf_needs_password 也为 1）
-		m_documentEncrypted = (needs != 0);
 	}
+	// 认证前后 pdf_needs_password 都为 1（加密文档），统一记录当前工作副本是否加密；
+	// 重载明文快照（needAuth=false）时会更新为 0，不能只在 needAuth 分支赋值。
+	m_documentEncrypted = (needs != 0);
 
 	// 接管：文档内部另持有流的引用，这份 m_stream 引用最后释放
 	m_doc = doc;
@@ -227,6 +232,7 @@ bool PdfEditSession::open(const QString &path, const QString &password, QString 
 	m_undo.clear();
 	m_redo.clear();
 	m_modified = false;
+	m_sourceEncrypted = m_documentEncrypted;
 	return true;
 }
 
@@ -344,8 +350,8 @@ bool PdfEditSession::setPageRotation(int page, int degrees, QString &err)
 	}
 
 	if (failed) {
-		// 修改未生效，回退刚压入的快照（事务内不逐操作压栈，由事务统一回滚）
-		if (!m_inBatch && !m_undo.isEmpty()) m_undo.removeLast();
+		// 修改未生效：回滚快照并恢复事务/预览状态（事务内回滚到事务起点并结束事务）
+		rollbackFailedMutation();
 		return fail(PDF_EDIT_ERR_INTERNAL,
 					QStringLiteral("写入页旋转失败（page=%1）").arg(page), err);
 	}
@@ -386,7 +392,7 @@ bool PdfEditSession::setMetadata(const QString &key, const QString &value, QStri
 	}
 
 	if (failed) {
-		if (!m_inBatch && !m_undo.isEmpty()) m_undo.removeLast();
+		rollbackFailedMutation();
 		return fail(PDF_EDIT_ERR_INTERNAL, QStringLiteral("写入元数据失败"), err);
 	}
 	// 元数据不影响页面外观：照常发变更回调/记号，但不触发预览重绘
@@ -397,6 +403,21 @@ bool PdfEditSession::setMetadata(const QString &key, const QString &value, QStri
 bool PdfEditSession::serializeCurrent(const PdfEditSaveOptions &opt, QByteArray &out, QString &err, bool subsetFonts)
 {
 	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	// 加密语义：encryptMode=0（KEEP）保留“基线/原文档”的加密状态。
+	// 若原文档加密、当前工作副本却是明文（undo/redo/cancelBatch/失败回滚重载明文快照后），
+	// 原密码/权限已不可恢复，必须显式报错而不是静默输出明文。
+	// 反过来说，基线已为明文时即使工作副本仍带旧加密，也要显式转成去加密，避免 KEEP 误输出加密。
+	PdfEditSaveOptions effOpt = opt;
+	if (effOpt.encryptMode != 1 && effOpt.encryptMode != 2) effOpt.encryptMode = 0;
+	if (effOpt.encryptMode == 0) {
+		if (m_sourceEncrypted && !m_documentEncrypted) {
+			return fail(PDF_EDIT_ERR_STATE,
+						QStringLiteral("原文档/上次保存已加密，当前工作副本为明文（撤销/重做/回滚或重设加密后无法保留原密码）；"
+									   "请将 encryptMode 设为 1 去加密或 2 重设密码"),
+						err);
+		}
+		if (!m_sourceEncrypted) effOpt.encryptMode = 1;
+	}
 	// M4：保存/快照前对有注解的页统一生成/刷新 appearance（pdf_update_page）
 	if (!updateAnnotationAppearances(err)) return false;
 	fz_context *c = m_ctx.get();
@@ -405,9 +426,9 @@ bool PdfEditSession::serializeCurrent(const PdfEditSaveOptions &opt, QByteArray 
 		// 不直接在工作文档上裁字体（undo/redo 还要继续编辑），而是：
 		//   1) 明文序列化工作文档 → 临时 pdf_document（不触及原工作副本）
 		//   2) pdf_subset_fonts 扫描全篇（原文字 + 新增文字）重新生成合并子集
-		//   3) 用调用方原始 opt 从临时文档写出最终字节
-		// 保留原加密（encryptMode==0 且原文加密）时跳过：明文重开会丢原密码/权限。
-		const bool keepEncrypted = (opt.encryptMode == 0 && m_documentEncrypted);
+		//   3) 用规范化后的 effOpt 从临时文档写出最终字节
+		// 保留原加密（effOpt.encryptMode==0 且工作副本加密）时跳过：明文重开会丢原密码/权限。
+		const bool keepEncrypted = (effOpt.encryptMode == 0);
 		if (!keepEncrypted) {
 			PdfEditSaveOptions midOpt = pdfEditDefaultSaveOptions();
 			midOpt.mode = 1;            // 中间文档统一全量，避免 Incremental 依赖原文件
@@ -443,7 +464,7 @@ bool PdfEditSession::serializeCurrent(const PdfEditSaveOptions &opt, QByteArray 
 					failed = 1;
 				}
 				if (!failed && tmp) {
-					PdfEditSaveOptions finalOpt = opt;
+					PdfEditSaveOptions finalOpt = effOpt;
 					if (finalOpt.mode == 2) {
 						finalOpt.mode = 1;   // 子集化重写后的临时文档不走增量
 					}
@@ -465,7 +486,7 @@ bool PdfEditSession::serializeCurrent(const PdfEditSaveOptions &opt, QByteArray 
 		}
 	}
 	err.clear();
-	if (!pdfEditSerialize(c, m_doc, opt, out, err)) return fail(PDF_EDIT_ERR_INTERNAL, err, err);
+	if (!pdfEditSerialize(c, m_doc, effOpt, out, err)) return fail(PDF_EDIT_ERR_INTERNAL, err, err);
 	return true;
 }
 
@@ -482,13 +503,24 @@ bool PdfEditSession::saveToFile(const QString &path, const PdfEditSaveOptions &o
 	if (progressCancelled(2, 3, "write")) {
 		return fail(PDF_EDIT_ERR_CANCELLED, QStringLiteral("保存已取消"), err);
 	}
+	// 写盘前最后一次取消检查（3/3 同样走取消回调，取消时不会落盘）
+	if (progressCancelled(3, 3, "save")) {
+		return fail(PDF_EDIT_ERR_CANCELLED, QStringLiteral("保存已取消"), err);
+	}
 	if (!pdfEditAtomicWrite(path, data, opt.makeBackup != 0, err)) return fail(PDF_EDIT_ERR_IO, err, err);
-	if (m_progressCb) m_progressCb(3, 3, "save", m_progressUser);
 	// 保存成功：历史重置、基线更新（保存后的状态即新基线）
 	m_undo.clear();
 	m_redo.clear();
 	m_baseline = data;
 	m_modified = false;
+	// 记录最新基线加密状态：显式重设加密→true，去加密→false，KEEP 仅在原文档/工作副本均加密时为 true
+	if (opt.encryptMode == 2) {
+		m_sourceEncrypted = true;
+	} else if (opt.encryptMode == 1) {
+		m_sourceEncrypted = false;
+	} else {
+		m_sourceEncrypted = (m_sourceEncrypted && m_documentEncrypted);
+	}
 	return true;
 }
 
@@ -589,6 +621,7 @@ bool PdfEditSession::openFromMemory(const QByteArray &data, const QString &passw
 	m_redo.clear();
 	m_inBatch = false;
 	m_modified = false;
+	m_sourceEncrypted = m_documentEncrypted;
 	return true;
 }
 
@@ -780,6 +813,26 @@ bool PdfEditSession::formFieldOptions(const QString &fieldName, QVector<QString>
 	return true;
 }
 
+bool PdfEditSession::formFieldDisplayValue(const QString &fieldName, const QString &rawValue,
+										   QString &display, QString &err)
+{
+	display = rawValue;
+	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (fieldName.trimmed().isEmpty()) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("字段名不能为空"), err);
+	std::string out;
+	std::string opErr;
+	if (!scpdf::formFieldDisplayValue(m_ctx.get(), m_doc, fieldName.toUtf8().toStdString(),
+									  rawValue.toUtf8().toStdString(), out, opErr)) {
+		return fail(PDF_EDIT_ERR_INTERNAL,
+					opErr.empty() ? QStringLiteral("读取字段显示值失败") : QString::fromUtf8(opErr.c_str()), err);
+	}
+	display = QString::fromUtf8(out.c_str());
+	err.clear();
+	m_lastCode = PDF_EDIT_OK;
+	m_lastMsg.clear();
+	return true;
+}
+
 bool PdfEditSession::flattenForm(int flags, QString &err)
 {
 	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
@@ -820,6 +873,13 @@ bool PdfEditSession::renderPage(int page, int widthPx, int heightPx, int flags,
 {
 	out = EditRenderBuffer{};
 	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	// 与 PdfEditRenderOps 保持同一上限：单边 8192px、总像素 64M，参数越界统一返回 INVALID_ARG
+	const long long pixels = static_cast<long long>(widthPx) * static_cast<long long>(heightPx);
+	if (page < 0 || page >= m_pageCount || widthPx <= 0 || heightPx <= 0 ||
+		widthPx > 8192 || heightPx > 8192 || pixels > 64LL * 1024 * 1024) {
+		return fail(PDF_EDIT_ERR_INVALID_ARG,
+					QStringLiteral("渲染尺寸/页码非法（单边上限 8192px、总像素上限 64M）"), err);
+	}
 
 	EditRenderBuffer tmp;
 	std::string opErr;
@@ -834,10 +894,8 @@ bool PdfEditSession::renderPage(int page, int widthPx, int heightPx, int flags,
 	}
 	if (!ok) {
 		if (tmp.data) std::free(tmp.data);
-		const int code = (page < 0 || page >= m_pageCount || widthPx <= 0 || heightPx <= 0)
-							 ? PDF_EDIT_ERR_INVALID_ARG : PDF_EDIT_ERR_INTERNAL;
-		return fail(code, opErr.empty() ? QStringLiteral("渲染页面失败")
-										: QString::fromUtf8(opErr.c_str()), err);
+		return fail(PDF_EDIT_ERR_INTERNAL, opErr.empty() ? QStringLiteral("渲染页面失败")
+														: QString::fromUtf8(opErr.c_str()), err);
 	}
 	out = tmp;
 	err.clear();
@@ -883,6 +941,22 @@ void PdfEditSession::unbindPreview()
 	m_previewFlushCheck = nullptr;
 	m_previewReload = nullptr;
 	clearPreviewDirty();
+	if (m_previewCleanup) {
+		const auto cleanup = m_previewCleanup;
+		m_previewCleanup = nullptr;
+		cleanup();
+	}
+}
+
+void PdfEditSession::detachPreviewBinding()
+{
+	// 预览已加载其它文档：只解除绑定并清理回调/脏状态，不回写旧预览、不触发刷新
+	stopPreviewTimer();
+	m_previewDirtyFn = nullptr;
+	m_previewFlushCheck = nullptr;
+	m_previewReload = nullptr;
+	clearPreviewDirty();
+	m_forceFullPreview = false;
 	if (m_previewCleanup) {
 		const auto cleanup = m_previewCleanup;
 		m_previewCleanup = nullptr;

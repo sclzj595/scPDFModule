@@ -144,6 +144,8 @@ public:
 								  QString &name, QString &value, int &type, QString &err);
 	// 单选/下拉字段可选值（UTF-8 文本；用于 overlay 选择框而非自由输入）
 	bool formFieldOptions(const QString &fieldName, QVector<QString> &options, QString &err);
+	bool formFieldDisplayValue(const QString &fieldName, const QString &rawValue,
+							   QString &display, QString &err);
 	// 展平表单：MuPDF pdf_bake_document 矢量烘焙（widgets 转页面内容并移除 AcroForm）
 	bool flattenForm(int flags, QString &err);
 	// 渲染工作副本指定页为 RGBA8888（page 0-based；缓冲由调用方 free）
@@ -160,6 +162,8 @@ public:
 	// 解绑前脏页回写检查：预览仍绑定本会话渲染器时才整篇重载（宿主已加载新文档则跳过）
 	void setPreviewFlushCheck(std::function<bool()> fn) { m_previewFlushCheck = std::move(fn); }
 	void unbindPreview();
+	// 宿主加载了其它文档时仅解除绑定（不向旧预览回写脏页/不触发刷新）
+	void detachPreviewBinding();
 	// 打开自动刷新时若存在未刷新的脏页/结构变更，会立即补刷一次
 	void setAutoPreviewRefresh(bool enabled);
 	// 预览侧清理钩子（移除 overlay/释放桥接对象；unbind/close 时调用一次）
@@ -209,7 +213,7 @@ private:
 	bool fail(int code, const QString &msg, QString &err);
 	// 保存/快照序列化前对含注解的页面统一 pdf_update_page（PdfEditAnnotOps.cpp）
 	bool updateAnnotationAppearances(QString &err);
-	// 注解修改失败时回滚刚压入的快照（事务内回滚事务起点并结束事务）
+	// 修改失败时回滚刚压入的快照，并恢复事务/撤销/预览状态（事务内回滚事务起点并结束事务）
 	void rollbackFailedMutation();
 
 	// 结构变更之后  重读页树
@@ -238,7 +242,8 @@ private:
 
 	int m_pageCount = 0;
 	bool m_modified = false;
-	bool m_documentEncrypted = false;   // 打开时原 PDF 是否加密（保留加密保存时跳过子集化）
+	bool m_documentEncrypted = false;   // 当前工作副本是否加密（重载明文快照后为 false）
+	bool m_sourceEncrypted = false;     // 当前基线/原文档是否加密（决定 KEEP 保存语义）
 	QString m_password;
 
 	int m_lastCode = PDF_EDIT_OK;

@@ -388,6 +388,10 @@ def test_render(api, pdf_path):
               INVALID_ARG, "RenderPage width=0 -> INVALID_ARG")
     expect_eq(api["PdfEdit_RenderPage"](h, 0, 100, -1, 3, ctypes.byref(v2), errbuf, ERR_BUF),
               INVALID_ARG, "RenderPage height=-1 -> INVALID_ARG")
+    expect_eq(api["PdfEdit_RenderPage"](h, 0, 8193, 16, 3, ctypes.byref(v2), errbuf, ERR_BUF),
+              INVALID_ARG, "RenderPage width=8193 over 8192 limit -> INVALID_ARG")
+    expect_eq(api["PdfEdit_RenderPage"](h, 0, 64, 8193, 3, ctypes.byref(v2), errbuf, ERR_BUF),
+              INVALID_ARG, "RenderPage height=8193 over 8192 limit -> INVALID_ARG")
     expect_eq(api["PdfEdit_RenderPage"](h, 0, 100, 100, 3, None, errbuf, ERR_BUF),
               INVALID_ARG, "RenderPage out=NULL -> INVALID_ARG")
     expect_eq(api["PdfEdit_RenderPage"](H(None), 0, 100, 100, 3, ctypes.byref(v2), errbuf, ERR_BUF),

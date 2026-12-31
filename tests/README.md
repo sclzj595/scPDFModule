@@ -60,6 +60,10 @@ python tests\smoke_v3_m4.py
 
 ### 门禁记录（待补）
 
+- 2026-12-31 M4～M6 复审修复（云端 Linux 纯 MuPDF 回归，无 Qt/MSVC 构建）：修复 KEEP 加密保存与回滚状态机（`m_sourceEncrypted` 区分基线与工作副本，明文快照后 KEEP 返回 `PDF_EDIT_ERR_STATE`）、Save 写盘前 3/3 取消检查、预览换文档解绑（`setEditDetachHook`/`detachPreviewBinding`，打开新文档失败保留旧文档）、`pageImage` 8192px/64M 限幅与编辑渲染失败不回退/不缓存、`renderPage` 参数前置校验返回 `INVALID_ARG`、`insertPdf` count<0 与 CropBox NaN/Inf 校验、失败回滚统一 `rollbackFailedMutation`、`extractPages` 刷新注解 AP、下拉 export/display 双向映射与 overlay 初始项、嵌入字体 PARTIAL 统计/对象缓存/同名系统缓存解析优先级、`@resolved:` 令牌尾随垃圾拒绝、框选 textQuads 连续游程、FreeText 90° 步进旋转与 `/Rotate`、水印 `\n` 多行排版、`fz_catch` 内取异常消息等。
+  验证结果：四个纯 MuPDF 源文件 `g++ -std=c++17 -Wall -Wextra -fsyntax-only` 0 警告 0 错误；纯 MuPDF 探针通过（嵌入字体 `@document`/`@name` PARTIAL 缺字统计与 `@resolved:1abc` 拒绝；下拉 `[[export, display]]` 传入 display/export 均写入对应 `/V` 且 `formFieldDisplayValue` 正确；FreeText `rotationDeg=0/90/180/270` 均成功且 `/Rotate` 与渲染结果互异；多行水印提取为两行）；`smoke_v3_m4/m5/m6.py` 已补回归断言并通过 `py_compile`（其中 m5 增补多行水印检索、m6 增补 RenderPage 8193px 超限返回 `INVALID_ARG`）。
+  待 Windows 端完成：四预设清理重建、`tests/check_exports.py`、`smoke_v3_m2/v3_m4/v3_m5/v3_m6.py` 与 viewer GUI/Electron 联调。
+
 - 2026-12-31 改动在云主机落地（无 Qt 开发包，未本地构建）；待 Windows 端四预设清理重建后运行 `smoke_v3_m4.py` 并补充通过数，同时跑 `check_exports.py` 确认声明数 97→98（新增 `PdfView_GetTextQuadsInRects`）。
 
 ---

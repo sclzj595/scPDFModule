@@ -540,11 +540,22 @@ void PdfEditOverlay::commitFormClick(const PageHit &hit)
 			reportError(QStringLiteral("该字段没有可选项"));
 			return;
 		}
+		QString displayValue = value;
+		if (!m_backend->formFieldDisplayValue(name, value, displayValue, err)) {
+			reportError(err.isEmpty() ? QStringLiteral("读取字段显示值失败") : err);
+			return;
+		}
 		QStringList items;
 		int cur = 0;
+		bool curByDisplay = false;
 		for (int i = 0; i < options.size(); ++i) {
 			items << options.at(i);
-			if (options.at(i) == value) cur = i;
+			if (options.at(i) == displayValue) {
+				cur = i;
+				curByDisplay = true;
+			} else if (!curByDisplay && options.at(i) == value) {
+				cur = i;
+			}
 		}
 		bool ok = false;
 		newValue = QInputDialog::getItem(this, QStringLiteral("选择表单字段"), name,

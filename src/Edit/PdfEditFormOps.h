@@ -67,6 +67,10 @@ FormHitStatus formFindFieldAt(fz_context *ctx, pdf_document *doc, int page,
 bool formFieldOptions(fz_context *ctx, pdf_document *doc, const std::string &name,
 					  std::vector<std::string> &out, std::string &err);
 
+// 把字段当前原始值（/V，通常是 export）映射为下拉/列表显示值；找不到映射时原样返回。
+bool formFieldDisplayValue(fz_context *ctx, pdf_document *doc, const std::string &name,
+						   const std::string &rawValue, std::string &out, std::string &err);
+
 enum FormFlattenStatus {
 	FormFlattenOk = 0,
 	FormFlattenCancelled,

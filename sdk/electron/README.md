@@ -94,7 +94,7 @@ edit.close();
 - 所有原生失败统一抛 `ScPdfError`，`error.code` 为 `PDF_EDIT_ERR_*` 负值：
   `INVALID_ARG=-1`、`NOT_OPEN=-2`、`PASSWORD=-3`、`BAD_PASSWORD=-4`、`PERMISSION=-5`、`UNSUPPORTED=-6`、
   `IO=-7`、`CORRUPT=-8`、`CANCELLED=-9`、`OOM=-10`、`STATE=-11`、`BUSY=-12`、`INTERNAL=-13`。
-- 已知限制（与 C API 一致）：`PdfEdit_SetPasswords` 尚未实现；`maxSnapshotBytes` 参数未启用；`PdfEdit_RenderPage` 为桩。
+- 已知限制（与 C API 一致）：`PdfEdit_SetPasswords` 尚未实现；`maxSnapshotBytes` 参数未启用；N-API 插件目前只覆盖 M3 页面/撤销保存、v2 预览查找和 M6 表单/RenderPage/exportBuffer；M4 编辑侧 `FindText/GetTextQuadsInRects/Add*` 标注与 M5 `AddTextBox/AddImage/AddWatermark/FlattenAnnotations/ResolveTextFont` 尚未暴露原生/JS 方法（需在 M7 最终版补齐）。
 
 ## Vue3 最小示例
 

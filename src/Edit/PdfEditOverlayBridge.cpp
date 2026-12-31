@@ -170,6 +170,16 @@ void PdfEditSessionOverlayBackend::notifySelectionChanged()
 	if (m_session && m_session->valid()) m_session->markSelectionChanged();
 }
 
+bool PdfEditSessionOverlayBackend::formFieldDisplayValue(const QString &name, const QString &rawValue,
+														 QString &display, QString &err)
+{
+	if (!m_session || !m_session->valid()) {
+		err = QStringLiteral("会话未打开");
+		return false;
+	}
+	return m_session->formFieldDisplayValue(name, rawValue, display, err);
+}
+
 bool PdfEditSessionOverlayBackend::setFormFieldValue(const QString &name, const QString &value, QString &err)
 {
 	if (!m_session || !m_session->valid()) {

@@ -14,6 +14,7 @@
 
 #include <functional>
 #include <memory>
+#include <utility>
 
 // 双版本  Qt5 需要 poppler-qt5 库  Qt6  CMake 自动链接
 // 基类 给接口就行
@@ -93,6 +94,8 @@ public:
 	void clearEditPageRenderer();
 	bool hasEditPageRenderer() const { return static_cast<bool>(m_editPageRenderer); }
 	bool refreshDirtyPages(const QVector<int> &pages);
+	// 宿主加载新文档（loadPdf/loadFromMemory）替换成功后回调：通知编辑会话解除绑定
+	void setEditDetachHook(std::function<void()> fn) { m_editDetachHook = std::move(fn); }
 
 protected:
 	bool eventFilter(QObject *watched, QEvent *event) override;
@@ -111,6 +114,7 @@ private:
 	struct CachedImage {
 		QImage image;
 		qint64 bytes = 0;
+		QSize target;               // 请求的像素尺寸（HiDPI/高倍缩放限幅后）
 	};
 
 	void relayout();
@@ -133,6 +137,7 @@ private:
 	void invalidatePageCache(int page);
 	bool loadDocumentInternal(std::unique_ptr<scpdf::IPdfDocument> doc, bool preserveView, QString &errorMsg);
 	void refreshEditOverlay();
+	void detachEditForNewDocument();
 
 	// poppler-qt5 返回裸指针，poppler-qt6 返回 unique_ptr；统一用 unique_ptr 持有
 	std::unique_ptr<scpdf::IPdfDocument> m_pdfDoc;
@@ -160,6 +165,7 @@ private:
 
 	PdfEditOverlay *m_editOverlay = nullptr;    // M6：编辑工具 overlay（非拥有指针语义：由 remove 删除）
 	EditPageRenderFn m_editPageRenderer;        // M6 复审：编辑会话页渲染器（可为空）
+	std::function<void()> m_editDetachHook;     // M6 复审：换文档时通知会话解除绑定
 
 	// ---------------- v2.0.0 私有实现区 结束 ----------------
 

@@ -138,38 +138,57 @@ bool PdfEditSession::textQuadsInRects(int page, const PdfEditRect *rects, int re
 			for (fz_stext_block *block = stext->first_block; block; block = block->next) {
 				if (block->type != FZ_STEXT_BLOCK_TEXT) continue;
 				for (fz_stext_line *line = block->u.t.first_line; line; line = line->next) {
-					bool hitAny = false;
+					if (selectors.empty()) {
+						// 整页模式：保持“一行一个定向四边形”，首字符 ul/ll + 末字符 ur/lr
+						fz_stext_char *firstCh = line->first_char;
+						fz_stext_char *lastCh = nullptr;
+						for (fz_stext_char *ch = line->first_char; ch; ch = ch->next) lastCh = ch;
+						if (firstCh && lastCh) {
+							PdfEditQuad q;
+							q.ul = geom::fromFzPoint(firstCh->quad.ul);
+							q.ur = geom::fromFzPoint(lastCh->quad.ur);
+							q.ll = geom::fromFzPoint(firstCh->quad.ll);
+							q.lr = geom::fromFzPoint(lastCh->quad.lr);
+							lineQuads.append(q);
+						}
+						continue;
+					}
+
+					// 框选模式：按连续命中的字符游程分别生成四边形，选区中间的未命中字不会被连成整段
+					bool inRun = false;
 					fz_quad first{};
 					fz_quad last{};
-					for (fz_stext_char *ch = line->first_char; ch; ch = ch->next) {
-						const fz_rect cb = geom::quadBounds(ch->quad);
-						if (!selectors.empty()) {
-							bool hit = false;
-							for (const fz_rect &sel : selectors) {
-								if (cb.x0 < sel.x1 && cb.x1 > sel.x0 &&
-									cb.y0 < sel.y1 && cb.y1 > sel.y0) {
-									hit = true;
-									break;
-								}
-							}
-							if (!hit) continue;
-						}
-						if (!hitAny) {
-							first = ch->quad;
-							hitAny = true;
-						}
-						last = ch->quad;
-					}
-					if (hitAny) {
-						// 首字符的 ul/ll + 末字符的 ur/lr 组成定向行四边形，
-						// 保留旋转文字/旋转页的行方向，供下划线等标注沿基线绘制
+					auto flushRun = [&]() {
+						if (!inRun) return;
 						PdfEditQuad q;
 						q.ul = geom::fromFzPoint(first.ul);
 						q.ur = geom::fromFzPoint(last.ur);
 						q.ll = geom::fromFzPoint(first.ll);
 						q.lr = geom::fromFzPoint(last.lr);
 						lineQuads.append(q);
+						inRun = false;
+					};
+					for (fz_stext_char *ch = line->first_char; ch; ch = ch->next) {
+						const fz_rect cb = geom::quadBounds(ch->quad);
+						bool hit = false;
+						for (const fz_rect &sel : selectors) {
+							if (cb.x0 < sel.x1 && cb.x1 > sel.x0 &&
+								cb.y0 < sel.y1 && cb.y1 > sel.y0) {
+								hit = true;
+								break;
+							}
+						}
+						if (!hit) {
+							flushRun();
+							continue;
+						}
+						if (!inRun) {
+							first = ch->quad;
+							inRun = true;
+						}
+						last = ch->quad;
 					}
+					flushRun();
 				}
 			}
 		}

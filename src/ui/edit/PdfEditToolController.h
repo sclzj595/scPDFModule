@@ -36,6 +36,9 @@ public:
 	virtual bool findFormFieldAt(int page, const QPointF &pt, QString &name,
 								 QString &value, int &type, QString &err) = 0;
 	virtual bool formFieldOptions(const QString &name, QVector<QString> &options, QString &err) = 0;
+	// 把字段当前原始值（/V export）映射为选项列表中的显示值，供单选/下拉初始选中项定位
+	virtual bool formFieldDisplayValue(const QString &name, const QString &rawValue,
+									   QString &display, QString &err) = 0;
 	virtual bool setFormFieldValue(const QString &name, const QString &value, QString &err) = 0;
 	// 文本选区更新（M6：SELECT_TEXT 命中后通知会话 markSelectionChanged）
 	virtual void notifySelectionChanged() = 0;

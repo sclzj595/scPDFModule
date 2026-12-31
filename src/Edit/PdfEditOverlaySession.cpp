@@ -393,7 +393,13 @@ bool PdfEditSession::resolveTextFont(int page, const PdfEditRect *rect, const ch
 		ok = false;
 	}
 	if (!ok) {
-		return fail(PDF_EDIT_ERR_INTERNAL,
+		// 请求标记/字体名/令牌/路径类错误属于调用方参数问题，统一映射 INVALID_ARG；其余为运行期失败
+		int code = PDF_EDIT_ERR_INTERNAL;
+		if (opErr.find("不支持的字体请求标记") == 0 || opErr.find("字体名称为空") == 0 ||
+			opErr.find("令牌无效或已失效") == 0 || opErr.find("字体文件不存在") == 0) {
+			code = PDF_EDIT_ERR_INVALID_ARG;
+		}
+		return fail(code,
 					opErr.empty() ? QStringLiteral("字体解析失败")
 								  : QStringLiteral("字体解析失败: %1").arg(QString::fromUtf8(opErr.c_str())),
 					err);

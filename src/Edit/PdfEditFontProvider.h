@@ -12,6 +12,7 @@
 //   3. 找不到同名 → 按衬线/无衬线分类做近似匹配（内置思源黑体/思源宋体），标 APPROX；
 //   4. 显式字体文件路径 → CUSTOM；未指定 fontPath → 内置思源黑体 BUILTIN。
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,8 @@ struct pdf_obj;
 struct fz_font;
 
 namespace scpdf {
+
+struct PdfEditFontCache;
 
 enum PdfEditFontStatus {
 	PdfEditFontEmbedded = 0,   // 完全匹配：复用文档嵌入字体，字符充足
@@ -108,6 +111,7 @@ private:
 		std::string request;
 	};
 
+	PdfEditFontCache &fontCache(pdf_document *doc);
 	bool resolveInternal(fz_context *ctx, pdf_document *doc, int page,
 						 const double *areaRect, const std::string &request,
 						 const std::string &utf8Text, PdfEditResolvedFont &out,
@@ -128,6 +132,7 @@ private:
 	fz_context *m_ctx = nullptr;
 	std::vector<CachedFont> m_cache;
 	std::vector<TokenEntry> m_tokens;
+	std::unique_ptr<PdfEditFontCache> m_fontCache;
 };
 
 } // namespace scpdf

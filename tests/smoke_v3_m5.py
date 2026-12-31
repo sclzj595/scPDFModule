@@ -605,6 +605,10 @@ def test_image_watermark(api, pdf_path, png_path, tmpdir):
     wm_op0 = make_wm_style(text="零透明水印".encode("utf-8"), opacity=0.0)
     expect_eq(api["PdfEdit_AddWatermark"](h, ctypes.byref(wm_op0), None, 0), OK,
               "AddWatermark opacity=0 uses default OK")
+    # M4~M6 复审修复：文字水印支持 \n 多行逐行居中绘制
+    wm_multi = make_wm_style(text="第一行\n第二行".encode("utf-8"), rotationDeg=0.0)
+    expect_eq(api["PdfEdit_AddWatermark"](h, ctypes.byref(wm_multi), None, 0), OK,
+              "AddWatermark multiline text rc")
 
     page0 = ctypes.c_int(0)
     wm_img = make_wm_style(imgPath=png_path.encode("utf-8"), opacity=0.4, rotationDeg=20.0,
@@ -644,6 +648,10 @@ def test_image_watermark(api, pdf_path, png_path, tmpdir):
     check(rc == OK, f"reopen content PDF rc={rc} err={err}")
     rc, hits, err = edit_find(api, h2, "水印", -1, 1)
     check(len(hits) >= 2, f"watermark text searchable on both pages (hits={len(hits)})")
+    rc, hits1, err = edit_find(api, h2, "第一行", -1, 1)
+    check(len(hits1) >= 2, f"multiline watermark line 1 searchable (hits={len(hits1)})")
+    rc, hits2, err = edit_find(api, h2, "第二行", -1, 1)
+    check(len(hits2) >= 2, f"multiline watermark line 2 searchable (hits={len(hits2)})")
     api["PdfEdit_Close"](h2)
 
 

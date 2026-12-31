@@ -24,6 +24,22 @@
 
 namespace scpdf {
 
+// 字体对象检查缓存：同一字体对象只扫描一次 ToUnicode→CID 反查表（最多 65536 个 CID），
+// 后续解析只按本次文字查表统计缺字数，避免多页/多次 ResolveTextFont 重复全表扫描。
+struct CachedEmbeddedInspect {
+	bool isEmbedded = false;
+	bool identityH = false;
+	bool usable = false;
+	std::string baseFont;
+	std::unordered_map<unsigned int, int> rev;
+};
+
+struct PdfEditFontCache {
+	pdf_document *doc = nullptr;
+	std::unordered_map<pdf_obj *, CachedEmbeddedInspect> embedded;
+	std::unordered_map<std::string, std::string> systemLookup;   // 请求名 -> 命中路径（空串表示未找到）
+};
+
 namespace {
 
 std::string lowerAscii(std::string s)
@@ -555,6 +571,23 @@ bool findSystemFontFile(const std::string &requestedName, std::string &foundPath
 	return false;
 }
 
+bool lookupSystemFontCached(const std::string &requestedName, std::string &foundPath,
+							PdfEditFontCache &cache)
+{
+	foundPath.clear();
+	if (requestedName.empty()) return false;
+	auto it = cache.systemLookup.find(requestedName);
+	if (it != cache.systemLookup.end()) {
+		foundPath = it->second;
+		return !foundPath.empty();
+	}
+	std::string found;
+	const bool ok = findSystemFontFile(requestedName, found);
+	if (ok) foundPath = found;
+	cache.systemLookup.emplace(requestedName, ok ? found : std::string());
+	return ok;
+}
+
 bool loadFontFile(fz_context *ctx, const std::string &filePath, const std::string &alias,
 				  fz_font **outFont, std::string &err)
 {
@@ -621,13 +654,54 @@ struct EmbeddedInfo {
 	std::string baseFont;
 };
 
+void fillEmbeddedCoverage(EmbeddedInfo &info, const std::unordered_map<unsigned int, int> &rev,
+						  const std::vector<unsigned int> &cps)
+{
+	info.missing = 0;
+	info.missingSample.clear();
+	int shown = 0;
+	for (unsigned int cp : cps) {
+		if (cpIsLayoutOnly(cp)) continue;
+		unsigned int need = cpIsSpaceLike(cp) ? ' ' : cp;
+		bool found = (rev.find(need) != rev.end());
+		if (!found && need == ' ') found = (rev.find(0xA0) != rev.end());
+		if (!found) {
+			++info.missing;
+			if (shown < 6) {
+				if (shown > 0) info.missingSample += " ";
+				info.missingSample += utf8Encode(need);
+				++shown;
+			}
+		}
+	}
+	info.coversAll = (info.missing == 0);
+}
+
 EmbeddedInfo inspectEmbeddedFont(fz_context *ctx, pdf_document *doc, pdf_obj *fontObj,
 								 const std::vector<unsigned int> &cps,
+								 PdfEditFontCache *cache = nullptr,
 								 std::unordered_map<unsigned int, int> *revOut = nullptr)
 {
 	EmbeddedInfo info;
+	if (cache) {
+		auto it = cache->embedded.find(fontObj);
+		if (it != cache->embedded.end()) {
+			const CachedEmbeddedInspect &ce = it->second;
+			info.isEmbedded = ce.isEmbedded;
+			info.identityH = ce.identityH;
+			info.usable = ce.usable;
+			info.baseFont = ce.baseFont;
+			if (info.usable) {
+				fillEmbeddedCoverage(info, ce.rev, cps);
+				if (revOut) *revOut = ce.rev;
+			}
+			return info;
+		}
+	}
+
 	pdf_font_desc *fd = nullptr;
 	int failed = 0;
+	std::unordered_map<unsigned int, int> rev;
 	fz_try(ctx) {
 		fd = pdf_load_font(ctx, doc, nullptr, fontObj);
 		if (fd) {
@@ -637,7 +711,6 @@ EmbeddedInfo inspectEmbeddedFont(fz_context *ctx, pdf_document *doc, pdf_obj *fo
 			pdf_obj *base = pdf_dict_get(ctx, fontObj, PDF_NAME(BaseFont));
 			if (pdf_is_name(ctx, base)) info.baseFont = cleanFontName(pdf_to_name(ctx, base));
 			if (info.usable) {
-				std::unordered_map<unsigned int, int> rev;
 				for (int cid = 0; cid <= 0xFFFF; ++cid) {
 					const int u = pdf_lookup_cmap(fd->to_unicode, cid);
 					if (u < 0 || u > 0x10FFFF) continue;
@@ -667,23 +740,8 @@ EmbeddedInfo inspectEmbeddedFont(fz_context *ctx, pdf_document *doc, pdf_obj *fo
 					}
 					rev.emplace(static_cast<unsigned int>(u), cid);
 				}
-				int shown = 0;
-				for (unsigned int cp : cps) {
-					if (cpIsLayoutOnly(cp)) continue;
-					unsigned int need = cpIsSpaceLike(cp) ? ' ' : cp;
-					bool found = (rev.find(need) != rev.end());
-					if (!found && need == ' ') found = (rev.find(0xA0) != rev.end());
-					if (!found) {
-						++info.missing;
-						if (shown < 6) {
-							if (shown > 0) info.missingSample += " ";
-							info.missingSample += utf8Encode(need);
-							++shown;
-						}
-					}
-				}
-				info.coversAll = (info.missing == 0);
-				if (revOut) *revOut = std::move(rev);
+				fillEmbeddedCoverage(info, rev, cps);
+				if (revOut) *revOut = rev;
 			}
 		}
 	}
@@ -694,6 +752,15 @@ EmbeddedInfo inspectEmbeddedFont(fz_context *ctx, pdf_document *doc, pdf_obj *fo
 		failed = 1;
 	}
 	if (failed) info.usable = false;
+	if (cache) {
+		CachedEmbeddedInspect ce;
+		ce.isEmbedded = info.isEmbedded;
+		ce.identityH = info.identityH;
+		ce.usable = info.usable;
+		ce.baseFont = info.baseFont;
+		if (info.usable) ce.rev = rev;
+		cache->embedded.emplace(fontObj, std::move(ce));
+	}
 	return info;
 }
 
@@ -828,6 +895,17 @@ bool pickPageFontForArea(fz_context *ctx, pdf_document *doc, int page, const dou
 
 } // namespace
 
+PdfEditFontCache &PdfEditFontProvider::fontCache(pdf_document *doc)
+{
+	if (!m_fontCache) m_fontCache.reset(new PdfEditFontCache());
+	if (m_fontCache->doc != doc) {
+		m_fontCache->doc = doc;
+		m_fontCache->embedded.clear();
+		m_fontCache->systemLookup.clear();
+	}
+	return *m_fontCache;
+}
+
 PdfEditFontProvider::PdfEditFontProvider()
 {
 }
@@ -863,6 +941,7 @@ void PdfEditFontProvider::resetDocument(fz_context *ctx)
 	if (!ctx) {
 		m_cache.clear();
 		m_tokens.clear();
+		m_fontCache.reset();
 		return;
 	}
 	for (CachedFont &c : m_cache) {
@@ -873,6 +952,7 @@ void PdfEditFontProvider::resetDocument(fz_context *ctx)
 	}
 	m_cache.clear();
 	m_tokens.clear();
+	m_fontCache.reset();
 	m_ctx = nullptr;
 }
 
@@ -1080,7 +1160,21 @@ bool PdfEditFontProvider::resolveDocumentFont(fz_context *ctx, pdf_document *doc
 {
 	const std::vector<unsigned int> cps = decodeUtf8(utf8Text);
 	const int pageCount = pdf_count_pages(ctx, doc);
-	const std::vector<PageFontRec> fonts = pageFonts(ctx, doc, page);
+	PdfEditFontCache &fc = fontCache(doc);
+	// 本次解析内按页懒加载并复用字体列表，避免跨页扫描反复 load_page/枚举字体字典
+	std::vector<std::vector<PageFontRec>> pageFontLists(static_cast<size_t>(pageCount));
+	std::vector<char> pageFontLoaded(static_cast<size_t>(pageCount), 0);
+	auto fontsOf = [&](int p) -> const std::vector<PageFontRec> & {
+		static const std::vector<PageFontRec> empty;
+		if (p < 0 || p >= pageCount) return empty;
+		const size_t idx = static_cast<size_t>(p);
+		if (!pageFontLoaded[idx]) {
+			pageFontLists[idx] = pageFonts(ctx, doc, p);
+			pageFontLoaded[idx] = 1;
+		}
+		return pageFontLists[idx];
+	};
+	const std::vector<PageFontRec> &fonts = fontsOf(page);
 
 	auto returnEmbedded = [&](const PageFontRec &rec, int sourcePage) -> bool {
 		out = PdfEditResolvedFont{};
@@ -1125,19 +1219,19 @@ bool PdfEditFontProvider::resolveDocumentFont(fz_context *ctx, pdf_document *doc
 	if (hasPageFont) {
 		const std::string recKey = normKey(rec.cleanName);
 		const std::string recBaseKey = normKey(rec.baseFont);
-		const EmbeddedInfo info = inspectEmbeddedFont(ctx, doc, rec.fontObj, cps);
+		const EmbeddedInfo info = inspectEmbeddedFont(ctx, doc, rec.fontObj, cps, &fc);
 		if (info.usable) {
 			if (info.coversAll) return returnEmbedded(rec, page);
 			// 目标页字体是嵌入子集且缺字：先查其它页是否有同名字体可完整覆盖，
 			// 找不到再按“部分可用”整段切内置兜底
 			for (int p = 0; p < pageCount; ++p) {
 				if (p == page) continue;
-				for (const PageFontRec &cand : pageFonts(ctx, doc, p)) {
+				for (const PageFontRec &cand : fontsOf(p)) {
 					if (normKey(cand.cleanName) != recKey &&
 						normKey(cand.baseFont) != recBaseKey) {
 						continue;
 					}
-					const EmbeddedInfo ci = inspectEmbeddedFont(ctx, doc, cand.fontObj, cps);
+					const EmbeddedInfo ci = inspectEmbeddedFont(ctx, doc, cand.fontObj, cps, &fc);
 					if (ci.usable && ci.coversAll) return returnEmbedded(cand, p);
 				}
 			}
@@ -1150,12 +1244,12 @@ bool PdfEditFontProvider::resolveDocumentFont(fz_context *ctx, pdf_document *doc
 		std::string partialBase;
 		for (int p = 0; p < pageCount; ++p) {
 			if (p == page) continue;
-			for (const PageFontRec &cand : pageFonts(ctx, doc, p)) {
+			for (const PageFontRec &cand : fontsOf(p)) {
 				if (normKey(cand.cleanName) != recKey &&
 					normKey(cand.baseFont) != recBaseKey) {
 					continue;
 				}
-				const EmbeddedInfo ci = inspectEmbeddedFont(ctx, doc, cand.fontObj, cps);
+				const EmbeddedInfo ci = inspectEmbeddedFont(ctx, doc, cand.fontObj, cps, &fc);
 				if (!ci.usable) continue;
 				if (ci.coversAll) return returnEmbedded(cand, p);
 				if (!hasPartial) {
@@ -1186,8 +1280,8 @@ bool PdfEditFontProvider::resolveDocumentFont(fz_context *ctx, pdf_document *doc
 								  scanKey == "zapfdingbats");
 		if (hasNonLatin1 || !base14Latin) {
 			for (int p = 0; p < pageCount; ++p) {
-				for (const PageFontRec &cand : pageFonts(ctx, doc, p)) {
-					const EmbeddedInfo ci = inspectEmbeddedFont(ctx, doc, cand.fontObj, cps);
+				for (const PageFontRec &cand : fontsOf(p)) {
+					const EmbeddedInfo ci = inspectEmbeddedFont(ctx, doc, cand.fontObj, cps, &fc);
 					if (ci.usable && ci.coversAll) return returnEmbedded(cand, p);
 				}
 			}
@@ -1196,7 +1290,7 @@ bool PdfEditFontProvider::resolveDocumentFont(fz_context *ctx, pdf_document *doc
 		// 文档其它页没有同名字体 → 按原字体名查系统同名，再近似兜底
 		const std::string base = info.baseFont.empty() ? rec.baseFont : info.baseFont;
 		std::string sysPath;
-		if (!base.empty() && findSystemFontFile(base, sysPath)) {
+		if (!base.empty() && lookupSystemFontCached(base, sysPath, fc)) {
 			const std::string alias = aliasForFile(sysPath);
 			std::string sysErr;
 			if (makeFileFont(ctx, doc, sysPath, alias, PdfEditFontSystem, "@document",
@@ -1224,8 +1318,8 @@ bool PdfEditFontProvider::resolveDocumentFont(fz_context *ctx, pdf_document *doc
 	std::string partialBase;
 	int bestMissing = 0x7FFFFFFF;
 	for (int p = 0; p < pageCount; ++p) {
-		for (const PageFontRec &cand : pageFonts(ctx, doc, p)) {
-			const EmbeddedInfo ci = inspectEmbeddedFont(ctx, doc, cand.fontObj, cps);
+		for (const PageFontRec &cand : fontsOf(p)) {
+			const EmbeddedInfo ci = inspectEmbeddedFont(ctx, doc, cand.fontObj, cps, &fc);
 			if (!ci.usable) continue;
 			if (ci.coversAll) return returnEmbedded(cand, p);
 			if (!hasPartial || ci.missing < bestMissing) {
@@ -1255,19 +1349,38 @@ bool PdfEditFontProvider::resolveNamedFont(fz_context *ctx, pdf_document *doc, i
 {
 	const std::vector<unsigned int> cps = decodeUtf8(utf8Text);
 	const std::string wantKey = normKey(cleanFontName(name));
+	PdfEditFontCache &fc = fontCache(doc);
+	const int pageCount = pdf_count_pages(ctx, doc);
+	// 本次解析内按页懒加载字体列表
+	std::vector<std::vector<PageFontRec>> pageFontLists(static_cast<size_t>(pageCount));
+	std::vector<char> pageFontLoaded(static_cast<size_t>(pageCount), 0);
+	auto fontsOf = [&](int p) -> const std::vector<PageFontRec> & {
+		static const std::vector<PageFontRec> empty;
+		if (p < 0 || p >= pageCount) return empty;
+		const size_t idx = static_cast<size_t>(p);
+		if (!pageFontLoaded[idx]) {
+			pageFontLists[idx] = pageFonts(ctx, doc, p);
+			pageFontLoaded[idx] = 1;
+		}
+		return pageFontLists[idx];
+	};
+
 	PageFontRec matched;
-	bool hasMatched = false;
+	bool hasMatched = false;             // 任意同名记录（用于系统字体候选/衬线分类）
+	PageFontRec partialMatched;
+	EmbeddedInfo partialInfo;
+	bool hasPartial = false;             // 同名嵌入子集（可用但不完整）
 	PageFontRec embeddedMatched;
-	bool hasEmbedded = false;
+	bool hasEmbedded = false;            // 同名嵌入字体且字符完全覆盖
 	int embeddedPage = -1;
 
-	const int pageCount = pdf_count_pages(ctx, doc);
+	// 优先查当前页，再扫其它页；优先级：嵌入完整 > 嵌入 PARTIAL（缺字最少） > 未嵌入同名
 	for (int pass = 0; pass < 2 && !hasEmbedded; ++pass) {
 		const int p0 = (pass == 0) ? page : 0;
 		const int p1 = (pass == 0) ? page : pageCount - 1;
 		for (int p = p0; p <= p1 && !hasEmbedded; ++p) {
 			if (pass == 1 && p == page) continue;
-			const std::vector<PageFontRec> fonts = pageFonts(ctx, doc, p);
+			const std::vector<PageFontRec> &fonts = fontsOf(p);
 			for (const PageFontRec &rec : fonts) {
 				const std::string recKey = normKey(rec.cleanName);
 				if (recKey.empty()) continue;
@@ -1275,21 +1388,22 @@ bool PdfEditFontProvider::resolveNamedFont(fz_context *ctx, pdf_document *doc, i
 								   (wantKey.size() >= 3 && recKey.find(wantKey) != std::string::npos) ||
 								   (recKey.size() >= 3 && wantKey.find(recKey) != std::string::npos);
 				if (!match) continue;
-				const EmbeddedInfo info = inspectEmbeddedFont(ctx, doc, rec.fontObj, cps);
-				if (info.usable) {
-					if (info.coversAll) {
-						embeddedMatched = rec;
-						embeddedPage = p;
-						hasEmbedded = true;
-						break;
-					}
-					if (!hasMatched) {
-						matched = rec;
-						hasMatched = true;
-					}
-				} else if (!hasMatched) {
+				if (!hasMatched) {
 					matched = rec;
 					hasMatched = true;
+				}
+				const EmbeddedInfo info = inspectEmbeddedFont(ctx, doc, rec.fontObj, cps, &fc);
+				if (!info.usable) continue;
+				if (info.coversAll) {
+					embeddedMatched = rec;
+					embeddedPage = p;
+					hasEmbedded = true;
+					break;
+				}
+				if (!hasPartial || info.missing < partialInfo.missing) {
+					partialMatched = rec;
+					partialInfo = info;
+					hasPartial = true;
 				}
 			}
 		}
@@ -1308,22 +1422,22 @@ bool PdfEditFontProvider::resolveNamedFont(fz_context *ctx, pdf_document *doc, i
 		return true;
 	}
 
-	if (hasMatched) {
-		const EmbeddedInfo info = inspectEmbeddedFont(ctx, doc, matched.fontObj, cps);
-		if (info.usable && !info.coversAll) {
-			const bool serif = isSerifRequest(matched.baseFont);
-			const std::string fbPath = builtinFontPath(serif);
-			if (fbPath.empty()) {
-				err = "内置中文字体缺失（SCPDFSerifSC/SansSC-Regular.ttf）";
-				return false;
-			}
-			std::string msg = "部分可用：原嵌入字体「" + matched.baseFont + "」子集缺少 " +
-							  std::to_string(info.missing) + " 个字符";
-			if (!info.missingSample.empty()) msg += "（" + info.missingSample + "）";
-			msg += "，新增文字已整段切换内置近似字体";
-			return makeFileFont(ctx, doc, fbPath, serif ? "SCPDFSerifSC" : "SCPDFSansSC",
-								PdfEditFontPartial, "@name:" + name, utf8Text, msg, true, out, err);
+	if (hasPartial) {
+		const bool serif = isSerifRequest(partialMatched.baseFont);
+		const std::string fbPath = builtinFontPath(serif);
+		if (fbPath.empty()) {
+			err = "内置中文字体缺失（SCPDFSerifSC/SansSC-Regular.ttf）";
+			return false;
 		}
+		std::string msg = "部分可用：原嵌入字体「" + partialMatched.baseFont + "」子集缺少 " +
+						  std::to_string(partialInfo.missing) + " 个字符";
+		if (!partialInfo.missingSample.empty()) msg += "（" + partialInfo.missingSample + "）";
+		msg += "，新增文字已整段切换内置近似字体";
+		const bool ok = makeFileFont(ctx, doc, fbPath, serif ? "SCPDFSerifSC" : "SCPDFSansSC",
+									 PdfEditFontPartial, "@name:" + name, utf8Text, msg, true, out, err);
+		// PARTIAL 的 missingGlyphCount 必须是原嵌入子集缺字数，不能沿用兜底字体的覆盖统计
+		if (ok) out.missingGlyphCount = partialInfo.missing;
+		return ok;
 	}
 
 	// 文档内没有可复用嵌入字体 → 系统同名 → 近似兜底
@@ -1335,7 +1449,7 @@ bool PdfEditFontProvider::resolveNamedFont(fz_context *ctx, pdf_document *doc, i
 	}
 	for (const std::string &cand : candidates) {
 		std::string sysPath;
-		if (!cand.empty() && findSystemFontFile(cand, sysPath)) {
+		if (!cand.empty() && lookupSystemFontCached(cand, sysPath, fc)) {
 			const std::string alias = aliasForFile(sysPath);
 			std::string sysErr;
 			if (makeFileFont(ctx, doc, sysPath, alias, PdfEditFontSystem, "@name:" + name,
@@ -1375,7 +1489,7 @@ bool PdfEditFontProvider::resolve(fz_context *ctx, pdf_document *doc, int page,
 		const std::string idPart = baseRequest.substr(10);
 		char *endp = nullptr;
 		const long id = std::strtol(idPart.c_str(), &endp, 10);
-		if (endp == idPart.c_str() || id < 1 || static_cast<size_t>(id) > m_tokens.size()) {
+		if (endp == idPart.c_str() || *endp != '\0' || id < 1 || static_cast<size_t>(id) > m_tokens.size()) {
 			err = "字体解析令牌无效或已失效: " + baseRequest;
 			return false;
 		}
@@ -1416,7 +1530,7 @@ bool PdfEditFontProvider::resolveForDraw(fz_context *ctx, pdf_document *doc, int
 		const std::string idPart = baseRequest.substr(10);
 		char *endp = nullptr;
 		const long id = std::strtol(idPart.c_str(), &endp, 10);
-		if (endp == idPart.c_str() || id < 1 || static_cast<size_t>(id) > m_tokens.size()) {
+		if (endp == idPart.c_str() || *endp != '\0' || id < 1 || static_cast<size_t>(id) > m_tokens.size()) {
 			err = "字体解析令牌无效或已失效: " + baseRequest;
 			return false;
 		}

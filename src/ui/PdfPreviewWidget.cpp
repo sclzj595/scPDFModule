@@ -16,6 +16,8 @@
 #include <QVBoxLayout>
 #include <QtMath>
 
+#include <algorithm>
+#include <cmath>
 #include <utility>
 
 // ============================================================================
@@ -238,24 +240,14 @@ bool PdfPreviewWidget::eventFilter(QObject *watched, QEvent *event)
 
 bool PdfPreviewWidget::loadPdf(const QString &pdfPath, QString &errorMsg)
 {
-	// 新文档加载时解除旧的编辑会话渲染器；reloadFromMemory 保留（编辑会话绑定期间重载）
-	m_editPageRenderer = nullptr;
 	scpdf::PdfOpenOptions opt;
 	opt.engine = m_engine;   // Auto 时由 PdfEngineFactory 读取 scChatPdf.ini 并自动回退
 
 	scpdf::PdfError err;
 	auto doc = scpdf::PdfEngineFactory::open(pdfPath, opt, err);
 	if (!doc) {
-		m_pdfDoc.reset();
-		m_pageSizesPt.clear();
-		m_pageRects.clear();
-		m_engineName.clear();
-		m_currentPage = 0;
-		m_scale = 1.0;
-		invalidateImageCache();
-		if (m_canvas) m_canvas->cancelDrag();
+		// 打开失败保留当前文档与编辑绑定，不破坏用户正在看的页面
 		errorMsg = err.message.isEmpty() ? QStringLiteral("load pdf failed") : err.message;
-		relayout();
 		return false;
 	}
 	return loadDocumentInternal(std::move(doc), false, errorMsg);
@@ -263,22 +255,12 @@ bool PdfPreviewWidget::loadPdf(const QString &pdfPath, QString &errorMsg)
 
 bool PdfPreviewWidget::loadFromMemory(const QByteArray &data, QString &errorMsg)
 {
-	m_editPageRenderer = nullptr;
 	scpdf::PdfOpenOptions opt;
 	opt.engine = m_engine;
 	scpdf::PdfError err;
 	auto doc = scpdf::PdfEngineFactory::openFromMemory(data, opt, err);
 	if (!doc) {
-		m_pdfDoc.reset();
-		m_pageSizesPt.clear();
-		m_pageRects.clear();
-		m_engineName.clear();
-		m_currentPage = 0;
-		m_scale = 1.0;
-		invalidateImageCache();
-		if (m_canvas) m_canvas->cancelDrag();
 		errorMsg = err.message.isEmpty() ? QStringLiteral("load pdf from memory failed") : err.message;
-		relayout();
 		return false;
 	}
 	return loadDocumentInternal(std::move(doc), false, errorMsg);
@@ -361,6 +343,8 @@ bool PdfPreviewWidget::loadDocumentInternal(std::unique_ptr<scpdf::IPdfDocument>
 		applyScrollInternal(0, 0);
 		m_canvas->update();
 	}
+	// 非“重载同一编辑文档”的整篇换文档：旧编辑会话绑定已失效，先解绑并清理 overlay/渲染器
+	if (!preserveView) detachEditForNewDocument();
 	refreshEditOverlay();
 	errorMsg.clear();
 	return true;
@@ -384,6 +368,16 @@ void PdfPreviewWidget::removeEditOverlay()
 		delete m_editOverlay;
 		m_editOverlay = nullptr;
 	}
+}
+
+void PdfPreviewWidget::detachEditForNewDocument()
+{
+	// 先取走 hook 再调用，避免 cleanup 重入 setEditDetachHook/removeEditOverlay
+	std::function<void()> hook = std::move(m_editDetachHook);
+	m_editDetachHook = nullptr;
+	if (hook) hook();
+	m_editPageRenderer = nullptr;
+	removeEditOverlay();
 }
 
 void PdfPreviewWidget::refreshEditOverlay()
@@ -902,12 +896,31 @@ QImage PdfPreviewWidget::pageImage(int page)
 
 	const QSizeF pt = m_pageSizesPt.at(page);
 	const double dpr = devicePixelRatioF() > 0.0 ? devicePixelRatioF() : 1.0;
-	const QSize target(qMax(1, qRound(pt.width() * m_scale * dpr)),
-					   qMax(1, qRound(pt.height() * m_scale * dpr)));
+	const double logicalW = qMax(1e-6, pt.width() * m_scale);
+	const double logicalH = qMax(1e-6, pt.height() * m_scale);
+	const QSize requested(qMax(1, qRound(logicalW * dpr)),
+						  qMax(1, qRound(logicalH * dpr)));
+
+	// 与 PdfEdit_RenderPage 同口径限幅：单边 8192px、总像素 64M；超出时等比缩小，DPR 按实际像素反算
+	constexpr int kMaxTargetSide = 8192;
+	constexpr long long kMaxTargetPixels = 64LL * 1024 * 1024;
+	QSize target = requested;
+	if (target.width() > kMaxTargetSide || target.height() > kMaxTargetSide ||
+		static_cast<long long>(target.width()) * static_cast<long long>(target.height()) > kMaxTargetPixels) {
+		double f = 1.0;
+		if (target.width() > kMaxTargetSide) f = std::min(f, static_cast<double>(kMaxTargetSide) / target.width());
+		if (target.height() > kMaxTargetSide) f = std::min(f, static_cast<double>(kMaxTargetSide) / target.height());
+		const double pixels = static_cast<double>(target.width()) * static_cast<double>(target.height());
+		if (pixels > static_cast<double>(kMaxTargetPixels)) {
+			f = std::min(f, std::sqrt(static_cast<double>(kMaxTargetPixels) / pixels));
+		}
+		target = QSize(qMax(1, static_cast<int>(std::floor(target.width() * f))),
+					   qMax(1, static_cast<int>(std::floor(target.height() * f))));
+	}
 
 	auto it = m_imgCache.find(page);
 	if (it != m_imgCache.end()) {
-		if (it.value().image.size() == target) {
+		if (it.value().target == target && it.value().image.size() == target) {
 			touchLru(page);
 			return it.value().image;
 		}
@@ -920,12 +933,15 @@ QImage PdfPreviewWidget::pageImage(int page)
 	if (m_editPageRenderer) {
 		QString renderErr;
 		img = m_editPageRenderer(page, target.width(), target.height(), renderErr);
-		if (!img.isNull() && img.size() != target) {
+		if (img.isNull()) {
+			// 编辑态渲染失败时直接返回空图：不回退旧预览文档、不写缓存
+			return QImage();
+		}
+		if (img.size() != target) {
 			img = img.scaled(target, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 		}
-	}
-	if (img.isNull()) {
-		// 未绑定编辑会话渲染器或该页局部渲染失败时回退预览引擎自身文档
+		if (img.isNull()) return QImage();
+	} else {
 		scpdf::PdfRenderSpec spec;
 		spec.page = page;
 		spec.targetSize = target;
@@ -936,12 +952,21 @@ QImage PdfPreviewWidget::pageImage(int page)
 		scpdf::PdfError err;
 		if (!m_pdfDoc->render(spec, result, err) || result.image.isNull()) return QImage();
 		img = result.image;
+		if (img.size() != target) {
+			img = img.scaled(target, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+			if (img.isNull()) return QImage();
+		}
 	}
-	img.setDevicePixelRatio(dpr);
+	// 未限幅时保持原始 DPR；高倍缩放/限幅后按实际像素宽度反算 DPR，保证逻辑尺寸仍等于 pt * m_scale
+	const qreal effDpr = (target == requested)
+							 ? dpr
+							 : static_cast<qreal>(std::max(0.01, std::min(16.0, img.width() / logicalW)));
+	img.setDevicePixelRatio(effDpr);
 
 	CachedImage entry;
 	entry.image = img;
 	entry.bytes = static_cast<qint64>(img.bytesPerLine()) * img.height();
+	entry.target = target;
 	m_imgCache.insert(page, entry);
 	touchLru(page);
 	m_lruBytes += entry.bytes;
