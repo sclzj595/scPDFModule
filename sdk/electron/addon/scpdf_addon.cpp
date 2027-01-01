@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -130,6 +131,15 @@ bool GetDouble(napi_env env, napi_value v, double &out)
 	if (napi_get_value_double(env, v, &x) != napi_ok) return false;
 	out = x;
 	return true;
+}
+
+bool GetOptDouble(napi_env env, napi_value v, double def, double &out)
+{
+	if (IsNullish(env, v)) {
+		out = def;
+		return true;
+	}
+	return GetDouble(env, v, out);
 }
 
 bool GetOptBoolInt(napi_env env, napi_value v, int def, int &out)
@@ -317,6 +327,317 @@ bool ParseRect(napi_env env, napi_value v, PdfEditRect &r)
 	r.y = vals[1];
 	r.w = vals[2];
 	r.h = vals[3];
+	return true;
+}
+
+napi_value Undefined(napi_env env)
+{
+	napi_value u = nullptr;
+	napi_get_undefined(env, &u);
+	return u;
+}
+
+int ClampByte(int v)
+{
+	return v < 0 ? 0 : (v > 255 ? 255 : v);
+}
+
+// 读取对象上的可选数值属性：缺省/null/undefined 均视为未提供（out 保持不变）
+bool ReadNumProp(napi_env env, napi_value obj, const char *name, double &out)
+{
+	if (!HasProp(env, obj, name)) return true;
+	napi_value v = nullptr;
+	if (!GetProp(env, obj, name, v)) return false;
+	if (IsNullish(env, v)) return true;
+	return GetDouble(env, v, out);
+}
+
+bool ReadIntProp(napi_env env, napi_value obj, const char *name, int &out)
+{
+	if (!HasProp(env, obj, name)) return true;
+	napi_value v = nullptr;
+	if (!GetProp(env, obj, name, v)) return false;
+	if (IsNullish(env, v)) return true;
+	return GetInt(env, v, out);
+}
+
+bool ReadBoolProp(napi_env env, napi_value obj, const char *name, int &out)
+{
+	if (!HasProp(env, obj, name)) return true;
+	napi_value v = nullptr;
+	if (!GetProp(env, obj, name, v)) return false;
+	if (IsNullish(env, v)) return true;
+	return GetOptBoolInt(env, v, out, out);
+}
+
+// 颜色：0xRRGGBB 整数，或 {r,g,b,a?}（a 缺省 255；a==0 表示“未指定”，由 C API 用默认色）
+bool ParseColor(napi_env env, napi_value v, PdfEditColor &out)
+{
+	napi_valuetype t = napi_undefined;
+	if (napi_typeof(env, v, &t) != napi_ok) return false;
+	if (t == napi_number) {
+		int x = 0;
+		if (!GetInt(env, v, x)) return false;
+		out.r = static_cast<unsigned char>((x >> 16) & 0xff);
+		out.g = static_cast<unsigned char>((x >> 8) & 0xff);
+		out.b = static_cast<unsigned char>(x & 0xff);
+		out.a = 255;
+		return true;
+	}
+	if (t != napi_object) return false;
+	int r = 0, g = 0, b = 0, a = 255;
+	const char *names[3] = { "r", "g", "b" };
+	int *outs[3] = { &r, &g, &b };
+	for (int i = 0; i < 3; ++i) {
+		if (!ReadIntProp(env, v, names[i], *outs[i])) return false;
+	}
+	if (!ReadIntProp(env, v, "a", a)) return false;
+	out.r = static_cast<unsigned char>(ClampByte(r));
+	out.g = static_cast<unsigned char>(ClampByte(g));
+	out.b = static_cast<unsigned char>(ClampByte(b));
+	out.a = static_cast<unsigned char>(ClampByte(a));
+	return true;
+}
+
+bool ParsePoint(napi_env env, napi_value v, PdfEditPoint &p)
+{
+	napi_valuetype t = napi_undefined;
+	if (napi_typeof(env, v, &t) != napi_ok || t != napi_object) return false;
+	double x = 0.0, y = 0.0;
+	napi_value px = nullptr, py = nullptr;
+	if (!HasProp(env, v, "x") || !GetProp(env, v, "x", px) || !GetDouble(env, px, x)) return false;
+	if (!HasProp(env, v, "y") || !GetProp(env, v, "y", py) || !GetDouble(env, py, y)) return false;
+	p.x = x;
+	p.y = y;
+	return true;
+}
+
+// 四边形：{ul:{x,y}, ur, ll, lr}，与 findText 返回的 quads 元素同构（可直接回传 AddTextMarkup）
+bool ParseQuad(napi_env env, napi_value v, PdfEditQuad &q)
+{
+	napi_valuetype t = napi_undefined;
+	if (napi_typeof(env, v, &t) != napi_ok || t != napi_object) return false;
+	const char *names[4] = { "ul", "ur", "ll", "lr" };
+	PdfEditPoint *pts[4] = { &q.ul, &q.ur, &q.ll, &q.lr };
+	for (int i = 0; i < 4; ++i) {
+		napi_value pv = nullptr;
+		if (!HasProp(env, v, names[i]) || !GetProp(env, v, names[i], pv)) return false;
+		if (!ParsePoint(env, pv, *pts[i])) return false;
+	}
+	return true;
+}
+
+napi_value MakeQuadObj(napi_env env, const PdfEditQuad &q)
+{
+	napi_value obj = MakeObj(env);
+	const PdfEditPoint pts[4] = { q.ul, q.ur, q.ll, q.lr };
+	const char *names[4] = { "ul", "ur", "ll", "lr" };
+	for (int k = 0; k < 4; ++k) {
+		napi_value po = MakeObj(env);
+		SetDouble(env, po, "x", pts[k].x);
+		SetDouble(env, po, "y", pts[k].y);
+		napi_set_named_property(env, obj, names[k], po);
+	}
+	return obj;
+}
+
+napi_value MakeQuadsArray(napi_env env, const PdfEditQuad *quads, int count)
+{
+	napi_value arr = nullptr;
+	napi_create_array_with_length(env, static_cast<size_t>(count), &arr);
+	for (int i = 0; i < count; ++i) {
+		napi_set_element(env, arr, static_cast<uint32_t>(i), MakeQuadObj(env, quads[i]));
+	}
+	return arr;
+}
+
+// hits[].page = C 返回页码 + pageDelta（View API 1-based→0-based 传 -1；Edit API 本身 0-based 传 0）
+napi_value MakeHitsArray(napi_env env, const PdfEditTextHit *hits, int count, int pageDelta)
+{
+	napi_value arr = nullptr;
+	napi_create_array_with_length(env, static_cast<size_t>(count), &arr);
+	for (int i = 0; i < count; ++i) {
+		napi_value hitObj = MakeObj(env);
+		SetInt(env, hitObj, "page", hits[i].page + pageDelta);
+		napi_value quads = nullptr;
+		napi_create_array_with_length(env, static_cast<size_t>(hits[i].quadCount), &quads);
+		for (int q = 0; q < hits[i].quadCount; ++q) {
+			napi_set_element(env, quads, static_cast<uint32_t>(q), MakeQuadObj(env, hits[i].quads[q]));
+		}
+		napi_set_named_property(env, hitObj, "quads", quads);
+		napi_set_element(env, arr, static_cast<uint32_t>(i), hitObj);
+	}
+	return arr;
+}
+
+bool ParsePointArray(napi_env env, napi_value v, std::vector<PdfEditPoint> &out)
+{
+	out.clear();
+	if (IsNullish(env, v)) return false;
+	bool isArr = false;
+	if (napi_is_array(env, v, &isArr) != napi_ok || !isArr) return false;
+	uint32_t len = 0;
+	if (napi_get_array_length(env, v, &len) != napi_ok) return false;
+	out.reserve(len);
+	for (uint32_t i = 0; i < len; ++i) {
+		napi_value el = nullptr;
+		if (napi_get_element(env, v, i, &el) != napi_ok) return false;
+		PdfEditPoint p{};
+		if (!ParsePoint(env, el, p)) return false;
+		out.push_back(p);
+	}
+	return true;
+}
+
+bool ParseQuadArray(napi_env env, napi_value v, std::vector<PdfEditQuad> &out)
+{
+	out.clear();
+	if (IsNullish(env, v)) return false;
+	bool isArr = false;
+	if (napi_is_array(env, v, &isArr) != napi_ok || !isArr) return false;
+	uint32_t len = 0;
+	if (napi_get_array_length(env, v, &len) != napi_ok) return false;
+	out.reserve(len);
+	for (uint32_t i = 0; i < len; ++i) {
+		napi_value el = nullptr;
+		if (napi_get_element(env, v, i, &el) != napi_ok) return false;
+		PdfEditQuad q{};
+		if (!ParseQuad(env, el, q)) return false;
+		out.push_back(q);
+	}
+	return true;
+}
+
+// null/undefined 表示整页（空数组），合法
+bool ParseRectArray(napi_env env, napi_value v, std::vector<PdfEditRect> &out)
+{
+	out.clear();
+	if (IsNullish(env, v)) return true;
+	bool isArr = false;
+	if (napi_is_array(env, v, &isArr) != napi_ok || !isArr) return false;
+	uint32_t len = 0;
+	if (napi_get_array_length(env, v, &len) != napi_ok) return false;
+	out.reserve(len);
+	for (uint32_t i = 0; i < len; ++i) {
+		napi_value el = nullptr;
+		if (napi_get_element(env, v, i, &el) != napi_ok) return false;
+		PdfEditRect r{};
+		if (!ParseRect(env, el, r)) return false;
+		out.push_back(r);
+	}
+	return true;
+}
+
+// 标注样式（PdfEditAnnotStyle）：未提供的字段保持 0 → C API 按标注类型取预设默认；
+// v 为空时 hasStyle=false（C API 传 NULL）。fontPath 字符串由 fontPath 持有，调用期间有效。
+bool ParseAnnotStyle(napi_env env, napi_value v, PdfEditAnnotStyle &st, std::string &fontPath, bool &hasStyle)
+{
+	st = PdfEditAnnotStyle{};
+	st.h.structSize = static_cast<int>(sizeof(PdfEditAnnotStyle));
+	st.h.version = PDF_EDIT_API_VERSION;
+	st.fontPath = nullptr;
+	fontPath.clear();
+	hasStyle = false;
+	if (IsNullish(env, v)) return true;
+	napi_valuetype t = napi_undefined;
+	if (napi_typeof(env, v, &t) != napi_ok || t != napi_object) return false;
+	hasStyle = true;
+
+	napi_value pv = nullptr;
+	if (HasProp(env, v, "color")) {
+		if (!GetProp(env, v, "color", pv) || !ParseColor(env, pv, st.color)) return false;
+	}
+	if (HasProp(env, v, "interiorColor")) {
+		if (!GetProp(env, v, "interiorColor", pv) || !ParseColor(env, pv, st.interiorColor)) return false;
+	}
+	if (!ReadNumProp(env, v, "strokeWidthPt", st.strokeWidthPt)) return false;
+	if (!ReadNumProp(env, v, "opacity", st.opacity)) return false;
+	if (!ReadBoolProp(env, v, "dash", st.dash)) return false;
+	if (!ReadNumProp(env, v, "fontSizePt", st.fontSizePt)) return false;
+	if (!ReadIntProp(env, v, "alignment", st.alignment)) return false;
+	if (!ReadNumProp(env, v, "rotationDeg", st.rotationDeg)) return false;
+	if (!GetOptPropString(env, v, "fontPath", fontPath)) return false;
+	if (!fontPath.empty()) st.fontPath = fontPath.c_str();
+	if (!ReadBoolProp(env, v, "bold", st.bold)) return false;
+	return true;
+}
+
+// 文本框样式（PdfEditTextStyle）：与 C 侧 normalizeTextStyle 的默认值保持一致，
+// 否则部分对象会让 lineHeight/opacity/autoWrap/backgroundRgb 掉进 0（黑底、不换行）。
+bool ParseTextStyle(napi_env env, napi_value v, PdfEditTextStyle &st, std::string &fontPath, bool &hasStyle)
+{
+	st = PdfEditTextStyle{};
+	st.h.structSize = static_cast<int>(sizeof(PdfEditTextStyle));
+	st.h.version = PDF_EDIT_API_VERSION;
+	st.fontPath = nullptr;
+	st.fontSizePt = 12.0;
+	st.color = PdfEditColor{ 0, 0, 0, 0 };
+	st.bold = 0;
+	st.alignment = 0;
+	st.lineHeight = 1.2;
+	st.opacity = 1.0;
+	st.autoWrap = 1;
+	st.backgroundRgb = -1;
+	fontPath.clear();
+	hasStyle = false;
+	if (IsNullish(env, v)) return true;
+	napi_valuetype t = napi_undefined;
+	if (napi_typeof(env, v, &t) != napi_ok || t != napi_object) return false;
+	hasStyle = true;
+
+	if (!GetOptPropString(env, v, "fontPath", fontPath)) return false;
+	if (!fontPath.empty()) st.fontPath = fontPath.c_str();
+	if (!ReadNumProp(env, v, "fontSizePt", st.fontSizePt)) return false;
+	napi_value pv = nullptr;
+	if (HasProp(env, v, "color")) {
+		if (!GetProp(env, v, "color", pv) || !ParseColor(env, pv, st.color)) return false;
+	}
+	if (!ReadBoolProp(env, v, "bold", st.bold)) return false;
+	if (!ReadIntProp(env, v, "alignment", st.alignment)) return false;
+	if (!ReadNumProp(env, v, "lineHeight", st.lineHeight)) return false;
+	if (!ReadNumProp(env, v, "opacity", st.opacity)) return false;
+	if (!ReadBoolProp(env, v, "autoWrap", st.autoWrap)) return false;
+	if (!ReadIntProp(env, v, "backgroundRgb", st.backgroundRgb)) return false;
+	return true;
+}
+
+// 水印样式（PdfEditWatermarkStyle）：必填；0==未指定语义的字段由 C API 补默认（36 / 0.3 / 0.35），
+// rotationDeg 的 0 是合法角度，未提供时填 NaN 以触发 C 侧默认 -45。
+bool ParseWatermarkStyle(napi_env env, napi_value v, PdfEditWatermarkStyle &st,
+						 std::string &text, std::string &imgPath)
+{
+	text.clear();
+	imgPath.clear();
+	st = PdfEditWatermarkStyle{};
+	st.h.structSize = static_cast<int>(sizeof(PdfEditWatermarkStyle));
+	st.h.version = PDF_EDIT_API_VERSION;
+	st.text = nullptr;
+	st.imgPath = nullptr;
+	st.fontSizePt = 0.0;
+	st.color = PdfEditColor{ 0, 0, 0, 0 };
+	st.opacity = 0.0;
+	st.rotationDeg = std::numeric_limits<double>::quiet_NaN();
+	st.tile = 0;
+	st.scale = 0.0;
+	st.behindContent = 0;
+	if (IsNullish(env, v)) return false;
+	napi_valuetype t = napi_undefined;
+	if (napi_typeof(env, v, &t) != napi_ok || t != napi_object) return false;
+
+	if (!GetOptPropString(env, v, "text", text)) return false;
+	if (!GetOptPropString(env, v, "imgPath", imgPath)) return false;
+	napi_value pv = nullptr;
+	if (HasProp(env, v, "color")) {
+		if (!GetProp(env, v, "color", pv) || !ParseColor(env, pv, st.color)) return false;
+	}
+	if (!ReadNumProp(env, v, "fontSizePt", st.fontSizePt)) return false;
+	if (!ReadNumProp(env, v, "opacity", st.opacity)) return false;
+	if (!ReadNumProp(env, v, "rotationDeg", st.rotationDeg)) return false;
+	if (!ReadBoolProp(env, v, "tile", st.tile)) return false;
+	if (!ReadNumProp(env, v, "scale", st.scale)) return false;
+	if (!ReadBoolProp(env, v, "behindContent", st.behindContent)) return false;
+	if (!text.empty()) st.text = text.c_str();
+	if (!imgPath.empty()) st.imgPath = imgPath.c_str();
 	return true;
 }
 
@@ -621,29 +942,7 @@ napi_value ViewFindText(napi_env env, napi_callback_info info)
 		ThrowRcWithErr(env, rc, err);
 		return nullptr;
 	}
-	napi_value arr = nullptr;
-	napi_create_array_with_length(env, static_cast<size_t>(count), &arr);
-	for (int i = 0; i < count; ++i) {
-		napi_value hitObj = MakeObj(env);
-		SetInt(env, hitObj, "page", hits[i].page - 1);   // C 返回 1-based，这里转 0-based
-		napi_value quads = nullptr;
-		napi_create_array_with_length(env, static_cast<size_t>(hits[i].quadCount), &quads);
-		for (int q = 0; q < hits[i].quadCount; ++q) {
-			const PdfEditQuad &quad = hits[i].quads[q];
-			napi_value qo = MakeObj(env);
-			const PdfEditPoint pts[4] = { quad.ul, quad.ur, quad.ll, quad.lr };
-			const char *names[4] = { "ul", "ur", "ll", "lr" };
-			for (int k = 0; k < 4; ++k) {
-				napi_value po = MakeObj(env);
-				SetDouble(env, po, "x", pts[k].x);
-				SetDouble(env, po, "y", pts[k].y);
-				napi_set_named_property(env, qo, names[k], po);
-			}
-			napi_set_element(env, quads, static_cast<uint32_t>(q), qo);
-		}
-		napi_set_named_property(env, hitObj, "quads", quads);
-		napi_set_element(env, arr, static_cast<uint32_t>(i), hitObj);
-	}
+	napi_value arr = MakeHitsArray(env, hits, count, -1);   // C 返回 1-based，这里转 0-based
 	if (hits) PdfEdit_FreeHits(hits, count);
 	return arr;
 }
@@ -1249,6 +1548,450 @@ napi_value EditFlattenForm(napi_env env, napi_callback_info info)
 	return undef;
 }
 
+// ---------------------------------------------------------------------------
+// M4：查找 / 文本几何 / 标注
+// ---------------------------------------------------------------------------
+
+// editFindText(id, query, page = -1, caseSensitive = false)
+// page=-1 搜全部页，否则 0-based；返回 [{ page(0-based), quads }]，quads 可直接回传 editAddTextMarkup
+napi_value EditFindText(napi_env env, napi_callback_info info)
+{
+	size_t argc = 4;
+	napi_value argv[4] = { nullptr, nullptr, nullptr, nullptr };
+	NAPI_TRY(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+	PdfEditHandle h = static_cast<PdfEditHandle>(FindSession(env, Arg(env, argv, argc, 0), 2, PDF_EDIT_ERR_INVALID_ARG));
+	if (!h) return nullptr;
+	std::string query;
+	int page = -1, caseSensitive = 0;
+	if (!GetString(env, Arg(env, argv, argc, 1), query) ||
+		!GetOptInt(env, Arg(env, argv, argc, 2), -1, page) ||
+		!GetOptBoolInt(env, Arg(env, argv, argc, 3), 0, caseSensitive)) {
+		ThrowScError(env, PDF_EDIT_ERR_INVALID_ARG, "参数类型错误");
+		return nullptr;
+	}
+	PdfEditTextHit *hits = nullptr;
+	int count = 0;
+	char err[kErrBufLen] = { 0 };
+	const int rc = PdfEdit_FindText(h, query.c_str(), page, caseSensitive, &hits, &count, err, kErrBufLen);
+	if (rc != PDF_EDIT_OK) {
+		ThrowRcWithErr(env, rc, err);
+		return nullptr;
+	}
+	napi_value arr = MakeHitsArray(env, hits, count, 0);   // Edit API 页码本身 0-based
+	if (hits) PdfEdit_FreeHits(hits, count);
+	return arr;
+}
+
+// viewGetTextQuadsInRects(id, page, rects = null) / editGetTextQuadsInRects(id, page, rects = null)
+// page 统一 0-based；rects 为 [{x,y,w,h}]，null/空数组 = 整页；返回 Quad[]
+napi_value ViewGetTextQuadsInRects(napi_env env, napi_callback_info info)
+{
+	size_t argc = 3;
+	napi_value argv[3] = { nullptr, nullptr, nullptr };
+	NAPI_TRY(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+	PdfViewHandle h = static_cast<PdfViewHandle>(FindSession(env, Arg(env, argv, argc, 0), 1, PDF_EDIT_ERR_INVALID_ARG));
+	if (!h) return nullptr;
+	int page = 0;
+	std::vector<PdfEditRect> rects;
+	if (!GetInt(env, Arg(env, argv, argc, 1), page) ||
+		!ParseRectArray(env, Arg(env, argv, argc, 2), rects)) {
+		ThrowScError(env, PDF_EDIT_ERR_INVALID_ARG, "page/rects 参数错误");
+		return nullptr;
+	}
+	PdfEditQuad *quads = nullptr;
+	int count = 0;
+	char err[kErrBufLen] = { 0 };
+	const int rc = PdfView_GetTextQuadsInRects(h, page + 1,
+											   rects.empty() ? nullptr : rects.data(),
+											   static_cast<int>(rects.size()),
+											   &quads, &count, err, kErrBufLen);
+	if (rc != PDF_EDIT_OK) {
+		ThrowRcWithErr(env, rc, err);
+		return nullptr;
+	}
+	napi_value arr = MakeQuadsArray(env, quads, count);
+	if (quads) PdfEdit_FreeQuads(quads);
+	return arr;
+}
+
+napi_value EditGetTextQuadsInRects(napi_env env, napi_callback_info info)
+{
+	size_t argc = 3;
+	napi_value argv[3] = { nullptr, nullptr, nullptr };
+	NAPI_TRY(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+	PdfEditHandle h = static_cast<PdfEditHandle>(FindSession(env, Arg(env, argv, argc, 0), 2, PDF_EDIT_ERR_INVALID_ARG));
+	if (!h) return nullptr;
+	int page = 0;
+	std::vector<PdfEditRect> rects;
+	if (!GetInt(env, Arg(env, argv, argc, 1), page) ||
+		!ParseRectArray(env, Arg(env, argv, argc, 2), rects)) {
+		ThrowScError(env, PDF_EDIT_ERR_INVALID_ARG, "page/rects 参数错误");
+		return nullptr;
+	}
+	PdfEditQuad *quads = nullptr;
+	int count = 0;
+	char err[kErrBufLen] = { 0 };
+	const int rc = PdfEdit_GetTextQuadsInRects(h, page,
+											   rects.empty() ? nullptr : rects.data(),
+											   static_cast<int>(rects.size()),
+											   &quads, &count, err, kErrBufLen);
+	if (rc != PDF_EDIT_OK) {
+		ThrowRcWithErr(env, rc, err);
+		return nullptr;
+	}
+	napi_value arr = MakeQuadsArray(env, quads, count);
+	if (quads) PdfEdit_FreeQuads(quads);
+	return arr;
+}
+
+// editAddTextMarkup(id, page, quads, kind, style = null)
+// kind: 0 高亮 1 下划线 2 删除线 3 波浪线
+napi_value EditAddTextMarkup(napi_env env, napi_callback_info info)
+{
+	size_t argc = 5;
+	napi_value argv[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+	NAPI_TRY(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+	PdfEditHandle h = static_cast<PdfEditHandle>(FindSession(env, Arg(env, argv, argc, 0), 2, PDF_EDIT_ERR_INVALID_ARG));
+	if (!h) return nullptr;
+	int page = 0, kind = 0;
+	std::vector<PdfEditQuad> quads;
+	PdfEditAnnotStyle st;
+	std::string fontPath;
+	bool hasStyle = false;
+	if (!GetInt(env, Arg(env, argv, argc, 1), page) ||
+		!ParseQuadArray(env, Arg(env, argv, argc, 2), quads) ||
+		!GetInt(env, Arg(env, argv, argc, 3), kind) ||
+		!ParseAnnotStyle(env, Arg(env, argv, argc, 4), st, fontPath, hasStyle)) {
+		ThrowScError(env, PDF_EDIT_ERR_INVALID_ARG, "page/quads/kind/style 参数错误");
+		return nullptr;
+	}
+	const int rc = PdfEdit_AddTextMarkup(h, page, quads.empty() ? nullptr : quads.data(),
+										 static_cast<int>(quads.size()), kind,
+										 hasStyle ? &st : nullptr);
+	if (rc != PDF_EDIT_OK) { ThrowEditRc(env, h, rc); return nullptr; }
+	return Undefined(env);
+}
+
+// editAddTextAnnot(id, page, {x,y}, text, style = null)
+napi_value EditAddTextAnnot(napi_env env, napi_callback_info info)
+{
+	size_t argc = 5;
+	napi_value argv[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+	NAPI_TRY(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+	PdfEditHandle h = static_cast<PdfEditHandle>(FindSession(env, Arg(env, argv, argc, 0), 2, PDF_EDIT_ERR_INVALID_ARG));
+	if (!h) return nullptr;
+	int page = 0;
+	PdfEditPoint at{};
+	std::string text;
+	PdfEditAnnotStyle st;
+	std::string fontPath;
+	bool hasStyle = false;
+	if (!GetInt(env, Arg(env, argv, argc, 1), page) ||
+		!ParsePoint(env, Arg(env, argv, argc, 2), at) ||
+		!GetString(env, Arg(env, argv, argc, 3), text) ||
+		!ParseAnnotStyle(env, Arg(env, argv, argc, 4), st, fontPath, hasStyle)) {
+		ThrowScError(env, PDF_EDIT_ERR_INVALID_ARG, "page/at/text/style 参数错误");
+		return nullptr;
+	}
+	const int rc = PdfEdit_AddTextAnnot(h, page, at, text.c_str(), hasStyle ? &st : nullptr);
+	if (rc != PDF_EDIT_OK) { ThrowEditRc(env, h, rc); return nullptr; }
+	return Undefined(env);
+}
+
+// editAddFreeText(id, page, {x,y,w,h}, text, style = null)
+napi_value EditAddFreeText(napi_env env, napi_callback_info info)
+{
+	size_t argc = 5;
+	napi_value argv[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+	NAPI_TRY(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+	PdfEditHandle h = static_cast<PdfEditHandle>(FindSession(env, Arg(env, argv, argc, 0), 2, PDF_EDIT_ERR_INVALID_ARG));
+	if (!h) return nullptr;
+	int page = 0;
+	PdfEditRect rect{};
+	std::string text;
+	PdfEditAnnotStyle st;
+	std::string fontPath;
+	bool hasStyle = false;
+	if (!GetInt(env, Arg(env, argv, argc, 1), page) ||
+		!ParseRect(env, Arg(env, argv, argc, 2), rect) ||
+		!GetString(env, Arg(env, argv, argc, 3), text) ||
+		!ParseAnnotStyle(env, Arg(env, argv, argc, 4), st, fontPath, hasStyle)) {
+		ThrowScError(env, PDF_EDIT_ERR_INVALID_ARG, "page/rect/text/style 参数错误");
+		return nullptr;
+	}
+	const int rc = PdfEdit_AddFreeText(h, page, rect, text.c_str(), hasStyle ? &st : nullptr);
+	if (rc != PDF_EDIT_OK) { ThrowEditRc(env, h, rc); return nullptr; }
+	return Undefined(env);
+}
+
+// editAddInk(id, page, points, strokeStarts = null, style = null)
+// points: [{x,y}...]（扁平化）；strokeStarts: 每段起点下标，null/空 = 单笔画
+napi_value EditAddInk(napi_env env, napi_callback_info info)
+{
+	size_t argc = 5;
+	napi_value argv[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+	NAPI_TRY(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+	PdfEditHandle h = static_cast<PdfEditHandle>(FindSession(env, Arg(env, argv, argc, 0), 2, PDF_EDIT_ERR_INVALID_ARG));
+	if (!h) return nullptr;
+	int page = 0;
+	std::vector<PdfEditPoint> pts;
+	std::vector<int> starts;
+	PdfEditAnnotStyle st;
+	std::string fontPath;
+	bool hasStyle = false;
+	if (!GetInt(env, Arg(env, argv, argc, 1), page) ||
+		!ParsePointArray(env, Arg(env, argv, argc, 2), pts) ||
+		!GetIntArray(env, Arg(env, argv, argc, 3), starts, true) ||
+		!ParseAnnotStyle(env, Arg(env, argv, argc, 4), st, fontPath, hasStyle)) {
+		ThrowScError(env, PDF_EDIT_ERR_INVALID_ARG, "page/points/strokeStarts/style 参数错误");
+		return nullptr;
+	}
+	const int rc = PdfEdit_AddInk(h, page, pts.empty() ? nullptr : pts.data(),
+								  static_cast<int>(pts.size()),
+								  starts.empty() ? nullptr : starts.data(),
+								  static_cast<int>(starts.size()),
+								  hasStyle ? &st : nullptr);
+	if (rc != PDF_EDIT_OK) { ThrowEditRc(env, h, rc); return nullptr; }
+	return Undefined(env);
+}
+
+// editAddShape(id, page, shape, rect, style = null)
+// shape: 0 线 1 箭头 2 矩形 3 椭圆
+napi_value EditAddShape(napi_env env, napi_callback_info info)
+{
+	size_t argc = 5;
+	napi_value argv[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+	NAPI_TRY(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+	PdfEditHandle h = static_cast<PdfEditHandle>(FindSession(env, Arg(env, argv, argc, 0), 2, PDF_EDIT_ERR_INVALID_ARG));
+	if (!h) return nullptr;
+	int page = 0, shape = 0;
+	PdfEditRect rect{};
+	PdfEditAnnotStyle st;
+	std::string fontPath;
+	bool hasStyle = false;
+	if (!GetInt(env, Arg(env, argv, argc, 1), page) ||
+		!GetInt(env, Arg(env, argv, argc, 2), shape) ||
+		!ParseRect(env, Arg(env, argv, argc, 3), rect) ||
+		!ParseAnnotStyle(env, Arg(env, argv, argc, 4), st, fontPath, hasStyle)) {
+		ThrowScError(env, PDF_EDIT_ERR_INVALID_ARG, "page/shape/rect/style 参数错误");
+		return nullptr;
+	}
+	const int rc = PdfEdit_AddShape(h, page, shape, rect, hasStyle ? &st : nullptr);
+	if (rc != PDF_EDIT_OK) { ThrowEditRc(env, h, rc); return nullptr; }
+	return Undefined(env);
+}
+
+// editListAnnotations(id, page = -1) -> [{ page(0-based), annotType, rect:{x,y,w,h}, content }]
+napi_value EditListAnnotations(napi_env env, napi_callback_info info)
+{
+	size_t argc = 2;
+	napi_value argv[2] = { nullptr, nullptr };
+	NAPI_TRY(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+	PdfEditHandle h = static_cast<PdfEditHandle>(FindSession(env, Arg(env, argv, argc, 0), 2, PDF_EDIT_ERR_INVALID_ARG));
+	if (!h) return nullptr;
+	int page = -1;
+	if (!GetOptInt(env, Arg(env, argv, argc, 1), -1, page)) {
+		ThrowScError(env, PDF_EDIT_ERR_INVALID_ARG, "page 必须是整数");
+		return nullptr;
+	}
+	PdfEditAnnotInfo *list = nullptr;
+	int count = 0;
+	const int rc = PdfEdit_ListAnnotations(h, page, &list, &count);
+	if (rc != PDF_EDIT_OK) { ThrowEditRc(env, h, rc); return nullptr; }
+	napi_value arr = nullptr;
+	if (!Check(env, napi_create_array_with_length(env, static_cast<size_t>(count), &arr),
+			   "napi_create_array_with_length")) {
+		if (list) PdfEdit_FreeAnnotations(list, count);
+		return nullptr;
+	}
+	for (int i = 0; i < count; ++i) {
+		const PdfEditAnnotInfo &a = list[i];
+		napi_value obj = MakeObj(env);
+		SetInt(env, obj, "page", a.page);
+		SetInt(env, obj, "annotType", a.annotType);
+		SetStr(env, obj, "content", a.content ? a.content : "");
+		napi_value rect = MakeObj(env);
+		SetDouble(env, rect, "x", a.rect.x);
+		SetDouble(env, rect, "y", a.rect.y);
+		SetDouble(env, rect, "w", a.rect.w);
+		SetDouble(env, rect, "h", a.rect.h);
+		napi_set_named_property(env, obj, "rect", rect);
+		napi_set_element(env, arr, static_cast<uint32_t>(i), obj);
+	}
+	if (list) PdfEdit_FreeAnnotations(list, count);
+	return arr;
+}
+
+// editDeleteAnnotation(id, page, annotIndex)（annotIndex = editListAnnotations(id, page) 的下标）
+napi_value EditDeleteAnnotation(napi_env env, napi_callback_info info)
+{
+	size_t argc = 3;
+	napi_value argv[3] = { nullptr, nullptr, nullptr };
+	NAPI_TRY(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+	PdfEditHandle h = static_cast<PdfEditHandle>(FindSession(env, Arg(env, argv, argc, 0), 2, PDF_EDIT_ERR_INVALID_ARG));
+	if (!h) return nullptr;
+	int page = 0, annotIndex = 0;
+	if (!GetInt(env, Arg(env, argv, argc, 1), page) ||
+		!GetInt(env, Arg(env, argv, argc, 2), annotIndex)) {
+		ThrowScError(env, PDF_EDIT_ERR_INVALID_ARG, "page/annotIndex 必须是整数");
+		return nullptr;
+	}
+	const int rc = PdfEdit_DeleteAnnotation(h, page, annotIndex);
+	if (rc != PDF_EDIT_OK) { ThrowEditRc(env, h, rc); return nullptr; }
+	return Undefined(env);
+}
+
+// ---------------------------------------------------------------------------
+// M5：文本框 / 图片 / 水印 / 展平 / 字体解析
+// ---------------------------------------------------------------------------
+
+// editAddTextBox(id, page, rect, text, style = null)
+// style.fontPath 支持 ""（内置中文字体）、"@document"、"@name:<字体名>"、"@resolved:<n>"、字体文件路径
+napi_value EditAddTextBox(napi_env env, napi_callback_info info)
+{
+	size_t argc = 5;
+	napi_value argv[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+	NAPI_TRY(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+	PdfEditHandle h = static_cast<PdfEditHandle>(FindSession(env, Arg(env, argv, argc, 0), 2, PDF_EDIT_ERR_INVALID_ARG));
+	if (!h) return nullptr;
+	int page = 0;
+	PdfEditRect rect{};
+	std::string text;
+	PdfEditTextStyle st;
+	std::string fontPath;
+	bool hasStyle = false;
+	if (!GetInt(env, Arg(env, argv, argc, 1), page) ||
+		!ParseRect(env, Arg(env, argv, argc, 2), rect) ||
+		!GetString(env, Arg(env, argv, argc, 3), text) ||
+		!ParseTextStyle(env, Arg(env, argv, argc, 4), st, fontPath, hasStyle)) {
+		ThrowScError(env, PDF_EDIT_ERR_INVALID_ARG, "page/rect/text/style 参数错误");
+		return nullptr;
+	}
+	const int rc = PdfEdit_AddTextBox(h, page, rect, text.c_str(), hasStyle ? &st : nullptr);
+	if (rc != PDF_EDIT_OK) { ThrowEditRc(env, h, rc); return nullptr; }
+	return Undefined(env);
+}
+
+// editAddImage(id, page, rect, imgPath, opacity = 1, keepAspect = true)
+// opacity <= 0 由 C API 回退默认 1.0
+napi_value EditAddImage(napi_env env, napi_callback_info info)
+{
+	size_t argc = 6;
+	napi_value argv[6] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+	NAPI_TRY(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+	PdfEditHandle h = static_cast<PdfEditHandle>(FindSession(env, Arg(env, argv, argc, 0), 2, PDF_EDIT_ERR_INVALID_ARG));
+	if (!h) return nullptr;
+	int page = 0;
+	PdfEditRect rect{};
+	std::string imgPath;
+	double opacity = 1.0;
+	int keepAspect = 1;
+	if (!GetInt(env, Arg(env, argv, argc, 1), page) ||
+		!ParseRect(env, Arg(env, argv, argc, 2), rect) ||
+		!GetString(env, Arg(env, argv, argc, 3), imgPath) ||
+		!GetOptDouble(env, Arg(env, argv, argc, 4), 1.0, opacity) ||
+		!GetOptBoolInt(env, Arg(env, argv, argc, 5), 1, keepAspect)) {
+		ThrowScError(env, PDF_EDIT_ERR_INVALID_ARG, "page/rect/imgPath/opacity/keepAspect 参数错误");
+		return nullptr;
+	}
+	const int rc = PdfEdit_AddImage(h, page, rect, imgPath.c_str(), opacity, keepAspect);
+	if (rc != PDF_EDIT_OK) { ThrowEditRc(env, h, rc); return nullptr; }
+	return Undefined(env);
+}
+
+// editAddWatermark(id, style, pages = null)
+// style: { text | imgPath, fontSizePt?, color?, opacity?, rotationDeg?, tile?, scale?, behindContent? }
+// pages: 0-based 页数组，null/空 = 全部页
+napi_value EditAddWatermark(napi_env env, napi_callback_info info)
+{
+	size_t argc = 3;
+	napi_value argv[3] = { nullptr, nullptr, nullptr };
+	NAPI_TRY(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+	PdfEditHandle h = static_cast<PdfEditHandle>(FindSession(env, Arg(env, argv, argc, 0), 2, PDF_EDIT_ERR_INVALID_ARG));
+	if (!h) return nullptr;
+	PdfEditWatermarkStyle st;
+	std::string text, imgPath;
+	std::vector<int> pages;
+	if (!ParseWatermarkStyle(env, Arg(env, argv, argc, 1), st, text, imgPath) ||
+		!GetIntArray(env, Arg(env, argv, argc, 2), pages, true)) {
+		ThrowScError(env, PDF_EDIT_ERR_INVALID_ARG, "水印样式/页码参数错误");
+		return nullptr;
+	}
+	const int rc = PdfEdit_AddWatermark(h, &st, pages.empty() ? nullptr : pages.data(),
+										static_cast<int>(pages.size()));
+	if (rc != PDF_EDIT_OK) { ThrowEditRc(env, h, rc); return nullptr; }
+	return Undefined(env);
+}
+
+// editFlattenAnnotations(id, pages = null, flags = 0)
+// pages 0-based，null/空 = 全部页；含 Widget 的页与 flags != 0 返回 INVALID_ARG（POC 限制）
+napi_value EditFlattenAnnotations(napi_env env, napi_callback_info info)
+{
+	size_t argc = 3;
+	napi_value argv[3] = { nullptr, nullptr, nullptr };
+	NAPI_TRY(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+	PdfEditHandle h = static_cast<PdfEditHandle>(FindSession(env, Arg(env, argv, argc, 0), 2, PDF_EDIT_ERR_INVALID_ARG));
+	if (!h) return nullptr;
+	std::vector<int> pages;
+	int flags = 0;
+	if (!GetIntArray(env, Arg(env, argv, argc, 1), pages, true) ||
+		!GetOptInt(env, Arg(env, argv, argc, 2), 0, flags)) {
+		ThrowScError(env, PDF_EDIT_ERR_INVALID_ARG, "pages/flags 参数错误");
+		return nullptr;
+	}
+	const int rc = PdfEdit_FlattenAnnotations(h, pages.empty() ? nullptr : pages.data(),
+											  static_cast<int>(pages.size()), flags);
+	if (rc != PDF_EDIT_OK) { ThrowEditRc(env, h, rc); return nullptr; }
+	return Undefined(env);
+}
+
+// editResolveTextFont(id, page, rect = null, fontRequest = null, text = '')
+// 返回 { status, coversAll, embedded, missingGlyphCount, matchScore, fontName, token, message }
+// status: 0 复用嵌入 1 部分可用 2 外部同名 3 近似替换 4 自定义字体文件 5 内置字体
+napi_value EditResolveTextFont(napi_env env, napi_callback_info info)
+{
+	size_t argc = 5;
+	napi_value argv[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+	NAPI_TRY(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
+	PdfEditHandle h = static_cast<PdfEditHandle>(FindSession(env, Arg(env, argv, argc, 0), 2, PDF_EDIT_ERR_INVALID_ARG));
+	if (!h) return nullptr;
+	int page = 0;
+	PdfEditRect rect{};
+	bool hasRect = false;
+	std::string fontRequest, text;
+	if (!GetInt(env, Arg(env, argv, argc, 1), page) ||
+		!GetOptString(env, Arg(env, argv, argc, 3), fontRequest) ||
+		!GetOptString(env, Arg(env, argv, argc, 4), text)) {
+		ThrowScError(env, PDF_EDIT_ERR_INVALID_ARG, "参数类型错误");
+		return nullptr;
+	}
+	napi_value rv = Arg(env, argv, argc, 2);
+	if (!IsNullish(env, rv)) {
+		if (!ParseRect(env, rv, rect)) {
+			ThrowScError(env, PDF_EDIT_ERR_INVALID_ARG, "rect 必须是 {x,y,w,h}");
+			return nullptr;
+		}
+		hasRect = true;
+	}
+	PdfEditFontMatchInfo m{};
+	m.h.structSize = static_cast<int>(sizeof(PdfEditFontMatchInfo));
+	m.h.version = PDF_EDIT_API_VERSION;
+	const int rc = PdfEdit_ResolveTextFont(h, page, hasRect ? &rect : nullptr,
+										   fontRequest.empty() ? nullptr : fontRequest.c_str(),
+										   text.c_str(), &m);
+	if (rc != PDF_EDIT_OK) { ThrowEditRc(env, h, rc); return nullptr; }
+	napi_value out = MakeObj(env);
+	SetInt(env, out, "status", m.status);
+	SetBool(env, out, "coversAll", m.coversAll != 0);
+	SetBool(env, out, "embedded", m.embedded != 0);
+	SetInt(env, out, "missingGlyphCount", m.missingGlyphCount);
+	SetDouble(env, out, "matchScore", m.matchScore);
+	SetStr(env, out, "fontName", std::string(m.fontName));
+	SetStr(env, out, "token", std::string(m.token));
+	SetStr(env, out, "message", std::string(m.message));
+	return out;
+}
+
 napi_value Init(napi_env env, napi_value exports)
 {
 	const napi_property_descriptor desc[] = {
@@ -1261,6 +2004,7 @@ napi_value Init(napi_env env, napi_value exports)
 		{ "viewSetEngine", nullptr, ViewSetEngine, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "viewRenderPage", nullptr, ViewRenderPage, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "viewFindText", nullptr, ViewFindText, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "viewGetTextQuadsInRects", nullptr, ViewGetTextQuadsInRects, nullptr, nullptr, nullptr, napi_default, nullptr },
 
 		{ "openEdit", nullptr, OpenEdit, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "openEditFromMemory", nullptr, OpenEditFromMemory, nullptr, nullptr, nullptr, napi_default, nullptr },
@@ -1290,6 +2034,21 @@ napi_value Init(napi_env env, napi_value exports)
 		{ "editListFormFields", nullptr, EditListFormFields, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "editSetFormFieldValue", nullptr, EditSetFormFieldValue, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "editFlattenForm", nullptr, EditFlattenForm, nullptr, nullptr, nullptr, napi_default, nullptr },
+
+		{ "editFindText", nullptr, EditFindText, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "editGetTextQuadsInRects", nullptr, EditGetTextQuadsInRects, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "editAddTextMarkup", nullptr, EditAddTextMarkup, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "editAddTextAnnot", nullptr, EditAddTextAnnot, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "editAddFreeText", nullptr, EditAddFreeText, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "editAddInk", nullptr, EditAddInk, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "editAddShape", nullptr, EditAddShape, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "editListAnnotations", nullptr, EditListAnnotations, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "editDeleteAnnotation", nullptr, EditDeleteAnnotation, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "editAddTextBox", nullptr, EditAddTextBox, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "editAddImage", nullptr, EditAddImage, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "editAddWatermark", nullptr, EditAddWatermark, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "editFlattenAnnotations", nullptr, EditFlattenAnnotations, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "editResolveTextFont", nullptr, EditResolveTextFont, nullptr, nullptr, nullptr, napi_default, nullptr },
 	};
 	for (const auto &d : desc) {
 		napi_define_properties(env, exports, 1, &d);

@@ -5,11 +5,12 @@
 // 用法:
 //   node tests/smoke_electron_sdk.cjs [--sdk dist/scpdf-sdk-electron-win-x64]
 // 说明：N-API 是跨运行时稳定 ABI，Node 22 下通过即可被 Electron utilityProcess 加载；
-//       本脚本不启动 Electron，只验证插件加载、View 渲染与 Edit 页面操作/保存全链路。
+//       本脚本不启动 Electron，只验证插件加载、View 渲染与 Edit 页面操作/保存/M4 标注/M5 内容全链路。
 
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const zlib = require('zlib');
 
 function parseArgs() {
   const args = process.argv.slice(2);
@@ -85,6 +86,46 @@ function hasNonWhitePixel(img) {
   return false;
 }
 
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+// 生成 RGBA 半透明 PNG（无第三方依赖，仅用 Node 内置 zlib）
+function makePng(width, height) {
+  const raw = Buffer.alloc((width * 4 + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const row = y * (width * 4 + 1);
+    raw[row] = 0; // filter: none
+    for (let x = 0; x < width; x++) {
+      const o = row + 1 + x * 4;
+      raw[o] = 0x30; raw[o + 1] = 0x80; raw[o + 2] = 0xd0; raw[o + 3] = 0x80;
+    }
+  }
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4); len.writeUInt32BE(data.length, 0);
+    const td = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+    const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(td), 0);
+    return Buffer.concat([len, td, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;   // bit depth
+  ihdr[9] = 6;   // color type: RGBA
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  return Buffer.concat([
+    sig,
+    chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
 async function main() {
   const { sdk } = parseArgs();
   const jsDir = path.join(sdk, 'js');
@@ -125,6 +166,12 @@ async function main() {
     check(hits[0].page >= 0 && hits[0].page < 3 && hits[0].quads.length > 0,
       `View findText 首命中 page=${hits[0].page} quads=${hits[0].quads.length}`);
   }
+
+  const vquads = await v.getTextQuadsInRects(0);
+  check(Array.isArray(vquads) && vquads.length >= 1 && vquads[0].ul && typeof vquads[0].ul.x === 'number' && vquads[0].lr,
+    `View getTextQuadsInRects(0) 返回 ${vquads.length} 个文本行 quad`);
+  await expectError(pdfcore.CODE.INVALID_ARG, () => v.getTextQuadsInRects(9),
+    'View getTextQuadsInRects 越界页 -> INVALID_ARG');
 
   const switched = await v.setEngine(2);
   check(typeof switched === 'string' && switched.includes('MuPDF'), `View setEngine(2) -> ${switched}`);
@@ -226,6 +273,165 @@ async function main() {
     'openView 损坏文件 -> CORRUPT');
   await expectError(pdfcore.CODE.CORRUPT, () => pdfcore.openEdit(corrupt, ''),
     'openEdit 损坏文件 -> CORRUPT');
+
+  // ---------- M4：查找 / 文本几何 / 标注 ----------
+  const m4 = await pdfcore.openEdit(pdfPath, '');
+  const fhits = await m4.findText('Hello', -1, false);
+  check(Array.isArray(fhits) && fhits.length === 3, `Edit findText('Hello', -1) 命中 ${fhits.length} 处（预期 3）`);
+  check(fhits.every((h) => typeof h.page === 'number' && h.page >= 0 && h.page < 3 &&
+      Array.isArray(h.quads) && h.quads.length > 0),
+    'Edit findText hits[].page 0-based 且带 quads');
+  const fhitsPage0 = await m4.findText('hello', 0, false);
+  check(fhitsPage0.length === 1 && fhitsPage0[0].page === 0, 'Edit findText page=0 不区分大小写命中 1 处');
+  const fhitsCase = await m4.findText('hello', 0, true);
+  check(fhitsCase.length === 0, 'Edit findText caseSensitive=true 不命中小写 hello');
+  const fhitsNone = await m4.findText('不存在的文本XYZ', -1, false);
+  check(Array.isArray(fhitsNone) && fhitsNone.length === 0, 'Edit findText 无命中返回空数组');
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m4.findText('Hello', 9, false),
+    'Edit findText 越界页 -> INVALID_ARG');
+
+  const quadsAll = await m4.getTextQuadsInRects(0);
+  check(Array.isArray(quadsAll) && quadsAll.length >= 1 && quadsAll[0].ul && quadsAll[0].lr,
+    `Edit getTextQuadsInRects(0) 整页返回 ${quadsAll.length} 个 quad`);
+  const quadsSub = await m4.getTextQuadsInRects(0, [{ x: 0, y: 0, w: 300, h: 400 }]);
+  check(quadsSub.length === quadsAll.length, 'Edit getTextQuadsInRects 全页矩形与整页一致');
+  const quadsEmpty = await m4.getTextQuadsInRects(0, [{ x: 0, y: 0, w: 1, h: 1 }]);
+  check(quadsEmpty.length === 0, 'Edit getTextQuadsInRects 空白区域 0 个');
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m4.getTextQuadsInRects(9),
+    'Edit getTextQuadsInRects 越界页 -> INVALID_ARG');
+
+  // findText 的 quads 直接回传 AddTextMarkup
+  await m4.addTextMarkup(0, fhitsPage0[0].quads, pdfcore.MARKUP.HIGHLIGHT);
+  await m4.addTextMarkup(0, [quadsAll[0]], pdfcore.MARKUP.UNDERLINE, { color: { r: 255, g: 0, b: 0 }, opacity: 0.8 });
+  await m4.addTextAnnot(0, { x: 40, y: 120 }, '中文便签 note');
+  await m4.addFreeText(0, { x: 60, y: 180, w: 200, h: 50 }, '中文 FreeText 123', { fontSizePt: 14, color: 0xff0000 });
+  await m4.addInk(0, [{ x: 100, y: 320 }, { x: 140, y: 290 }, { x: 180, y: 320 }, { x: 220, y: 290 }], null,
+    { strokeWidthPt: 2 });
+  // 两笔画：二维点数组自动拍平并生成 strokeStarts
+  await m4.addInk(0, [
+    [{ x: 100, y: 360 }, { x: 180, y: 380 }],
+    [{ x: 120, y: 390 }, { x: 240, y: 350 }],
+  ], null);
+  await m4.addShape(0, pdfcore.SHAPE.RECT, { x: 100, y: 420, w: 160, h: 60 }, { strokeWidthPt: 2 });
+  await m4.addShape(0, pdfcore.SHAPE.ELLIPSE, { x: 100, y: 490, w: 160, h: 60 });
+  check(await m4.isModified() === true, 'M4 标注后 isModified=true');
+
+  const annots = await m4.listAnnotations(0);
+  const atypes = annots.map((a) => a.annotType);
+  check(annots.length === 8, `listAnnotations(0) 共 8 个注解（got ${annots.length}）`);
+  check(atypes.includes(pdfcore.ANNOT_TYPE.HIGHLIGHT) && atypes.includes(pdfcore.ANNOT_TYPE.UNDERLINE),
+    'listAnnotations 含 Highlight/Underline（findText quads 回传）');
+  check(atypes.includes(pdfcore.ANNOT_TYPE.TEXT) && atypes.includes(pdfcore.ANNOT_TYPE.FREETEXT),
+    'listAnnotations 含 Text/FreeText');
+  check(atypes.filter((t) => t === pdfcore.ANNOT_TYPE.INK).length === 2, 'listAnnotations 含 2 个 Ink（单笔画 + 多笔画）');
+  check(atypes.includes(pdfcore.ANNOT_TYPE.SQUARE) && atypes.includes(pdfcore.ANNOT_TYPE.CIRCLE),
+    'listAnnotations 含 Square/Circle（RECT/ELLIPSE）');
+  check(annots.every((a) => a.page === 0 && a.rect && typeof a.rect.w === 'number' && typeof a.rect.h === 'number'),
+    'listAnnotations 字段完整（page/annotType/rect/content）');
+  const textAnnot = annots.find((a) => a.annotType === pdfcore.ANNOT_TYPE.TEXT);
+  check(textAnnot && textAnnot.content === '中文便签 note',
+    `Text 注解 content UTF-8 往返（got ${textAnnot && textAnnot.content}）`);
+  const freeTextAnnot = annots.find((a) => a.annotType === pdfcore.ANNOT_TYPE.FREETEXT);
+  check(freeTextAnnot && freeTextAnnot.content === '中文 FreeText 123',
+    `FreeText 注解 content UTF-8 往返（got ${freeTextAnnot && freeTextAnnot.content}）`);
+  const allAnnots = await m4.listAnnotations(-1);
+  check(allAnnots.length === annots.length, 'listAnnotations(-1) 全页总数与单页一致');
+
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m4.addTextMarkup(9, [quadsAll[0]], 0),
+    'addTextMarkup 越界页 -> INVALID_ARG');
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m4.addInk(0, [], null),
+    'addInk 空点集 -> INVALID_ARG');
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m4.addFreeText(0, { x: 0, y: 0, w: 0, h: 10 }, 'x'),
+    'addFreeText 宽 0 -> INVALID_ARG');
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m4.addShape(0, 9, { x: 0, y: 0, w: 10, h: 10 }),
+    'addShape shape=9 -> INVALID_ARG');
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m4.deleteAnnotation(0, 999),
+    'deleteAnnotation 越界下标 -> INVALID_ARG');
+
+  // 删除 + Undo 恢复
+  const beforeDelete = annots.length;
+  await m4.deleteAnnotation(0, beforeDelete - 1);
+  check((await m4.listAnnotations(0)).length === beforeDelete - 1, 'deleteAnnotation 后注解少 1 个');
+  await m4.undo();
+  check((await m4.listAnnotations(0)).length === beforeDelete, 'undo 恢复被删注解');
+
+  // 展平注解（M5 POC）：注解消失、Undo 可恢复
+  await m4.flattenAnnotations([0], 0);
+  check((await m4.listAnnotations(0)).length === 0, `flattenAnnotations([0]) 后注解清空（原 ${beforeDelete} 个）`);
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m4.flattenAnnotations([0], 1),
+    'flattenAnnotations flags=1 -> INVALID_ARG');
+  await m4.undo();
+  check((await m4.listAnnotations(0)).length === beforeDelete, 'undo 恢复展平前的注解');
+  const m4Out = path.join(tmpDir, '测试-m4-annot-out.pdf');
+  await m4.save(m4Out, { makeBackup: false });
+  check(fs.existsSync(m4Out), 'M4 save 生成输出文件');
+  m4.close();
+
+  const m4v = await pdfcore.openView(m4Out, '', 0);
+  const m4vAnn = await m4v.findText('Hello', -1, false);
+  check(m4vAnn.length >= 3, `M4 save 产物可打开且文本仍可搜索（${m4vAnn.length} 处）`);
+  m4v.close();
+
+  // ---------- M5：文本框 / 图片 / 水印 / 字体解析 ----------
+  const m5 = await pdfcore.openEdit(pdfPath, '');
+  const fmBuiltin = await m5.resolveTextFont(0, '', '你好');
+  check(fmBuiltin.status === 5 && fmBuiltin.coversAll === true && /^@resolved:/.test(fmBuiltin.token),
+    `resolveTextFont('') 内置 -> status=${fmBuiltin.status} token=${fmBuiltin.token}`);
+  const fmDoc = await m5.resolveTextFont(0, '@document', '你好测试', { x: 0, y: 0, w: 300, h: 80 });
+  check((fmDoc.status === 2 || fmDoc.status === 3) && /^@resolved:/.test(fmDoc.token),
+    `resolveTextFont('@document') -> status=${fmDoc.status} token=${fmDoc.token}`);
+  const fmApprox = await m5.resolveTextFont(0, '@name:NoSuchFontXYZ123', '你好');
+  check(fmApprox.status === 3 && fmApprox.coversAll === true,
+    `resolveTextFont('@name:NoSuchFontXYZ123') -> status=${fmApprox.status}（近似替换兜底）`);
+
+  await m5.addTextBox(0, { x: 40, y: 200, w: 260, h: 60 }, 'M5文本框中文 Hello',
+    { fontPath: fmBuiltin.token, fontSizePt: 14, color: { r: 0, g: 0, b: 0 }, backgroundRgb: 0xffffcc });
+  await m5.addTextBox(0, { x: 40, y: 270, w: 260, h: 50 }, '默认样式文本框');
+  await m5.addTextBox(0, { x: 40, y: 330, w: 260, h: 50 }, '@document 复用字体', { fontPath: '@document' });
+  check(await m5.isModified() === true, 'addTextBox 后 isModified=true');
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m5.addTextBox(0, { x: 40, y: 380, w: 0, h: 50 }, 'x'),
+    'addTextBox 宽 0 -> INVALID_ARG');
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m5.addTextBox(0, { x: 40, y: 380, w: 100, h: 50 }, ''),
+    'addTextBox 空文本 -> INVALID_ARG');
+
+  const pngPath = path.join(tmpDir, '测试图片.png');
+  fs.writeFileSync(pngPath, makePng(32, 32));
+  await m5.addImage(0, { x: 200, y: 60, w: 60, h: 60 }, pngPath, 0.8, true);
+  await m5.addImage(0, { x: 200, y: 130, w: 60, h: 60 }, pngPath);   // 默认 opacity/keepAspect
+  await expectError(pdfcore.CODE.IO, () => m5.addImage(0, { x: 0, y: 0, w: 10, h: 10 }, path.join(tmpDir, '不存在.png')),
+    'addImage 文件不存在 -> IO');
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m5.addImage(0, { x: 0, y: 0, w: 0, h: 10 }, pngPath),
+    'addImage 宽 0 -> INVALID_ARG');
+
+  await m5.addWatermark({ text: '水印M5测试', opacity: 0.25, rotationDeg: -30 });
+  await m5.addWatermark({ text: '第一行\n第二行', rotationDeg: 0 });
+  await m5.addWatermark({ imgPath: pngPath, opacity: 0.4, rotationDeg: 20, tile: true, scale: 0.2 }, [0]);
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m5.addWatermark({ text: 'x', imgPath: pngPath }),
+    'addWatermark text+img 同时给 -> INVALID_ARG');
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m5.addWatermark({}),
+    'addWatermark 无 text/img -> INVALID_ARG');
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m5.addWatermark({ text: 'x' }, [9]),
+    'addWatermark 越界页 -> INVALID_ARG');
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m5.addWatermark(null),
+    'addWatermark style=null -> INVALID_ARG');
+
+  const m5Out = path.join(tmpDir, '测试-m5-content-out.pdf');
+  await m5.save(m5Out, { makeBackup: false });
+  check(fs.existsSync(m5Out), 'M5 save 生成输出文件');
+  const m5Raw = fs.readFileSync(m5Out);
+  check(m5Raw.includes('/ImScM5_'), 'M5 产物含图片 XObject（/ImScM5_）');
+  m5.close();
+
+  const m5v = await pdfcore.openView(m5Out, '', 0);
+  const m5WmHits = await m5v.findText('水印M5测试', -1, false);
+  check(m5WmHits.length >= 3, `水印文字保存后可搜索（${m5WmHits.length} 处，预期 >=3）`);
+  const m5LineHits = await m5v.findText('第一行', -1, false);
+  check(m5LineHits.length >= 3, `多行水印第一行可搜索（${m5LineHits.length} 处）`);
+  const m5TbHits = await m5v.findText('默认样式文本框', -1, false);
+  check(m5TbHits.length >= 1, `默认样式文本框保存后可搜索（${m5TbHits.length} 处）`);
+  const m5DocHits = await m5v.findText('@document', -1, false);
+  check(m5DocHits.length >= 1, `@document 复用字体文本框保存后可搜索（${m5DocHits.length} 处）`);
+  m5v.close();
 
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
 

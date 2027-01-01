@@ -37,14 +37,17 @@
 //                   RenderPage/PdfModule_Preview_LoadFromMemory/ReloadFromMemory/
 //                   BindPreview/SetAutoPreviewRefresh/RefreshPreview/SetTool/GetTool/
 //                   SetChangedCallback/SetProgressCallback；Qt 预览控件内置编辑 overlay，
-//                   Electron 插件当前仅提供 editRenderPage/editListFormFields/editSetFormFieldValue/editFlattenForm
-//                   （M4 编辑侧查找/标注与 M5 内容/字体接口尚未暴露 N-API，见 sdk/electron/README.md）；
+//                   Electron 插件（scpdf_addon.node）已暴露 M4/M5/M6 全量接口：FindText/
+//                   GetTextQuadsInRects/AddTextMarkup/AddTextAnnot/AddFreeText/AddInk/AddShape/
+//                   ListAnnotations/DeleteAnnotation/AddTextBox/AddImage/AddWatermark/
+//                   FlattenAnnotations/ResolveTextFont 及 M6 的表单/渲染（见 sdk/electron/README.md）；
 //                   其余接口（脱敏/改字/优化/加密权限）仍为桩，返回 PDF_EDIT_ERR_UNSUPPORTED（M7）。
 //
 //  @author  lzj  2026-12-28（M2 追加 MediaBox 字段与页面操作实现）
 //  @author  lzj  2026-12-31（M4 实现查找/文本几何/标注，追加 PdfView_GetTextQuadsInRects 声明）
 //  @author  lzj  2026-12-31（M5 实现文本框/图片/水印/展平 POC，追加 PdfEditFontMatchInfo 与 ResolveTextFont）
 //  @author  lzj  2026-12-31（M6 实现表单字段/渲染/预览联动/工具模式/回调，仅更新实现状态注释）
+//  @author  lzj  2027-01-01（Electron N-API 补齐 M4/M5 暴露，仅更新实现状态注释）
 // ============================================================================
 
 #include "scChatPdfApi.h"

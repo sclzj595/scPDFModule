@@ -153,9 +153,13 @@ python tests\check_exports.py --dll dist\scChatPdf-sdk-qt65-msvc\bin\scChatPdf_q
 ## smoke_electron_sdk.cjs
 
 用 Node 加载 Electron SDK 的 `js/@scpdf/pdf-core`（N-API 插件 + `addon/scpdf_addon.node` + `bin/` 运行时），
-不启动 Electron，覆盖：加载/导出键、View 中文路径打开/页信息/渲染 RGBA/非白像素/查找/引擎切换/内存打开、
+不启动 Electron，覆盖：加载/导出键、View 中文路径打开/页信息/渲染 RGBA/非白像素/查找/引擎切换/内存打开/`getTextQuadsInRects`、
 Edit 旋转/删页/撤销重做/插空白页/批量事务一步撤销/movePage/insertPdf/extractPages/metadata/exportBuffer/
-工作副本渲染/save 重开保留页序与旋转/关闭句柄错误码/IO/CORRUPT 错误码。
+工作副本渲染/save 重开保留页序与旋转/关闭句柄错误码/IO/CORRUPT 错误码，
+以及 M4 查找/文本行几何/高亮下划线（findText quads 直接回传 addTextMarkup）/便签/FreeText/单笔画与多笔画 Ink/形状/
+`listAnnotations`（annotType/content/rect）/`deleteAnnotation`+Undo、M5 `resolveTextFont`（内置 5 / @document 2·3 / @name 近似 3）、
+`addTextBox`（@resolved token、默认样式、@document）、`addImage`（透明 PNG / 默认参数 / 缺文件 IO）、`addWatermark`（文字全部页 /
+多行 / 图片平铺指定页 / 互斥校验）、`flattenAnnotations`（注解清空 + flags=1 拒绝 + Undo 恢复）与保存后重开搜索校验。
 
 ```powershell
 node tests\smoke_electron_sdk.cjs
@@ -205,5 +209,21 @@ node tests\smoke_electron_sdk.cjs --sdk dist\scpdf-sdk-electron-win-x64
 
 - **Electron SDK**：`qt65-msvc` 开启 `SC_PDF_BUILD_ELECTRON_ADDON=ON` 编译链接通过，`node tests/smoke_electron_sdk.cjs` **40 passed, 0 failed**（Electron 壳与 Vue3 示例仍无自动化 GUI 回归）。
 - **v2 符号兼容**：四预设导出符号总数 99；`scChatPdfApi.h` v2 基线 24/24 无缺失，`scChatPdfEditApi.h` 声明 75 个全导出。
-- **尚未自动化**：viewer GUI 与 Vue3/Electron 真实窗口联调需桌面环境人工目视；Electron N-API 目前仅新增 M6 的 `editRenderPage/editListFormFields/editSetFormFieldValue/editFlattenForm`，M4 查找/标注与 M5 内容/字体接口未暴露。
+- **尚未自动化**：viewer GUI 与 Vue3/Electron 真实窗口联调需桌面环境人工目视；Electron N-API 截至本轮仅新增 M6 的 `editRenderPage/editListFormFields/editSetFormFieldValue/editFlattenForm`，M4 查找/标注与 M5 内容/字体接口未暴露（**2027-01-01 下午已补齐，见下节**）。
 - **M7 暂缓**：`RedactRects/Quads/SearchText`、`ReplaceText`、`Optimize`、v3.0 冻结按用户决定暂缓，`PdfEdit_SetPasswords` 仍为 `UNSUPPORTED` 桩。
+
+## 2027-01-01 Electron N-API 暴露 M4/M5（main）
+
+在 `sdk/electron/addon/scpdf_addon.cpp` 补齐 15 个 N-API 方法（`viewGetTextQuadsInRects`；`editFindText/editGetTextQuadsInRects/
+editAddTextMarkup/editAddTextAnnot/editAddFreeText/editAddInk/editAddShape/editListAnnotations/editDeleteAnnotation/
+editAddTextBox/editAddImage/editAddWatermark/editFlattenAnnotations/editResolveTextFont`），并在 `sdk/electron/js/index.js` +
+`index.d.ts` 增加对应 async 方法、样式/注解/字体匹配类型与 `ANNOT_TYPE/SHAPE/MARKUP` 枚举常量。
+
+- 样式对象字段与 C 结构同名；`color` 接受 `0xRRGGBB` 或 `{r,g,b,a?}`（`a` 缺省 255、`a:0` 按 C 语义为"未指定"用默认色）；
+  `addInk` 支持平铺点 + `strokeStarts`，也支持二维点数组自动拍平；`addWatermark` 的 `rotationDeg` 未提供时填 NaN 触发 C 侧默认 -45（0 是合法水平角）。
+- 构建：`qt65-msvc` 预设（`SC_PDF_BUILD_ELECTRON_ADDON=ON`）增量重编 `scpdf_addon` 目标并重新打包 `dist/scpdf-sdk-electron-win-x64/`（含 js/README）。
+- 冒烟：`node tests/smoke_electron_sdk.cjs --sdk dist/scpdf-sdk-electron-win-x64` **92 passed, 0 failed**（原 40 项 + 本轮 52 项 M4/M5 断言，
+  含 findText 大小写/页范围/无命中、textQuads 整页与空选区、8 类注解与 annotType/UTF-8 content、删除+Undo、flattenAnnotations+Undo、
+  resolveTextFont 三种状态、addTextBox 三种字体来源、PNG 图片、文字/多行/图片平铺水印、各项 INVALID_ARG/IO 错误码、保存后重开搜索）。
+- 未改动：DLL 本身（C API 早已实现并四预设门禁通过）、其他预设产物、`tests/smoke_v3_*.py` 均无需变化。
+- 说明：Electron/Vue3 真实窗口联调仍无自动化（需桌面目视）；`ChangedCallback/ProgressCallback/SetTool/GetTool/BindPreview` 属 Qt 宿主能力，不经 N-API 暴露。

@@ -34,6 +34,40 @@ class ScPdfError extends Error {
   }
 }
 
+// PDF 注解类型枚举值（与 MuPDF pdf_annot_type 一致，可直接与 listAnnotations() 的 annotType 比较）
+const ANNOT_TYPE = Object.freeze({
+  TEXT: 0,
+  LINK: 1,
+  FREETEXT: 2,
+  LINE: 3,
+  SQUARE: 4,
+  CIRCLE: 5,
+  POLYGON: 6,
+  POLYLINE: 7,
+  HIGHLIGHT: 8,
+  UNDERLINE: 9,
+  SQUIGGLY: 10,
+  STRIKEOUT: 11,
+  INK: 15,
+  WIDGET: 20,
+});
+
+// addShape 的 shape 取值
+const SHAPE = Object.freeze({
+  LINE: 0,
+  ARROW: 1,
+  RECT: 2,
+  ELLIPSE: 3,
+});
+
+// addTextMarkup 的 kind 取值
+const MARKUP = Object.freeze({
+  HIGHLIGHT: 0,
+  UNDERLINE: 1,
+  STRIKEOUT: 2,
+  SQUIGGLY: 3,
+});
+
 function resolveAddonPath() {
   const candidates = [];
   if (process.env.SCPDF_ADDON_PATH) candidates.push(process.env.SCPDF_ADDON_PATH);
@@ -125,6 +159,11 @@ class PdfView {
   /** page: -1 全部页，否则 0-based 指定页；hits[].page 为 0-based，quads 为显示坐标 pt（左上原点） */
   async findText(query, page = -1, caseSensitive = false) {
     return call(loadNative().viewFindText, this._ensure(), String(query), page | 0, !!caseSensitive);
+  }
+
+  /** 取指定页（0-based）矩形范围内的文本行 quads：rects 为 [{x,y,w,h}]，省略/null/空数组 = 整页 */
+  async getTextQuadsInRects(page, rects = null) {
+    return call(loadNative().viewGetTextQuadsInRects, this._ensure(), page | 0, rects || null);
   }
 
   close() {
@@ -264,6 +303,118 @@ class PdfEdit {
     call(loadNative().editFlattenForm, this._ensure(), flags | 0);
   }
 
+  // -----------------------------------------------------------------------
+  // M4：查找 / 文本几何 / 标注
+  // -----------------------------------------------------------------------
+
+  /** 查找文本（M4）：page -1 = 全部页，否则 0-based；返回 [{ page, quads }]（page 为 0-based） */
+  async findText(query, page = -1, caseSensitive = false) {
+    return call(loadNative().editFindText, this._ensure(), String(query), page | 0, !!caseSensitive);
+  }
+
+  /** 取指定页（0-based）矩形范围内的文本行 quads：rects 为 [{x,y,w,h}]，省略/null = 整页 */
+  async getTextQuadsInRects(page, rects = null) {
+    return call(loadNative().editGetTextQuadsInRects, this._ensure(), page | 0, rects || null);
+  }
+
+  /**
+   * 文本标注（M4）：kind 见 MARKUP（0 高亮 1 下划线 2 删除线 3 波浪线）。
+   * quads 可直接用 findText() 命中的 quads 或 getTextQuadsInRects() 的返回值。
+   */
+  async addTextMarkup(page, quads, kind = 0, style = null) {
+    call(loadNative().editAddTextMarkup, this._ensure(), page | 0, quads || [], kind | 0, style || null);
+  }
+
+  /** 便签/文本注解（M4）：at = {x,y} 页面显示坐标；style 可选（AnnotStyle） */
+  async addTextAnnot(page, at, text, style = null) {
+    call(loadNative().editAddTextAnnot, this._ensure(), page | 0, at, String(text), style || null);
+  }
+
+  /** 自由文本（M4）：rect = {x,y,w,h}；中文走内置/嵌入字体并写自包含 AP；style 可选（AnnotStyle） */
+  async addFreeText(page, rect, text, style = null) {
+    call(loadNative().editAddFreeText, this._ensure(), page | 0, rect, String(text), style || null);
+  }
+
+  /**
+   * 手绘/签名（M4）。两种写法：
+   *   addInk(page, [{x,y}, ...], null, style)                 单笔画
+   *   addInk(page, [{x,y}, ...], [0, 4, ...], style)           多笔画（strokeStarts 为各段起点下标）
+   *   addInk(page, [[{x,y}, ...], [{x,y}, ...]], null, style)  多笔画（自动拍平并生成 strokeStarts）
+   */
+  async addInk(page, points, strokeStarts = null, style = null) {
+    let pts = points || [];
+    let starts = strokeStarts;
+    if (Array.isArray(points) && points.length && Array.isArray(points[0])) {
+      pts = [];
+      starts = [];
+      for (const stroke of points) {
+        if (!Array.isArray(stroke) || stroke.length === 0) continue;
+        starts.push(pts.length);
+        for (const p of stroke) pts.push(p);
+      }
+      if (!starts.length) starts = null;
+    } else if (pts.length && (!starts || starts.length === 0)) {
+      // C API 要求 strokeStarts 非空且首项为 0：单笔画平铺点默认补 [0]
+      starts = [0];
+    }
+    call(loadNative().editAddInk, this._ensure(), page | 0, pts, starts || null, style || null);
+  }
+
+  /** 形状（M4）：shape 见 SHAPE（0 线 1 箭头 2 矩形 3 椭圆）；rect = {x,y,w,h}；style 可选 */
+  async addShape(page, shape, rect, style = null) {
+    call(loadNative().editAddShape, this._ensure(), page | 0, shape | 0, rect, style || null);
+  }
+
+  /** 列举注解（M4）：page -1 = 全部页，否则 0-based；返回 [{ page, annotType, rect, content }] */
+  async listAnnotations(page = -1) {
+    return call(loadNative().editListAnnotations, this._ensure(), page | 0);
+  }
+
+  /** 删除注解（M4）：annotIndex 为 listAnnotations(page) 返回数组的下标（页内序号） */
+  async deleteAnnotation(page, annotIndex) {
+    call(loadNative().editDeleteAnnotation, this._ensure(), page | 0, annotIndex | 0);
+  }
+
+  // -----------------------------------------------------------------------
+  // M5：文本框 / 图片 / 水印 / 展平 / 字体解析
+  // -----------------------------------------------------------------------
+
+  /**
+   * 文本框（M5）：style = TextStyle，fontPath 支持 ''（内置中文字体）、'@document'（沿用原文字体）、
+   * '@name:<字体名>'、'@resolved:<n>'（resolveTextFont 返回的 token）或字体文件路径。
+   */
+  async addTextBox(page, rect, text, style = null) {
+    call(loadNative().editAddTextBox, this._ensure(), page | 0, rect, String(text), style || null);
+  }
+
+  /** 图片（M5）：rect = {x,y,w,h}；opacity <= 0 用默认 1.0；keepAspect 默认 true */
+  async addImage(page, rect, imgPath, opacity = 1.0, keepAspect = true) {
+    call(loadNative().editAddImage, this._ensure(), page | 0, rect, String(imgPath), +opacity, !!keepAspect);
+  }
+
+  /**
+   * 水印（M5）：style = WatermarkStyle（text 与 imgPath 二选一，同时给或都不给抛 INVALID_ARG）。
+   * pages 为 0-based 页数组，null/空数组 = 全部页。
+   */
+  async addWatermark(style, pages = null) {
+    call(loadNative().editAddWatermark, this._ensure(), style || null, pages || null);
+  }
+
+  /** 展平注解（M5 POC）：pages 0-based，null/空 = 全部页；含表单控件的页抛 INVALID_ARG（先 flattenForm） */
+  async flattenAnnotations(pages = null, flags = 0) {
+    call(loadNative().editFlattenAnnotations, this._ensure(), pages || null, flags | 0);
+  }
+
+  /**
+   * 解析"和原文一样"的字体（M5）：page 0-based；rect 可选（原文字体所在区域）；fontRequest 可传
+   * ''（内置）、'@document'、'@name:<字体名>'、'@resolved:<n>' 或字体文件路径；text 用于字符覆盖检查。
+   * 返回 { status, coversAll, embedded, missingGlyphCount, matchScore, fontName, token, message }。
+   */
+  async resolveTextFont(page, fontRequest = '', text = '', rect = null) {
+    return call(loadNative().editResolveTextFont, this._ensure(), page | 0, rect || null,
+      String(fontRequest), String(text));
+  }
+
   close() {
     if (!this._id) return;
     const id = this._id;
@@ -300,6 +451,9 @@ async function openEditFromMemory(data, password = '') {
 
 module.exports = {
   CODE,
+  ANNOT_TYPE,
+  SHAPE,
+  MARKUP,
   ScPdfError,
   PdfView,
   PdfEdit,

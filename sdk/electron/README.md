@@ -1,9 +1,12 @@
-# scpdf Electron SDK（Windows x64，v1.1.0 / M3 原型）
+# scpdf Electron SDK（Windows x64，v1.1.0 / M4~M6 已暴露）
 
 `dist/scpdf-sdk-electron-win-x64/` 是基于 `qt65-msvc` 构建产物打包的 Electron 宿主 SDK：
 通过 N-API 原生插件把 scChatPdf 的 v3 Headless/Edit C API（`PdfView_*` / `PdfEdit_*`）暴露给 Node/Electron，
 并在 `js/` 下提供 `@scpdf/pdf-core` 封装与 Vue3 最小示例。新项目只需拷贝整个 SDK 目录到自己的
 `third_party/`（或引用固定路径），**不需要也不应该引用 PdfModule 源码**。
+
+> 2027-01-01 补齐：N-API 插件与 `@scpdf/pdf-core` 已暴露 **M4 查找/文本几何/标注** 与 **M5 文本框/图片/水印/展平/字体解析** 全部接口
+> （此前仅暴露到 M6 的 `editRenderPage/editListFormFields/editSetFormFieldValue/editFlattenForm`）。
 
 ## 目录结构
 
@@ -36,39 +39,93 @@ set CMAKE="F:\Apps\QT\Tools\CMake_64\bin\cmake.exe"
 
 输出目录默认 `${PROJECT_SOURCE_DIR}/dist/scpdf-sdk-electron-win-x64`，可用 `-DSC_PDF_ELECTRON_SDK_DIR=<路径>` 覆盖；
 Node 头/库路径可用 `-DSC_PDF_NODE_INCLUDE_DIR=<include/node>`、`-DSC_PDF_NODE_LIB=<node.lib>` 显式指定。
+注意：`js/` 与 `README.md` 由 `scpdf_addon` 的 POST_BUILD 拷贝进 SDK 目录，**只改 JS 不会触发重新打包**，
+需重编 `scpdf_addon`（或 touch `sdk/electron/addon/scpdf_addon.cpp`）后才会同步到 `dist/`。
 
 ## 宿主项目接入（独立仓库）
 
 推荐在 Electron 的 **`utilityProcess`** 或 `worker_threads` 中加载（参考 `js/examples/vue3-viewer/worker.cjs`）：
 
+1. 把整个 `scpdf-sdk-electron-win-x64/` 拷贝到宿主项目（如 `third_party/scpdf-sdk/`），随应用打包进 `resources/`；
+   或在宿主 `package.json` 里用 `file:` 依赖指向 SDK 的 `js/` 目录（包名 `@scpdf/pdf-core`）。
+2. 主进程 `utilityProcess.fork(path.join(__dirname, 'pdf-worker.cjs'))`，把 `SCPDF_BIN_DIR` 指向
+   `<sdk>/bin`（未设置时 `index.js` 也会自动把 `<sdk>/bin` 加进 `PATH`，前提是 `js/` 与 `bin/` 保持 SDK 内的相对位置）。
+3. renderer 只通过 `MessagePort`/`ipcRenderer` 收发：**发页面操作指令、收 RGBA Buffer / 命中列表 / 注解列表**；
+   不在主进程和 renderer 直接 require 插件做重活。
+4. 坐标换算在前端：`ImageView` 像素 → 页面 pt 用 `pageInfo.widthPt/heightPt` 比例；所有 JS API 的 `page` 都是 **0-based**，
+   坐标都是**页面显示坐标 pt（左上原点，已含 /Rotate 与 CropBox）**，可直接与 `findText` 返回的 quads 互转。
+
 ```js
-// worker.cjs（utilityProcess 子进程）
-const pdf = require('<sdk>/js'); // 或把 js/ 作为本地依赖安装后的包名 @scpdf/pdf-core
+// pdf-worker.cjs（utilityProcess 子进程；简化版，实际项目按需拆分多会话）
+const { parentPort } = require('electron');
+const pdf = require('<sdk>/js'); // 或 @scpdf/pdf-core
 
-const view = await pdf.openView('D:/docs/demo.pdf', '', 0); // engine: 0 Auto / 2 MuPDF / 1 Poppler
-const info = await view.pageInfo(0);                        // page 0-based
-const img = await view.renderPage(0, info.widthPt, info.heightPt, 3);
-// img = { width, height, stride, format: 0, data: Buffer(RGBA8888) }
-view.close();
-
-const edit = await pdf.openEdit('D:/docs/demo.pdf');
-await edit.rotatePage(0, 90);           // 绝对角度 0/90/180/270
-await edit.deletePages([2]);            // 0-based 页数组
-await edit.insertBlankPage(1, 200, 300);
-await edit.beginBatch('批量');
-await edit.movePage(0, 1);
-await edit.endBatch();
-await edit.undo();
-await edit.save('D:/docs/out.pdf', { makeBackup: 1 });
-edit.close();
+parentPort.on('message', async (msg) => {
+  try {
+    if (msg.type === 'render') {
+      const view = await pdf.openView(msg.path, '', 0);       // 0 Auto / 2 MuPDF / 1 Poppler
+      const info = await view.pageInfo(msg.page);
+      const img = await view.renderPage(msg.page, Math.round(info.widthPt * msg.scale), Math.round(info.heightPt * msg.scale), 3);
+      view.close();
+      parentPort.postMessage({ id: msg.id, img }, [img.data.buffer]); // RGBA Buffer 可直接 transfer
+    }
+    // ... 编辑类指令见下方 M4/M5 用法
+  } catch (e) {
+    parentPort.postMessage({ id: msg.id, error: { code: e.code, message: e.message } });
+  }
+});
 ```
 
-- 加载路径解析：`index.js` 按 `SCPDF_ADDON_PATH` → `<sdk>/addon/scpdf_addon.node` → `js/` 同目录寻找插件；
-  并自动把 `SCPDF_BIN_DIR`、`<sdk>/bin`、插件所在目录加入 `process.env.PATH`（也可在宿主启动前自行设置）。
-- 渲染结果 `ImageView.data` 是紧凑 RGBA8888 Buffer（`stride = width * 4`，与 Canvas `ImageData` 字节序一致），
-  在 renderer 侧 `new ImageData(new Uint8ClampedArray(img.data), img.width, img.height)` → `ctx.putImageData`。
-- 生命周期与线程约定：每个句柄只在**同一个线程/worker**内创建与使用，避免多线程并发调用；
-  `PdfView/PdfEdit` 的 `close()` 幂等，`PdfEdit` 未保存的修改在 `close()` 时丢弃。
+编辑会话的典型节奏：`openEdit` → `renderPage` 预览 → 用户手势产生 **pt 坐标** → 调 `findText/addTextMarkup/addTextBox/...`
+→ 重新 `renderPage` 该页（工作副本直出，不落盘）→ `save` 或 `exportBuffer` → `close`。
+每一步都可 `undo/redo`；也可 `beginBatch('批注') … endBatch()` 把多次操作合成一步撤销。
+
+## M4/M5 能力与用法（2027-01-01 补齐）
+
+`PdfEdit` 新增方法（`PdfView` 新增 `getTextQuadsInRects(page, rects?)`）：
+
+```js
+// —— M4：查找 / 文本几何 / 标注 ——
+const hits = await edit.findText('合同', -1, false);        // page=-1 全部页；hits[].page 0-based；quads 为显示坐标
+await edit.addTextMarkup(hits[0].page, hits[0].quads, 0);   // 0 高亮 1 下划线 2 删除线 3 波浪线（也可用 pdf.MARKUP.*）
+
+const quads = await edit.getTextQuadsInRects(0, [{ x: 40, y: 60, w: 300, h: 40 }]); // rects 省略/null = 整页
+await edit.addTextMarkup(0, quads, pdf.MARKUP.UNDERLINE, { color: { r: 255, g: 0, b: 0 }, opacity: 0.8 });
+await edit.addTextAnnot(0, { x: 40, y: 120 }, '中文便签');           // 便签
+await edit.addFreeText(0, { x: 60, y: 180, w: 200, h: 50 }, '中文 FreeText 123', { fontSizePt: 14, color: 0xff0000 });
+await edit.addInk(0, [{ x: 100, y: 320 }, { x: 140, y: 290 }], null, { strokeWidthPt: 2 }); // 单笔画
+await edit.addInk(0, [                                             // 多笔画：二维点数组自动拍平 + 生成 strokeStarts
+  [{ x: 100, y: 360 }, { x: 180, y: 380 }],
+  [{ x: 120, y: 390 }, { x: 240, y: 350 }],
+]);
+await edit.addShape(0, pdf.SHAPE.RECT, { x: 100, y: 420, w: 160, h: 60 }, { strokeWidthPt: 2 }); // 0 线 1 箭头 2 矩形 3 椭圆
+const annots = await edit.listAnnotations(0);                      // [{ page, annotType, rect, content }]
+await edit.deleteAnnotation(0, annots.length - 1);                 // 按 listAnnotations(page) 的下标删
+
+// —— M5：文本框 / 图片 / 水印 / 字体 / 展平 ——
+const fm = await edit.resolveTextFont(0, '', '你好');              // ''=内置：status=5；'@document' 沿原文；'@name:xxx'；字体文件路径
+await edit.addTextBox(0, { x: 40, y: 200, w: 260, h: 60 }, 'M5文本框中文 Hello', {
+  fontPath: fm.token, fontSizePt: 14, color: { r: 0, g: 0, b: 0 }, alignment: 0, lineHeight: 1.2,
+  autoWrap: true, opacity: 1.0, backgroundRgb: 0xffffcc,
+});
+await edit.addImage(0, { x: 200, y: 60, w: 60, h: 60 }, 'D:/docs/logo.png', 0.8, true); // opacity<=0 用默认 1.0
+await edit.addWatermark({ text: '内部资料', opacity: 0.25, rotationDeg: -30 });          // pages 省略 = 全部页
+await edit.addWatermark({ imgPath: 'D:/docs/logo.png', tile: true, scale: 0.2 }, [0]);  // 指定 0-based 页
+await edit.flattenAnnotations([0], 0);   // POC：整页栅格化后清注解；含表单控件的页抛 INVALID_ARG（先 flattenForm）
+```
+
+要点：
+
+- **样式对象**：`AnnotStyle` / `TextStyle` / `WatermarkStyle` 的字段与 C 头同名（`fontSizePt`、`strokeWidthPt`、`opacity`、`rotationDeg`、
+  `alignment`、`lineHeight`、`autoWrap`、`backgroundRgb`、`fontPath`、`bold`、`color`…）；`color` 支持 `0xRRGGBB` 或 `{ r, g, b, a? }`，
+  `a` 缺省 255，`a: 0` 按 C 语义视为"未指定"用默认色。省略字段走 C API 预设默认（高亮 opacity 0.5、水印 0.3、水印旋转 -45 等）。
+- **字体令牌**：`resolveTextFont()` 返回的 `token`（`@resolved:<n>`）在当前文档版本内有效；`undo/redo` 后需重新解析。
+  `fontPath: '@document'` 表示"沿用该页原文字体"，缺字会整段回退并给出提示。
+- **错误码**：统一抛 `ScPdfError`，`e.code` 为 `PDF_EDIT_ERR_*` 负值；参数越界/样式非法为 `INVALID_ARG(-1)`，图片文件不存在为 `IO(-7)`。
+- **枚举常量**：`pdf.ANNOT_TYPE`（TEXT=0/FREETEXT=2/LINE=3/SQUARE=4/CIRCLE=5/HIGHLIGHT=8/UNDERLINE=9/SQUIGGLY=10/STRIKEOUT=11/INK=15…）、
+  `pdf.SHAPE`（LINE/ARROW/RECT/ELLIPSE）、`pdf.MARKUP`（HIGHLIGHT/UNDERLINE/STRIKEOUT/SQUIGGLY）。
+- **`@scpdf/pdf-core` 导出**：`CODE`、`ANNOT_TYPE`、`SHAPE`、`MARKUP`、`ScPdfError`、`PdfView`、`PdfEdit`、
+  `openView`、`openViewFromMemory`、`openEdit`、`openEditFromMemory`；方法签名见 `js/index.d.ts`。
 
 ## 线程模型（M3 原型限制）
 
@@ -83,18 +140,19 @@ edit.close();
 - **页码**：JS API 与插件统一 **0-based**（`PdfView_*` C API 的 1-based 只在插件内部换算）。
 - **坐标**：页面显示坐标 pt、左上原点，已含 `/Rotate` 与 CropBox；`PdfView.findText()` 返回的 `hits[].page` 为 0-based，`quads` 为显示坐标。
 - **渲染尺寸**：`renderPage(page, widthPx, heightPx, flags)` 的 `widthPx/heightPx` 为目标像素尺寸，由宿主按缩放 × devicePixelRatio 算好传入。
-  `flags` 默认 `3`（bit0 含注释、bit1 抗锯齿）。
-- **`PdfEdit.renderPage` 的原型实现**：通过 `exportBuffer({encryptMode:1, makeBackup:0})` 导出当前内存工作副本 →
-  `openViewFromMemory` → `viewRenderPage` → 关闭临时视图，不落盘；C API 的 `PdfEdit_RenderPage` 仍是桩（M6 落地直接工作副本渲染）。
+  `flags` 默认 `3`（bit0 含注释、bit1 抗锯齿）。编辑态用 `PdfEdit.renderPage`（直接调 `PdfEdit_RenderPage` 渲染工作副本，不落盘）。
 
 ## API 与错误码
 
-- `@scpdf/pdf-core` 导出：`CODE`、`ScPdfError`、`PdfView`、`PdfEdit`、`openView`、`openViewFromMemory`、`openEdit`、`openEditFromMemory`；
+- `@scpdf/pdf-core` 导出：`CODE`、`ANNOT_TYPE`、`SHAPE`、`MARKUP`、`ScPdfError`、`PdfView`、`PdfEdit`、`openView`、`openViewFromMemory`、`openEdit`、`openEditFromMemory`；
   方法签名见 `js/index.d.ts`。
 - 所有原生失败统一抛 `ScPdfError`，`error.code` 为 `PDF_EDIT_ERR_*` 负值：
   `INVALID_ARG=-1`、`NOT_OPEN=-2`、`PASSWORD=-3`、`BAD_PASSWORD=-4`、`PERMISSION=-5`、`UNSUPPORTED=-6`、
   `IO=-7`、`CORRUPT=-8`、`CANCELLED=-9`、`OOM=-10`、`STATE=-11`、`BUSY=-12`、`INTERNAL=-13`。
-- 已知限制（与 C API 一致）：`PdfEdit_SetPasswords` 尚未实现；`maxSnapshotBytes` 参数未启用；N-API 插件目前只覆盖 M3 页面/撤销保存、v2 预览查找和 M6 表单/RenderPage/exportBuffer；M4 编辑侧 `FindText/GetTextQuadsInRects/Add*` 标注与 M5 `AddTextBox/AddImage/AddWatermark/FlattenAnnotations/ResolveTextFont` 尚未暴露原生/JS 方法（需在 M7 最终版补齐）。
+- 已知限制（与 C API 一致）：`PdfEdit_SetPasswords` 尚未实现；`maxSnapshotBytes` 参数未启用；
+  `PdfEdit_ChangedCallback/ProgressCallback/SetTool/GetTool` 与预览联动（`BindPreview` 等）属 Qt 宿主能力，Electron 插件不暴露；
+  M7 的脱敏/改字/优化接口仍为 `UNSUPPORTED` 桩，插件也未暴露。
+- M4/M5 本轮的 JS 冒烟覆盖见 `tests/smoke_electron_sdk.cjs`（92 项通过）。
 
 ## Vue3 最小示例
 
@@ -108,5 +166,6 @@ npm start
 ```
 
 示例主进程只做窗口/IPC，`worker.cjs` 在 `utilityProcess` 中调用 SDK，`renderer/app.js` 把 RGBA Buffer 画到 `<canvas>`，
-演示打开/翻页/旋转/删页/插空白页/撤销/重做/另存为。尚未在真实 Electron 中做自动化回归（M3 以 `node tests/smoke_electron_sdk.cjs`
-验证同一 N-API 插件的加载与全链路）。
+演示打开/翻页/旋转/删页/插空白页/撤销/重做/另存为/表单字段/展平表单。
+**未做真实 Electron 自动化回归**（Node 冒烟只验证同一 N-API 插件的加载与全链路）；Vue3 示例仅作最小参考，
+你的实际项目里建议按「宿主项目接入」一节的 worker 结构自行组织，前端用 `index.d.ts` 的类型做 TS 校验。

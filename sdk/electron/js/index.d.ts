@@ -1,4 +1,4 @@
-// @scpdf/pdf-core 类型声明（scChatPdf v3 Headless/Edit C API，M3 原型）
+// @scpdf/pdf-core 类型声明（scChatPdf v3 Headless/Edit C API，M3 原型 + M4/M5 暴露）
 // 约定：所有 page 均为 0-based；坐标为页面显示坐标 pt（左上原点，已含 /Rotate 与 CropBox）；
 // 错误统一抛 ScPdfError（code 为 PDF_EDIT_ERR_* 负值）。
 
@@ -18,6 +18,30 @@ export const CODE: Readonly<{
   BUSY: -12;
   INTERNAL: -13;
 }>;
+
+/** 与 listAnnotations() 返回的 annotType 同口径（MuPDF pdf_annot_type） */
+export const ANNOT_TYPE: Readonly<{
+  TEXT: 0;
+  LINK: 1;
+  FREETEXT: 2;
+  LINE: 3;
+  SQUARE: 4;
+  CIRCLE: 5;
+  POLYGON: 6;
+  POLYLINE: 7;
+  HIGHLIGHT: 8;
+  UNDERLINE: 9;
+  SQUIGGLY: 10;
+  STRIKEOUT: 11;
+  INK: 15;
+  WIDGET: 20;
+}>;
+
+/** addShape 的 shape 取值 */
+export const SHAPE: Readonly<{ LINE: 0; ARROW: 1; RECT: 2; ELLIPSE: 3 }>;
+
+/** addTextMarkup 的 kind 取值 */
+export const MARKUP: Readonly<{ HIGHLIGHT: 0; UNDERLINE: 1; STRIKEOUT: 2; SQUIGGLY: 3 }>;
 
 export class ScPdfError extends Error {
   constructor(code: number, message?: string);
@@ -81,6 +105,96 @@ export interface FormFieldInfo {
   value: string;
 }
 
+export interface Color {
+  r: number;
+  g: number;
+  b: number;
+  /** 0~255；缺省 255。a=0 表示“未指定”，由 C API 用默认色 */
+  a?: number;
+}
+
+/** 颜色入参：0xRRGGBB 整数或 {r,g,b,a?} */
+export type ColorInput = Color | number;
+
+/** 标注样式（PdfEdit_AnnotStyle）；未提供的字段用该标注类型的预设默认 */
+export interface AnnotStyle {
+  color?: ColorInput;
+  /** 形状填充色；不传或 a=0 不填充 */
+  interiorColor?: ColorInput;
+  strokeWidthPt?: number;
+  /** 0 或缺省 = 预设默认（高亮 0.5，其余 1.0） */
+  opacity?: number;
+  dash?: boolean | 0 | 1;
+  fontSizePt?: number;
+  alignment?: 0 | 1 | 2;
+  rotationDeg?: number;
+  /** 仅 FreeText/文本框生效：''（内置中文字体）/'@document'/'@name:xxx'/'@resolved:n'/字体文件路径 */
+  fontPath?: string;
+  bold?: boolean | 0 | 1;
+}
+
+/** 文本框样式（PdfEdit_TextStyle） */
+export interface TextStyle {
+  /** ''（内置中文字体）、'@document'、'@name:<字体名>'、'@resolved:<n>' 或 TTF/OTF/TTC 路径 */
+  fontPath?: string;
+  /** 默认 12 */
+  fontSizePt?: number;
+  color?: ColorInput;
+  bold?: boolean | 0 | 1;
+  alignment?: 0 | 1 | 2;
+  /** 行高倍数，默认 1.2 */
+  lineHeight?: number;
+  /** 默认 1.0；(0,1] 为实际透明度 */
+  opacity?: number;
+  /** 默认 true */
+  autoWrap?: boolean | 0 | 1;
+  /** 默认 -1（无背景）；否则 0xRRGGBB */
+  backgroundRgb?: number;
+}
+
+/** 水印样式（PdfEdit_WatermarkStyle）：text 与 imgPath 必须二选一 */
+export interface WatermarkStyle {
+  text?: string;
+  imgPath?: string;
+  /** 文字水印字号，默认 36 */
+  fontSizePt?: number;
+  color?: ColorInput;
+  /** 默认 0.3 */
+  opacity?: number;
+  /** 旋转角，默认 -45；显式传 0 为水平 */
+  rotationDeg?: number;
+  /** 0 居中单个 1 平铺 */
+  tile?: boolean | 0 | 1;
+  /** 图片水印缩放，默认 0.35 */
+  scale?: number;
+  /** 0 内容之上 1 内容之下 */
+  behindContent?: boolean | 0 | 1;
+}
+
+/** 注解信息（listAnnotations 返回） */
+export interface AnnotInfo {
+  /** 0-based；跨页字段为 -1 */
+  page: number;
+  /** 见 ANNOT_TYPE */
+  annotType: number;
+  rect: Rect;
+  content: string;
+}
+
+/** 字体解析结果（resolveTextFont 返回） */
+export interface FontMatchInfo {
+  /** 0 复用嵌入 1 部分可用 2 外部同名 3 近似替换 4 自定义字体文件 5 内置字体 */
+  status: 0 | 1 | 2 | 3 | 4 | 5;
+  coversAll: boolean;
+  embedded: boolean;
+  missingGlyphCount: number;
+  matchScore: number;
+  fontName: string;
+  /** 可直接作为 TextStyle.fontPath 传入的令牌 "@resolved:<n>" */
+  token: string;
+  message: string;
+}
+
 export interface SaveOptions {
   /** 0=Auto 1=Full 2=Incremental */
   mode?: 0 | 1 | 2;
@@ -105,6 +219,8 @@ export class PdfView {
   setEngine(engine: 0 | 1 | 2): Promise<string>;
   renderPage(page: number, widthPx: number, heightPx: number, flags?: number): Promise<ImageView>;
   findText(query: string, page?: number, caseSensitive?: boolean): Promise<TextHit[]>;
+  /** 页面文本行 quads：rects 省略/null = 整页 */
+  getTextQuadsInRects(page: number, rects?: Rect[] | null): Promise<Quad[]>;
   close(): void;
 }
 
@@ -136,6 +252,49 @@ export class PdfEdit {
   listFormFields(): Promise<FormFieldInfo[]>;
   setFormFieldValue(name: string, value: string): Promise<void>;
   flattenForm(flags?: number): Promise<void>;
+
+  // ---- M4：查找 / 文本几何 / 标注 ----
+
+  /** 编辑态查找文本：page -1 = 全部页，否则 0-based；返回的 quads 可直接回传 addTextMarkup */
+  findText(query: string, page?: number, caseSensitive?: boolean): Promise<TextHit[]>;
+  /** 页面文本行 quads：rects 省略/null = 整页 */
+  getTextQuadsInRects(page: number, rects?: Rect[] | null): Promise<Quad[]>;
+  /** 文本标注：kind 见 MARKUP */
+  addTextMarkup(page: number, quads: Quad[], kind?: 0 | 1 | 2 | 3, style?: AnnotStyle | null): Promise<void>;
+  /** 便签/文本注解：at = {x,y} 显示坐标 */
+  addTextAnnot(page: number, at: Point, text: string, style?: AnnotStyle | null): Promise<void>;
+  /** 自由文本（支持中文，自包含 AP） */
+  addFreeText(page: number, rect: Rect, text: string, style?: AnnotStyle | null): Promise<void>;
+  /** 手绘/签名：平铺点 + strokeStarts，或直接传二维点数组 strokes[][] */
+  addInk(
+    page: number,
+    points: Point[] | Point[][],
+    strokeStarts?: number[] | null,
+    style?: AnnotStyle | null
+  ): Promise<void>;
+  /** 形状：shape 见 SHAPE */
+  addShape(page: number, shape: 0 | 1 | 2 | 3, rect: Rect, style?: AnnotStyle | null): Promise<void>;
+  /** 列举注解：page -1 = 全部页，否则 0-based */
+  listAnnotations(page?: number): Promise<AnnotInfo[]>;
+  /** 删除注解：annotIndex 为 listAnnotations(page) 返回数组的下标 */
+  deleteAnnotation(page: number, annotIndex: number): Promise<void>;
+
+  // ---- M5：文本框 / 图片 / 水印 / 展平 / 字体解析 ----
+
+  addTextBox(page: number, rect: Rect, text: string, style?: TextStyle | null): Promise<void>;
+  addImage(page: number, rect: Rect, imgPath: string, opacity?: number, keepAspect?: boolean): Promise<void>;
+  /** 水印：pages 为 0-based 页数组，null/空 = 全部页 */
+  addWatermark(style: WatermarkStyle, pages?: number[] | null): Promise<void>;
+  /** 展平注解（POC）：含表单控件的页抛 INVALID_ARG（先 flattenForm） */
+  flattenAnnotations(pages?: number[] | null, flags?: number): Promise<void>;
+  /** 解析"和原文一样"的字体，token 可回填 TextStyle.fontPath */
+  resolveTextFont(
+    page: number,
+    fontRequest?: string,
+    text?: string,
+    rect?: Rect | null
+  ): Promise<FontMatchInfo>;
+
   close(): void;
 }
 
