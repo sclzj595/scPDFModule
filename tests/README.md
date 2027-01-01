@@ -227,3 +227,20 @@ editAddTextBox/editAddImage/editAddWatermark/editFlattenAnnotations/editResolveT
   resolveTextFont 三种状态、addTextBox 三种字体来源、PNG 图片、文字/多行/图片平铺水印、各项 INVALID_ARG/IO 错误码、保存后重开搜索）。
 - 未改动：DLL 本身（C API 早已实现并四预设门禁通过）、其他预设产物、`tests/smoke_v3_*.py` 均无需变化。
 - 说明：Electron/Vue3 真实窗口联调仍无自动化（需桌面目视）；`ChangedCallback/ProgressCallback/SetTool/GetTool/BindPreview` 属 Qt 宿主能力，不经 N-API 暴露。
+
+## v1.2.0 冻结基线回归记录（2027-01-01，M0~M6 收口）
+
+版本号 `1.1.0`→`1.2.0`（CMake / Electron 包 / SDK 配置包）后，四预设增量全量重编（`qt65-mingw` / `qt515-mingw` 各 44 目标，`qt65-msvc` / `qt515-msvc` 各 46 目标；`qt65-msvc` 含 `scpdf_addon` 与 Electron SDK 重新打包），全部 rc=0。
+
+| 预设 | smoke_v3_m2.py | smoke_v3_m4.py | smoke_v3_m5.py | smoke_v3_m6.py | check_exports.py |
+|---|---|---|---|---|---|
+| `qt65-mingw` | 172/172 | 149/149 | 144/144 | 154/154 | 99 导出，v2 基线 24/24、v3 声明 75/75 |
+| `qt515-mingw` | 172/172 | 149/149 | 144/144 | 154/154 | 99 导出，v2 基线 24/24、v3 声明 75/75 |
+| `qt65-msvc` | 172/172 | 149/149 | 144/144 | 154/154 | 99 导出，v2 基线 24/24、v3 声明 75/75 |
+| `qt515-msvc` | 172/172 | 149/149 | 144/144 | 154/154 | 99 导出，v2 基线 24/24、v3 声明 75/75 |
+
+- **Electron SDK**：`node tests/smoke_electron_sdk.cjs --sdk dist/scpdf-sdk-electron-win-x64` **92 passed, 0 failed**
+  （打包产物 `js/package.json` 与 `scChatPdfConfig*.cmake` 版本均为 `1.2.0`）。
+- **冻结范围**：M0~M6 已实现的 C API（`scChatPdfEditApi.h` 75 声明）与 Electron SDK（`@scpdf/pdf-core`）随 tag `v1.2.0` 冻结，只允许追加；
+  M7 桩（`RedactRects/RedactQuads/RedactSearchText/ReplaceText/Optimize/SetPasswords`）签名在 `v3.0` 前暂定。详见 `docs/EDIT_V3_SCHEDULE.md §6`。
+- **仍为人工项**：viewer GUI 工具菜单/表单弹框与 Electron/Vue3 真实窗口联调需桌面目视（自动化仍只覆盖无头 C API 与 Node N-API 链路）。

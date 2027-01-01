@@ -1,4 +1,4 @@
-# scpdf Electron SDK（Windows x64，v1.1.0 / M4~M6 已暴露）
+# scpdf Electron SDK（Windows x64，v1.2.0 / M0~M6 已冻结）
 
 `dist/scpdf-sdk-electron-win-x64/` 是基于 `qt65-msvc` 构建产物打包的 Electron 宿主 SDK：
 通过 N-API 原生插件把 scChatPdf 的 v3 Headless/Edit C API（`PdfView_*` / `PdfEdit_*`）暴露给 Node/Electron，

@@ -7,6 +7,10 @@
 // 冻结约定（与 v2 一致的 ABI 规则）：
 //   1. 纯 C ABI，仅新增导出符号，不删改既有符号；v2 头 scChatPdfApi.h 保持字节级冻结。
 //   2. 本头文件自 v3.0 冻结（tag v3.0）之后只允许追加，不得改签名/语义。
+//      里程碑冻结（tag v1.2.0，2027-01-01）：M0~M6 已落地的接口（PdfView_* 与 M1~M6 的
+//      PdfEdit_*）自 v1.2.0 起同样只允许追加；仍为桩的 M7 接口（PdfEdit_RedactRects/
+//      RedactQuads/RedactSearchText/ReplaceText/Optimize、PdfEdit_SetPasswords）签名在
+//      v3.0 冻结前仍可能调整，调用方请按返回值 PDF_EDIT_ERR_UNSUPPORTED 做兼容分支。
 //   3. 结构体首字段固定 { int structSize; int version; }，调用方填
 //      sizeof(结构体) 与 PDF_EDIT_API_VERSION；DLL 按 structSize 做兼容读取。
 //   4. DLL 返回的内存（hits/quads/fields/annotations/buffer）必须用配套的
@@ -48,6 +52,7 @@
 //  @author  lzj  2026-12-31（M5 实现文本框/图片/水印/展平 POC，追加 PdfEditFontMatchInfo 与 ResolveTextFont）
 //  @author  lzj  2026-12-31（M6 实现表单字段/渲染/预览联动/工具模式/回调，仅更新实现状态注释）
 //  @author  lzj  2027-01-01（Electron N-API 补齐 M4/M5 暴露，仅更新实现状态注释）
+//  @author  lzj  2027-01-01（M0~M6 冻结基线 tag v1.2.0，仅补冻结约定说明）
 // ============================================================================
 
 #include "scChatPdfApi.h"

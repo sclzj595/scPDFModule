@@ -319,7 +319,7 @@ set_target_properties(NewApp PROPERTIES
   BUILD_RPATH "${scChatPdf_BIN_DIR}")  # Windows 宿主可改用 POST_BUILD 拷 DLL 或 PATH 指向 bin
 ```
 
-配置包变量：`scChatPdf_VERSION`（1.1.0）、`scChatPdf_INCLUDE_DIR`、`scChatPdf_BIN_DIR`、`scChatPdf_LIBRARY`、`scChatPdf_DLL`、
+配置包变量：`scChatPdf_VERSION`（1.2.0）、`scChatPdf_INCLUDE_DIR`、`scChatPdf_BIN_DIR`、`scChatPdf_LIBRARY`、`scChatPdf_DLL`、
 `scChatPdf_QT_SUFFIX`（qt65/qt515）、`scChatPdf_TOOLCHAIN`（mingw/msvc）；imported target 自动附带 MSVC `/utf-8`
 （公开头含 UTF-8 中文注释）。宿主还需保证运行时能加载 `bin/` 下 `scChatPdf_qtXX.dll` 与 Qt/MuPDF/Poppler DLL（复制或加入 PATH）。
 

@@ -2,7 +2,7 @@
 
 面向 Qt 桌面/嵌入端应用的 **PDF 预览与 HTML 导出模块**：以 `C API 动态库（DLL） + 单头文件` 的形式提供给宿主（如 scChat）集成，同时自带一个仅通过 C API 调用的独立预览器 `scChatPdfViewer` 用于联调与验证。
 
-- 当前版本：`scChatPdf 1.1.0`（C API v2.0.0 已冻结；v3 `PdfView_*` / `PdfEdit_*` Phase 1 已可用）
+- 当前版本：`scChatPdf 1.2.0`（C API v2.0.0 已冻结；v3 `PdfView_*` / `PdfEdit_*` M0~M6 已落地并随 `v1.2.0` 冻结，M7 脱敏/改字/优化待启动）
 - 语言/标准：C++17（对外为纯 C ABI）
 - 支持矩阵：Qt 5.15.2 / Qt 6.5.3 × MinGW（GCC 8.1 / 11.2）/ MSVC 2019 x64（Windows），Linux 方向预留
 

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(scChatPdf VERSION 1.1.0 LANGUAGES CXX)
+project(scChatPdf VERSION 1.2.0 LANGUAGES CXX)
 
 # 工具链后缀：SDK 目录名与产物区分（qt65-mingw / qt65-msvc）
 if(MSVC)

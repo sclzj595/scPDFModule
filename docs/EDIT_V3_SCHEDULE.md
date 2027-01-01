@@ -41,6 +41,7 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 > - M3 遗留：Electron SDK 为同步 N-API 原型（JS 方法 Promise 形态，须在 utilityProcess 调用）；Vue3 示例未做真实 Electron 自动化回归；`PdfEdit_RenderPage` 已随 M6 落地（`PdfEdit.renderPage` 改为原生调用）；`PdfEdit_SetPasswords` 仍为 UNSUPPORTED 桩、`maxSnapshotBytes` 未启用。
 > - **2027-01-01 M4~M6 Windows 端门禁闭环（分支 `feat/v3-m4-find-annot`，已合并 `main`）**：四个预设 `qt65-mingw` / `qt515-mingw` / `qt65-msvc` / `qt515-msvc` 清理重建全部通过；`smoke_v3_m2.py` 172/172、`smoke_v3_m4.py` 149/149、`smoke_v3_m5.py` 144/144、`smoke_v3_m6.py` 154/154；`check_exports.py` 四预设均 99 导出（v2 基线 24/24、声明 24+75 全在）；`qt65-msvc` 开启 `SC_PDF_BUILD_ELECTRON_ADDON=ON` 编出 `scpdf_addon.node`，`smoke_electron_sdk.cjs` 40/40。本轮实跑暴露并修复：① CMake 字体路径变量名拼写不一致（`SC_PDF_FONT_RESOURCE_DIR_CMAKE`→`SCPDF_FONT_RESOURCE_DIR_CMAKE`）导致配置直接失败；② `PdfEdit_AddFreeText` 对 MuPDF FreeText 注解写 `/IC` 抛异常（改由自包含 `/AP` 绘制背景）；③ MSVC 下 `windows.h` 的 `max` 宏展开 `std::max` 编译失败；④ 编辑内核直接引用 MinGW `libmupdf.dll` 导出的 `FZ_DATA` 常量（`fz_identity`/`fz_empty_rect`）在 `qt515-msvc` 读到垃圾值，导致 `PdfEdit_RenderPage` 全白与嵌入字体缺字统计误判，统一改用 `geom::identityMatrix()/emptyRect()`；⑤ `MuPdfDocument::search` 改走 `fz_match_page_cb` 支持大小写敏感，修复 `PdfView_FindText` 旋转页大小写搜索 0 命中。**M7 按用户决定暂缓**（脱敏/改字/优化/v3.0 冻结暂不启动）。
 > - **2027-01-01 Electron N-API 暴露补齐 M4/M5（main）**：`sdk/electron/addon/scpdf_addon.cpp` 新增 15 个 N-API 方法（`viewGetTextQuadsInRects`、`editFindText/editGetTextQuadsInRects/editAddTextMarkup/editAddTextAnnot/editAddFreeText/editAddInk/editAddShape/editListAnnotations/editDeleteAnnotation/editAddTextBox/editAddImage/editAddWatermark/editFlattenAnnotations/editResolveTextFont`），`@scpdf/pdf-core` 增加对应 async 方法、类型声明与 `ANNOT_TYPE/SHAPE/MARKUP` 枚举；`qt65-msvc` 重编 `scpdf_addon` 并重新打包 `dist/scpdf-sdk-electron-win-x64/`，`tests/smoke_electron_sdk.cjs` 扩充至 92 项全过。DLL/C API 未改动。仍待人工：Electron/Vue3 真实窗口联调（无自动化，宿主实际项目另行集成）。
+> - **2027-01-01 M0~M6 冻结基线 `v1.2.0`**：版本号 `1.1.0`→`1.2.0`（CMake / Electron 包 / SDK 配置包）；`scChatPdfEditApi.h` 写明里程碑冻结规则（M0~M6 只允许追加，M7 桩签名 v3.0 前暂定）；四预设重编通过，`smoke_v3_m2/m4/m5/m6` = 172/149/144/154 全过、`check_exports.py` 四预设 99 导出全过、`smoke_electron_sdk.cjs` 92/92；打 annotated tag `v1.2.0`。冻结范围与已知限制见本文档 §6，M7 待启动。
 > - **2026-12-31 静态复审与 M4/M5 缺陷修复（云主机工作区，分支 `feat/v3-m4-find-annot`，未提交）**：修复 M5 嵌入字体复用在本页字体字典未初始化/跨页复制失败的 P0；`@document` 支持全文档扫描嵌入字体（含仅未嵌入字体页与空白页）并修正 PARTIAL `missingGlyphCount` 返回原嵌入子集缺字数；FreeText 中文改用嵌入/OFL 字体并手写自包含 AP，AP 外观流走 `pa.top` 显示坐标变换修复旋转/CropBox 页竖排错位；`FlattenAnnotations` 对 flags≠0 与含 Widget 页返回 `INVALID_ARG`（不破坏 `/AcroForm`）；`opacity=0` 默认语义写入头文件注释；`MuPdfDocument::openInternal` 补 `fz_stream` 释放；文本行几何改用定向 `PdfTextQuad` 并修复 `PdfView_FindText` 旋转页二次坐标变换。M4/M5 smoke 与本文档同步更新（新增嵌入复用实际绘制/跨页、旋转页 FreeText/文本框、Widget 拒绝等用例）；纯 MuPDF harness 36 项通过并用 PyMuPDF 独立复核产物；M6 专项复审问题（预览刷新/回调/表单跨页/Qt overlay 等）待用户确认 M5 复测通过后再进入。
 
 ### M0 地基（已完成）
@@ -162,3 +163,19 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 4. 构建：对应 Qt/工具链预设构建通过，SDK 目录与导出清单更新。
 5. 文档：更新 README / 方案文档 / 使用示例；破坏性或有损功能写清限制。
 6. 提交：小步提交记录清晰，里程碑验收后合并 `main` 并打对应 tag。
+
+---
+
+## 6. 冻结基线记录：`v1.2.0`（M0~M6 收口，2027-01-01）
+
+> 状态：**已冻结**。`main` 以 tag `v1.2.0` 为 M0~M6 交付基线；M7（脱敏/改字/优化/v3.0 冻结）待用户启动时再开，启动前不改本基线。
+
+| 项 | 内容 |
+|---|---|
+| 版本号 | `CMakeLists.txt` `project(scChatPdf VERSION 1.2.0)`；`sdk/electron/js/package.json` `1.2.0`；SDK 配置包 `scChatPdfConfigVersion.cmake` / `scChatPdfConfig.cmake` 均为 `1.2.0`；产物名/导出名不变（`scChatPdf_qt65.dll` / `scChatPdf_qt515.dll`） |
+| 冻结范围 | ① C API：`include/scChatPdfApi.h`（v2，24 声明，字节级冻结）+ `include/scChatPdfEditApi.h`（v3，75 声明，M1~M6 已实现接口签名/语义冻结，只允许追加）；DLL 导出 99 个（`PdfModule_*` 26 + `PdfEdit_*`/`PdfView_*` 73）<br>② Qt SDK 布局：`dist/scChatPdf-sdk-<qt>-<toolchain>/`（include/lib/bin + 运行时 DLL + share/poppler + scChatPdf.ini + CMake 配置包）<br>③ Electron SDK：`dist/scpdf-sdk-electron-win-x64/`（`addon/scpdf_addon.node` 52 个 N-API 方法 + `@scpdf/pdf-core` JS/TS 包装含 M4/M5/M6 + Vue3 示例） |
+| 门禁结果 | 四预设（`qt65-mingw`/`qt515-mingw`/`qt65-msvc`/`qt515-msvc`）在版本号变更后增量全量重编通过（各 44/46 目标，`qt65-msvc` 含 `scpdf_addon` 与 Electron SDK 重新打包）；`smoke_v3_m2.py` 172/172、`smoke_v3_m4.py` 149/149、`smoke_v3_m5.py` 144/144、`smoke_v3_m6.py` 154/154（四预设一致）；`check_exports.py` 四预设全过（v2 基线 24/24、v3 声明 75/75 全导出）；`smoke_electron_sdk.cjs` 92/92 |
+| 冻结的已知限制 / 遗留 | ① M7 桩仍返回 `PDF_EDIT_ERR_UNSUPPORTED`：`PdfEdit_RedactRects/RedactQuads/RedactSearchText`、`PdfEdit_ReplaceText`、`PdfEdit_Optimize`、`PdfEdit_SetPasswords`（可用 `Save` 的 `encryptMode=2` 选项重设密码）<br>② `SetHistoryLimit` 的 `maxSnapshotBytes` 仍为预留参数（仅按步数封顶）<br>③ `FlattenAnnotations` 为整页 2 倍栅格化 POC、`FlattenForm` 仅矢量烘焙；`REDACT_RECT` 工具在 Qt overlay 只出选区不脱敏<br>④ Electron N-API 仍为同步调用（JS 方法 Promise 形态），须放 `utilityProcess`；不暴露 `Changed/ProgressCallback`、`SetTool/GetTool`、`BindPreview`、`PdfModule_Preview_*`（Qt 宿主能力）<br>⑤ Electron/Vue3 真实窗口联调与 viewer GUI 工具菜单人工目视未自动化 |
+| 冻结后解冻条件 | 仅当启动 M7 并发布 `v3.0` 时解除；M7 实现期间只允许在现有冻结接口上**追加**，不得改 M0~M6 已冻结的签名/语义。M7 桩签名在 `v3.0` 前仍暂定 |
+| 新增 tag | `v1.2.0`（annotated tag，指向冻结提交） |
+
