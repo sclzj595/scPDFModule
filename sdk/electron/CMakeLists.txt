@@ -32,13 +32,25 @@ endif()
 
 message(STATUS "Electron addon: node include=${SC_PDF_NODE_INCLUDE_DIR}, lib=${SC_PDF_NODE_LIB}")
 
-add_library(scpdf_addon MODULE addon/scpdf_addon.cpp)
+add_library(scpdf_addon MODULE
+  addon/scpdf_addon.cpp
+  # Windows 延迟加载钩子：node.lib 导入表指向 node.exe，Electron 下需重定向到当前进程镜像
+  # （node-gyp 默认编译到每个原生插件里的 win_delay_load_hook.cc）
+  addon/win_delay_load_hook.cc
+)
 target_include_directories(scpdf_addon PRIVATE
   "${SC_PDF_NODE_INCLUDE_DIR}"
   "${PROJECT_SOURCE_DIR}/include"
 )
-target_compile_definitions(scpdf_addon PRIVATE NODE_GYP_MODULE_NAME=scpdf_addon)
-target_link_libraries(scpdf_addon PRIVATE scChatPdf "${SC_PDF_NODE_LIB}")
+target_compile_definitions(scpdf_addon PRIVATE
+  NODE_GYP_MODULE_NAME=scpdf_addon
+  HOST_BINARY="node.exe"
+)
+target_link_libraries(scpdf_addon PRIVATE scChatPdf "${SC_PDF_NODE_LIB}" delayimp)
+if(MSVC)
+  # node.lib 的全部导入改为延迟加载，由 win_delay_load_hook 解析到宿主进程（Node / Electron 通用）
+  target_link_options(scpdf_addon PRIVATE "/DELAYLOAD:node.exe" "/IGNORE:4199")
+endif()
 
 set_target_properties(scpdf_addon PROPERTIES
   PREFIX ""
