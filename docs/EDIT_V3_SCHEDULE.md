@@ -46,7 +46,8 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 
 > - **2027-01-02 收尾修复与 Electron 真实进程 E2E（已推送 main `4109a55` 及其后提交）**：`PdfEdit_CommitInlineText` 段落回流修复（片段溢出升级整行、几何顺序选行/正序写回、行距取相邻行中位数、origin.y 对齐基线、layoutLines 折行丢空格修复）并补 `smoke_v3_m7.py` r18/r19（340/340）；重编 `scpdf_addon.node` 同步 `dist/scpdf-sdk-electron-win-x64`（DLL 与 `scChatPdf-sdk-qt65-msvc` 一致、含字体资源），`smoke_electron_sdk.cjs` 115/115；新增 `tests/electron_e2e` + `tests/smoke_electron_app.cjs`（Playwright `_electron` 驱动真实 Electron 33.4.11：打开/渲染/就地改字回流/界面拖拽脱敏/撤销重做/另存重开 35 项 + 打包 Vue3 示例 4 项）39/39 通过。
 > - **2027-01-02 异步渲染接入预览控件（main）**：`PdfRenderWorker/Service` 补内存流打开（`openFromMemory`）、打开代次过滤、请求序号取消（排队旧请求直接跳过）与 `invalidatePage`；修复跨线程 `m_doc` 指针竞态与「先登记新序号再 requestCancel」导致新页被误取消的时序问题。`PdfPreviewWidget` 接入 `PdfRenderService`：后台线程打开路径/内存文档、页图串行队列、首帧占位→`pageReady` 贴图、翻页/缩放/换文档取消过期请求、`PdfRenderLimits` 生效；编辑工作副本仍主线程同步渲染，`refreshDirtyPages` 同时失效控件/服务页缓存。新增 `tests/qt_preview_async_test.cpp`（`-DSC_PDF_BUILD_TESTS=ON`，离屏 Qt）44/44 通过；既有门禁 m2 172 / m4 149 / m5 144 / m6 156 / m7 340、`check_exports` 102 导出、`smoke_electron_sdk.cjs` 115 全过，Electron SDK 产物已同步。
-> - 剩余路线图：① v2 `Preview_SearchText` 高亮定位 ② `FlattenAnnotations` 生产化 + 脱敏深层过滤 ③ HTML 导出依赖治理（按序推进）。
+> - **2027-01-02 搜索高亮定位（main）**：`PdfPreviewWidget` 新增搜索命中缓存与高亮绘制（当前命中橙框强调、其余半透明黄色），v2 `PdfModule_Preview_SearchText` 保持“返回是否命中”语义并升级为命中高亮 + 自动滚动定位到首个命中；新增 6 个 `v3.0` 冻结后追加符号 `PdfModule_Preview_SearchHighlight`（返回命中数并定位）/`SearchGetHitCount`/`SearchGetCurrentHit`/`SearchPrev`/`SearchNext`/`SearchClear`（上下导航跨页循环、单页/连续模式均居中滚动），换文档/重载/进入或退出编辑/脏页刷新自动清空搜索状态；Poppler 未旋转坐标按页面 /Rotate 与 CropBox 换算为显示坐标并裁剪归一化。扩展 `tests/qt_preview_async_test.cpp` 至 70 项（搜索命中/高亮像素/上下循环/清除/连续模式滚动）、`tests/smoke_v3_m6.py` 增至 164 项（未 Attach 预览时 6 接口安全返回）；门禁：`check_exports.py` 108 导出（声明 24+84 全命中）、m2 172 / m4 149 / m5 144 / m6 164 / m7 340、Qt 70/70、`smoke_electron_sdk.cjs` 115，Electron SDK 产物已同步。
+> - 剩余路线图：① `FlattenAnnotations` 生产化 + 脱敏深层过滤 ② HTML 导出依赖治理（按序推进）。
 
 ### M0 地基（已完成）
 
@@ -192,3 +193,4 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 - `PdfEdit_SetHistoryLimit` 的 `maxSnapshotBytes` 字节预算 FIFO、长任务 `BUSY(-12)` 重入保护、`InsertPdf`/`Save` 进度取消随本次一并生效；
 - Electron 插件新增 6 个 M7 方法（`editRedactRects/editRedactQuads/editRedactSearchText/editReplaceText/editOptimize/editSetPasswords`）；
 - 版本号 1.3.0（`CMakeLists.txt` / `sdk/electron/js/package.json` / README / 对接文档），tag：`v3.0`。
+- `v3.0` 之后按“只追加不改既有签名”追加 6 个预览搜索接口（`PdfModule_Preview_SearchHighlight`/`SearchGetHitCount`/`SearchGetCurrentHit`/`SearchPrev`/`SearchNext`/`SearchClear`），当前导出 **108**（v2 24 + v3 78 + 追加 6）。

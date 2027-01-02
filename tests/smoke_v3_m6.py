@@ -178,6 +178,12 @@ def bind(dll):
        [H, ctypes.c_void_p, ctypes.c_int, errp, ctypes.c_int])
     fn("PdfModule_Preview_ReloadFromMemory", ctypes.c_int,
        [H, ctypes.c_void_p, ctypes.c_int, errp, ctypes.c_int])
+    fn("PdfModule_Preview_SearchHighlight", ctypes.c_int, [H, ctypes.c_char_p])
+    fn("PdfModule_Preview_SearchGetHitCount", ctypes.c_int, [H])
+    fn("PdfModule_Preview_SearchGetCurrentHit", ctypes.c_int, [H])
+    fn("PdfModule_Preview_SearchPrev", ctypes.c_int, [H])
+    fn("PdfModule_Preview_SearchNext", ctypes.c_int, [H])
+    fn("PdfModule_Preview_SearchClear", ctypes.c_int, [H])
     return d
 
 
@@ -594,6 +600,23 @@ def test_tool_preview_and_errors(api, pdf_path, pdf_bytes):
               INVALID_ARG, "Preview_LoadFromMemory len=0 -> INVALID_ARG")
     expect_eq(api["PdfModule_Preview_LoadFromMemory"](H(None), raw_ptr, len(pdf_bytes), errbuf, ERR_BUF),
               INVALID_ARG, "Preview_LoadFromMemory core=NULL -> INVALID_ARG")
+    # 搜索高亮/定位（v3.0 之后追加）：未 Attach 预览时安全返回
+    expect_eq(api["PdfModule_Preview_SearchHighlight"](core, b"test"), 0,
+              "Preview_SearchHighlight without Attach -> 0")
+    expect_eq(api["PdfModule_Preview_SearchHighlight"](core, None), 0,
+              "Preview_SearchHighlight query=NULL -> 0")
+    expect_eq(api["PdfModule_Preview_SearchHighlight"](H(None), b"test"), 0,
+              "Preview_SearchHighlight core=NULL -> 0")
+    expect_eq(api["PdfModule_Preview_SearchGetHitCount"](core), 0,
+              "Preview_SearchGetHitCount without Attach -> 0")
+    expect_eq(api["PdfModule_Preview_SearchGetCurrentHit"](core), -1,
+              "Preview_SearchGetCurrentHit without Attach -> -1")
+    expect_eq(api["PdfModule_Preview_SearchNext"](core), -1,
+              "Preview_SearchNext without Attach -> -1")
+    expect_eq(api["PdfModule_Preview_SearchPrev"](core), -1,
+              "Preview_SearchPrev without Attach -> -1")
+    expect_eq(api["PdfModule_Preview_SearchClear"](core), 0,
+              "Preview_SearchClear without Attach -> 0")
     api["PdfModule_Destroy"](core)
     api["PdfEdit_Close"](h)
 

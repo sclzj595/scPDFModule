@@ -46,6 +46,22 @@ constexpr double kCurrentBorderW = 2.0;                // 当前页描边宽（E
 inline QColor currentPageStroke() { return QColor(0x4F, 0x46, 0xE5); }   // indigo 主色
 inline QColor cardBorderColor()   { return QColor(0, 0, 0, 36); }        // 常规页 1px 灰边
 
+// Poppler 搜索返回未旋转页坐标；换算成页面显示坐标（与 PdfViewSession 同口径）
+QRectF unrotatedSearchRectToDisplay(const QRectF &r, int rot, double dispW, double dispH)
+{
+	rot = ((rot % 360) + 360) % 360;
+	if (rot == 0) return r;
+	const bool swap = (rot == 90 || rot == 270);
+	const double wu = swap ? dispH : dispW;   // 未旋转页宽
+	const double hu = swap ? dispW : dispH;   // 未旋转页高
+	switch (rot) {
+	case 90:  return QRectF(hu - r.y() - r.height(), r.x(), r.height(), r.width());
+	case 180: return QRectF(wu - r.x() - r.width(), hu - r.y() - r.height(), r.width(), r.height());
+	case 270: return QRectF(r.y(), wu - r.x() - r.width(), r.height(), r.width());
+	}
+	return r;
+}
+
 inline QPoint mouseGlobalPos(const QMouseEvent *e)
 {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
@@ -112,6 +128,7 @@ protected:
 			painter.setClipPath(card);
 			if (!img.isNull()) painter.drawImage(pr, img);
 			else painter.fillRect(pr, Qt::white);
+			m_owner->drawPageSearchHighlights(painter, pageIndex, pr);
 			painter.restore();
 
 			// 边框路径向内收半个笔宽，避免描边溢出页面矩形
@@ -338,6 +355,7 @@ bool PdfPreviewWidget::loadDocumentInternal(std::unique_ptr<scpdf::IPdfDocument>
 	}
 
 	if (m_canvas) m_canvas->cancelDrag();
+	resetSearchState();   // 换文档/重载：旧命中框失效
 	invalidateImageCache();
 	// 新文档/重载：后台线程按同一来源重新打开并清理旧代次请求
 	restartAsyncRenderer(sourcePath, sourceData);
@@ -585,10 +603,157 @@ int PdfPreviewWidget::currentPage() const
 
 bool PdfPreviewWidget::searchText(const QString &text)
 {
-	if (!m_pdfDoc || text.isEmpty()) return false;
-	QVector<scpdf::PdfSearchHit> hits;
+	// v2 语义保持不变（返回是否命中），同时建立命中缓存、高亮并定位到第一个命中
+	return searchTextHighlight(text) > 0;
+}
+
+void PdfPreviewWidget::resetSearchState()
+{
+	m_searchQuery.clear();
+	m_searchHits.clear();
+	m_searchIndex = -1;
+}
+
+int PdfPreviewWidget::searchTextHighlight(const QString &text)
+{
+	resetSearchState();
+	if (!m_pdfDoc || text.isEmpty()) {
+		if (m_canvas) m_canvas->update();
+		return 0;
+	}
+	QVector<scpdf::PdfSearchHit> found;
 	scpdf::PdfError err;
-	return m_pdfDoc->search(text, false, hits, err) && !hits.isEmpty();
+	if (!m_pdfDoc->search(text, false, found, err) || found.isEmpty()) {
+		if (m_canvas) m_canvas->update();
+		return 0;
+	}
+
+	// MuPDF 已返回显示坐标（含 /Rotate/CropBox）；Poppler 返回未旋转坐标需换算
+	const bool alreadyDisplay = (m_pdfDoc->info().engine == scpdf::PdfEngineId::MuPDF);
+	QVector<SearchHit> hits;
+	hits.reserve(found.size());
+	for (const scpdf::PdfSearchHit &fh : found) {
+		if (fh.page < 0 || fh.page >= static_cast<int>(m_pageSizesPt.size())) continue;
+		const QSizeF sz = m_pageSizesPt.at(fh.page);
+		if (sz.width() <= 0.0 || sz.height() <= 0.0) continue;
+		const int rot = m_pdfDoc->pageRotation(fh.page);
+		SearchHit hit;
+		hit.page = fh.page;
+		const QRectF pageBounds(0.0, 0.0, sz.width(), sz.height());
+		for (const QRectF &raw : fh.rectsPt) {
+			QRectF r = alreadyDisplay ? raw
+									  : unrotatedSearchRectToDisplay(raw, rot, sz.width(), sz.height());
+			r = r.normalized().intersected(pageBounds);
+			if (r.width() > 0.01 && r.height() > 0.01) hit.rects.append(r);
+		}
+		if (!hit.rects.isEmpty()) hits.append(hit);
+	}
+	if (hits.isEmpty()) {
+		if (m_canvas) m_canvas->update();
+		return 0;
+	}
+
+	m_searchQuery = text;
+	m_searchHits = hits;
+	m_searchIndex = 0;
+	goToSearchHit(0);
+	return m_searchHits.size();
+}
+
+int PdfPreviewWidget::gotoNextSearchHit()
+{
+	if (m_searchHits.isEmpty()) return -1;
+	const int n = m_searchHits.size();
+	const int idx = (m_searchIndex < 0) ? 0 : (m_searchIndex + 1) % n;
+	goToSearchHit(idx);
+	return m_searchIndex;
+}
+
+int PdfPreviewWidget::gotoPrevSearchHit()
+{
+	if (m_searchHits.isEmpty()) return -1;
+	const int n = m_searchHits.size();
+	const int idx = (m_searchIndex < 0) ? n - 1 : (m_searchIndex - 1 + n) % n;
+	goToSearchHit(idx);
+	return m_searchIndex;
+}
+
+void PdfPreviewWidget::clearSearchHighlight()
+{
+	if (m_searchHits.isEmpty() && m_searchQuery.isEmpty() && m_searchIndex < 0) return;
+	resetSearchState();
+	if (m_canvas) m_canvas->update();
+}
+
+void PdfPreviewWidget::goToSearchHit(int index)
+{
+	if (index < 0 || index >= m_searchHits.size()) return;
+	m_searchIndex = index;
+	const SearchHit &hit = m_searchHits.at(index);
+	const int page = qBound(0, hit.page, qMax(0, static_cast<int>(m_pageSizesPt.size()) - 1));
+
+	if (m_viewMode == ViewSinglePage) {
+		if (page != m_currentPage) setPage(page);
+	} else {
+		const bool changed = (page != m_currentPage);
+		m_currentPage = page;
+		if (changed) notifyPageChanged();
+	}
+
+	// 把命中框滚动到视口中心（页小于视口时滚动条最大值为 0，保持居中不动）
+	const QRectF pr = pageRectInCanvas(page);
+	if (pr.isValid() && !pr.isEmpty() && m_scrollArea && m_canvas) {
+		const QSizeF sz = m_pageSizesPt.at(page);
+		const double sx = (sz.width() > 0.0) ? pr.width() / sz.width() : m_scale;
+		const double sy = (sz.height() > 0.0) ? pr.height() / sz.height() : m_scale;
+		const QRectF r = hit.rects.first();
+		const double cx = pr.x() + r.center().x() * sx;
+		const double cy = pr.y() + r.center().y() * sy;
+		const QSize vp = m_scrollArea->viewport()->size();
+		QScrollBar *hs = m_scrollArea->horizontalScrollBar();
+		QScrollBar *vs = m_scrollArea->verticalScrollBar();
+		int targetH = hs->value();
+		int targetV = vs->value();
+		if (m_canvas->width() > vp.width()) targetH = qRound(cx - vp.width() / 2.0);
+		if (m_canvas->height() > vp.height()) targetV = qRound(cy - vp.height() / 2.0);
+		targetH = qBound(hs->minimum(), targetH, hs->maximum());
+		targetV = qBound(vs->minimum(), targetV, vs->maximum());
+		if (targetH != hs->value() || targetV != vs->value()) {
+			applyScrollInternal(targetH, targetV);
+		}
+	}
+	if (m_canvas) m_canvas->update();
+	schedulePrerender();
+}
+
+void PdfPreviewWidget::drawPageSearchHighlights(QPainter &painter, int page, const QRectF &pageRect) const
+{
+	if (m_searchHits.isEmpty() || page < 0 || page >= static_cast<int>(m_pageSizesPt.size())) return;
+	const QSizeF sz = m_pageSizesPt.at(page);
+	if (sz.width() <= 0.0 || sz.height() <= 0.0 || pageRect.isEmpty()) return;
+	const double sx = pageRect.width() / sz.width();
+	const double sy = pageRect.height() / sz.height();
+
+	painter.save();
+	painter.setRenderHint(QPainter::Antialiasing, true);
+	for (int i = 0; i < m_searchHits.size(); ++i) {
+		const SearchHit &hit = m_searchHits.at(i);
+		if (hit.page != page) continue;
+		const bool current = (i == m_searchIndex);
+		for (const QRectF &r : hit.rects) {
+			const QRectF cr(pageRect.x() + r.x() * sx, pageRect.y() + r.y() * sy,
+							r.width() * sx, r.height() * sy);
+			if (current) {
+				painter.setPen(QPen(QColor(255, 120, 0, 230), 1.5));
+				painter.setBrush(QColor(255, 196, 0, 135));
+			} else {
+				painter.setPen(Qt::NoPen);
+				painter.setBrush(QColor(255, 235, 59, 105));
+			}
+			painter.drawRect(cr);
+		}
+	}
+	painter.restore();
 }
 
 void PdfPreviewWidget::setCanvasColor(unsigned int rgb)
@@ -868,7 +1033,8 @@ void PdfPreviewWidget::invalidatePageCache(int page)
 void PdfPreviewWidget::setEditPageRenderer(EditPageRenderFn fn)
 {
 	m_editPageRenderer = std::move(fn);
-	// 进入/退出编辑态：取消后台在途请求并清空位图缓存；编辑态渲染在下方走主线程回调
+	// 进入/退出编辑态：搜索命中几何可能失效，取消后台在途请求并清空位图缓存
+	resetSearchState();
 	invalidateImageCache();
 	if (m_canvas) m_canvas->update();
 	schedulePrerender();
@@ -878,6 +1044,7 @@ void PdfPreviewWidget::clearEditPageRenderer()
 {
 	if (!m_editPageRenderer) return;
 	m_editPageRenderer = nullptr;
+	resetSearchState();
 	invalidateImageCache();
 	if (m_canvas) m_canvas->update();
 	schedulePrerender();
@@ -889,6 +1056,7 @@ bool PdfPreviewWidget::refreshDirtyPages(const QVector<int> &pages)
 	for (int p : pages) {
 		if (p < 0 || p >= static_cast<int>(m_pageSizesPt.size())) return false;
 	}
+	resetSearchState();   // 内容变化后旧命中框几何可能失效
 	for (int p : pages) {
 		invalidatePageCache(p);
 		m_renderFailedPages.remove(p);

@@ -185,3 +185,50 @@ void PdfModule_Preview_SetCanvasColor(PdfHandle h, unsigned int rgb)
 }
 
 // ======== [公共接口 - v2.0.0 冻结 结束] ========
+
+// ============================================================================
+// v3.0 之后追加：预览搜索高亮/定位（实现于 PdfPreviewWidget，与 v2 SearchText 共用命中缓存）
+// ============================================================================
+int PdfModule_Preview_SearchHighlight(PdfHandle h, const char* query)
+{
+	auto core = reinterpret_cast<PdfModuleCore*>(h);
+	auto w = core ? core->previewWidget() : nullptr;
+	if (!w || !query) return 0;
+	return w->searchTextHighlight(QString::fromUtf8(query));
+}
+
+int PdfModule_Preview_SearchGetHitCount(PdfHandle h)
+{
+	auto core = reinterpret_cast<PdfModuleCore*>(h);
+	auto w = core ? core->previewWidget() : nullptr;
+	return w ? w->searchHitCount() : 0;
+}
+
+int PdfModule_Preview_SearchGetCurrentHit(PdfHandle h)
+{
+	auto core = reinterpret_cast<PdfModuleCore*>(h);
+	auto w = core ? core->previewWidget() : nullptr;
+	return w ? w->currentSearchHit() : -1;
+}
+
+int PdfModule_Preview_SearchPrev(PdfHandle h)
+{
+	auto core = reinterpret_cast<PdfModuleCore*>(h);
+	auto w = core ? core->previewWidget() : nullptr;
+	return w ? w->gotoPrevSearchHit() : -1;
+}
+
+int PdfModule_Preview_SearchNext(PdfHandle h)
+{
+	auto core = reinterpret_cast<PdfModuleCore*>(h);
+	auto w = core ? core->previewWidget() : nullptr;
+	return w ? w->gotoNextSearchHit() : -1;
+}
+
+int PdfModule_Preview_SearchClear(PdfHandle h)
+{
+	auto core = reinterpret_cast<PdfModuleCore*>(h);
+	auto w = core ? core->previewWidget() : nullptr;
+	if (w) w->clearSearchHighlight();
+	return 0;
+}

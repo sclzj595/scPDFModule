@@ -11,6 +11,7 @@
 #include <QFile>
 #include <QImage>
 #include <QRgb>
+#include <QScrollBar>
 #include <QString>
 #include <QStringList>
 #include <QTemporaryDir>
@@ -110,6 +111,7 @@ struct ColorCounts {
 	long long green = 0;
 	long long blue = 0;
 	long long yellow = 0;
+	long long highlight = 0;
 	long long dark = 0;
 };
 
@@ -127,6 +129,7 @@ ColorCounts countColors(const QImage &src)
 			else if (g > 170 && r < 90 && b < 90) ++c.green;
 			else if (b > 200 && r < 40 && g < 40) ++c.blue;
 			else if (r > 180 && g > 180 && b < 90) ++c.yellow;
+			else if (r > 230 && g > 200 && b < 205 && (r - b) > 35) ++c.highlight;
 			if (r < 80 && g < 80 && b < 80) ++c.dark;
 		}
 	}
@@ -270,6 +273,12 @@ int main(int argc, char **argv)
 		const ColorCounts c = countColors(grabImage(wm));
 		return c.blue > 12000;
 	}), "reloaded memory document renders again");
+	check(wm.searchTextHighlight(QStringLiteral("Async")) == 2 && wm.currentPage() == 0,
+		  "memory-loaded document search finds 2 hits and jumps to page 0");
+	check(countColors(grabImage(wm)).highlight > 100, "memory document search draws highlight");
+	check(wm.gotoNextSearchHit() == 1 && wm.currentPage() == 1,
+		  "memory document SearchNext moves to page 1");
+	wm.clearSearchHighlight();
 
 	// ------------------------------------------------------------------
 	// 5) 编辑工作副本通道：主线程同步渲染 + refreshDirtyPages 脏页刷新
@@ -312,7 +321,74 @@ int main(int argc, char **argv)
 	check(waitUntil([&] { return w.isAsyncRenderIdle(); }), "async idle after leaving edit mode");
 
 	// ------------------------------------------------------------------
-	// 6) PdfRenderLimits 接入与缩放边界
+	// 6) 搜索高亮/定位（v2 SearchText 增强 + 新增导航/清除）
+	// ------------------------------------------------------------------
+	const int hitCount = w.searchTextHighlight(QStringLiteral("async"));   // 忽略大小写，3 页各 1 处
+	check(hitCount == 3 && w.searchHitCount() == 3,
+		  "searchTextHighlight finds 3 hits case-insensitively");
+	check(w.currentSearchHit() == 0 && w.currentPage() == 0,
+		  "search jumps to first hit (page 0, index 0)");
+	check(countColors(grabImage(w)).highlight > 100, "search highlight is drawn over matched text");
+
+	int idx = w.gotoNextSearchHit();
+	check(idx == 1 && w.currentSearchHit() == 1 && w.currentPage() == 1,
+		  "SearchNext moves to hit 1 on page 1");
+	check(waitUntil([&] {
+		const ColorCounts c = countColors(grabImage(w));
+		return c.highlight > 100;
+	}), "highlight follows current hit after page switch");
+	idx = w.gotoNextSearchHit();
+	check(idx == 2 && w.currentPage() == 2, "SearchNext moves to hit 2 on page 2");
+	idx = w.gotoNextSearchHit();
+	check(idx == 0 && w.currentPage() == 0, "SearchNext wraps to hit 0 on page 0");
+	idx = w.gotoPrevSearchHit();
+	check(idx == 2 && w.currentPage() == 2, "SearchPrev wraps to last hit on page 2");
+	idx = w.gotoPrevSearchHit();
+	check(idx == 1 && w.currentPage() == 1, "SearchPrev moves back to hit 1 on page 1");
+
+	const bool found = w.searchText(QStringLiteral("page 2"));
+	check(found && w.searchHitCount() >= 1 && w.currentSearchHit() == 0 && w.currentPage() == 1,
+		  "v2 searchText highlights and jumps to first hit");
+	check(countColors(grabImage(w)).highlight > 100, "v2 searchText draws highlight");
+	const bool notFound = w.searchText(QStringLiteral("definitely-not-present-xyz"));
+	check(!notFound && w.searchHitCount() == 0 && w.currentSearchHit() == -1,
+		  "searchText miss clears hit cache and current index");
+	check(countColors(grabImage(w)).highlight < 5, "search miss removes highlight pixels");
+	check(w.gotoNextSearchHit() == -1 && w.gotoPrevSearchHit() == -1,
+		  "navigation with no hits returns -1");
+	check(w.searchTextHighlight(QString()) == 0, "empty query clears highlight");
+
+	check(w.searchTextHighlight(QStringLiteral("Async")) == 3, "re-search returns 3 hits");
+	check(countColors(grabImage(w)).highlight > 100, "re-search draws highlight again");
+	w.clearSearchHighlight();
+	check(w.searchHitCount() == 0 && w.currentSearchHit() == -1, "clearSearchHighlight resets state");
+	check(countColors(grabImage(w)).highlight < 5, "clearSearchHighlight removes highlight pixels");
+
+	// 连续模式 + 150%：命中第 3 页时切当前页并把视口滚动到命中处
+	w.setViewMode(PdfPreviewWidget::ViewContinuous);
+	w.setZoomPercent(150);
+	w.setPage(0);
+	pump(20);
+	check(w.searchTextHighlight(QStringLiteral("Async page 3")) == 1 && w.currentSearchHit() == 0,
+		  "continuous search finds single hit on page 2");
+	check(w.currentPage() == 2, "continuous search switches current page to hit page");
+	int vMax = 0;
+	int vVal = 0;
+	for (QScrollBar *sb : w.findChildren<QScrollBar *>()) {
+		if (sb->maximum() > 0) {
+			vMax = qMax(vMax, sb->maximum());
+			vVal = qMax(vVal, sb->value());
+		}
+	}
+	check(vMax > 0 && vVal > 0, "continuous search scrolls viewport to the hit");
+	w.clearSearchHighlight();
+	w.setViewMode(PdfPreviewWidget::ViewSinglePage);
+	w.setPage(0);
+	w.setZoomPercent(100);
+	check(waitUntil([&] { return w.isAsyncRenderIdle(); }), "async idle after search navigation checks");
+
+	// ------------------------------------------------------------------
+	// 7) PdfRenderLimits 接入与缩放边界
 	// ------------------------------------------------------------------
 	check(qAbs(scpdf::clampPdfRenderScale(0.001) - 0.1) < 1e-9, "clampPdfRenderScale lower bound 0.1");
 	check(qAbs(scpdf::clampPdfRenderScale(99.0) - 8.0) < 1e-9, "clampPdfRenderScale upper bound 8.0");
@@ -330,7 +406,7 @@ int main(int argc, char **argv)
 	w.setZoomPercent(100);
 
 	// ------------------------------------------------------------------
-	// 7) 在途析构安全：请求已发出但未完成时销毁控件
+	// 8) 在途析构安全：请求已发出但未完成时销毁控件
 	// ------------------------------------------------------------------
 	bool destructedOk = false;
 	{

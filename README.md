@@ -24,7 +24,7 @@
 ### 预览（C API v2.0.0）
 
 - 挂载到宿主窗口（`winId`）：内部创建预览控件并随宿主尺寸自适应。
-- 基础操作：加载 PDF、上一页/下一页、跳页、放大/缩小、文本搜索、页数/当前页查询。
+- 基础操作：加载 PDF、上一页/下一页、跳页、放大/缩小、文本搜索（命中高亮/自动定位/上下导航）、页数/当前页查询。
 - 视图模式：`0` 单页（翻页由上层驱动）、`1` 纵向连续滚动（内部处理滚动、懒渲染、当前页计算）。
 - 缩放与适应：`10% ~ 800%` 百分比缩放；`0` 保持当前 / `1` 适应宽度 / `2` 适应整页，窗口尺寸变化自动重算。
 - 跳页滚动：`PdfModule_Preview_ScrollToPage`，连续模式滚到页顶并更新当前页。
@@ -58,7 +58,7 @@
 - **回归脚本**：`tests/smoke_v3_m2/m4/m5/m6/m7.py`、`tests/check_exports.py`（导出符号门禁）、
   `tests/smoke_electron_sdk.cjs`（Electron SDK Node 冒烟）、`tests/smoke_electron_app.cjs`
   （真实 Electron 进程 E2E：`tests/electron_e2e` 应用 + Playwright `_electron` + 打包后的 Vue3 示例）、
-  `tests/qt_preview_async_test.cpp`（Qt 预览控件异步渲染，Qt 目标可选 `-DSC_PDF_BUILD_TESTS=ON` 构建），用法见 `tests/README.md`。
+  `tests/qt_preview_async_test.cpp`（Qt 预览控件异步渲染与搜索高亮定位，Qt 目标可选 `-DSC_PDF_BUILD_TESTS=ON` 构建），用法见 `tests/README.md`。
 
 ### 工程能力
 
@@ -301,7 +301,7 @@ void demo(void *hostWidget)  // hostWidget: 宿主 Qt 控件指针
 | HTML 导出 | `PdfModule_ExportHtmlToPdf(h, html, outPath, conf, errMsg, errBufLen)`，`PdfExportConf{pageSizeW/H, margin*Mm, jsDelayMs, landscape}` |
 | 预览挂载 | `PdfModule_Preview_Attach(hostWid)` / `PdfModule_Preview_Detach` / `PdfModule_Preview_Load` |
 | 翻页/缩放 | `PrevPage` / `NextPage` / `SetPage` / `ZoomIn` / `ZoomOut` / `GetPageCount` / `GetCurrentPage` |
-| 搜索 | `PdfModule_Preview_SearchText`（返回是否命中） |
+| 搜索 | `PdfModule_Preview_SearchText`（命中高亮并定位到首个命中，返回是否命中）；v3.0 后追加 `Preview_SearchHighlight`（返回命中数）/ `SearchGetHitCount` / `SearchGetCurrentHit` / `SearchPrev` / `SearchNext` / `SearchClear` |
 | 引擎 | `PdfModule_Preview_SetEngine(0/1/2)` / `PdfModule_Preview_GetEngineName` |
 | v2 视图 | `SetViewMode` / `GetViewMode` / `SetZoomPercent` / `GetZoomPercent` / `SetFitMode` / `ScrollToPage` / `SetPageChangedCallback` / `SetCanvasColor` |
 
@@ -335,11 +335,11 @@ type=auto
 **已知限制**
 
 - 预览控件已接入 `src/Render/` 异步渲染：后台线程独立打开同一来源文档（路径或内存流）并按队列渲染页图，UI 线程首帧返回占位并在 `pageReady` 后贴图；翻页/缩放/换文档会取消过期请求（排队中的旧请求直接跳过，整页单带渲染中的请求完成后丢弃）。编辑态 `PdfEdit_BindPreview` 的工作副本渲染器仍按原语义在主线程同步渲染（会话非线程安全），`refreshDirtyPages` 同时失效控件缓存与后台服务页缓存；退出编辑态后自动回到异步渲染。`PdfRenderLimits`（10%~800% 缩放、8192px 单边、64M 像素）已在控件与后台渲染生效。
-- `PdfModule_Preview_SearchText` 目前只返回是否命中，尚未做命中高亮/自动滚动定位。
+- 文本搜索：`PdfModule_Preview_SearchText` 保持 v2 返回语义（是否命中），同时把全部命中以半透明黄色高亮绘出并自动滚动定位到首个命中；高亮用 `PdfModule_Preview_SearchHighlight` 返回命中数并定位首个命中，`SearchGetHitCount`/`SearchGetCurrentHit` 查询状态，`SearchNext`/`SearchPrev` 循环切换并跨页滚动居中，`SearchClear` 清除高亮（换文档/重载/进入或退出编辑/脏页刷新也会自动清空）。高亮坐标按显示页归一化（处理 Poppler 未旋转坐标与 /Rotate、CropBox），当前命中以橙框强调。
 - 内置 Logger 已编入库，但预览/导出主路径尚未埋点。
 - HTML 导出依赖外部 `wkhtmltopdf`，不随仓库分发，需自行下载放置。
 - HTML 导出依赖外部 `wkhtmltopdf`，不随仓库分发，需自行下载放置；超时未覆盖 `jsDelayMs` 与失败路径残留子进程两处问题已在 1.3.0 修复（等待 `3000ms + jsDelayMs + 7000ms`，超时/异常退出会 `kill` 子进程）。
-- v3 进度：M0~M7 已全部落地并随 `v3.0` 冻结（含脱敏、覆盖改字、优化、密码、快照字节预算、长任务进度取消/BUSY 保护与就地改字）；`check_exports.py` 对当前头文件全量命中（共 **102** 导出 = v2 24 + v3 78），冒烟脚本 `smoke_v3_m2/m4/m5/m6/m7.py` 与 `smoke_electron_sdk.cjs` 见 `tests/README.md`。仍存边界：脱敏对 Pattern/Type3 字形/软蒙版内部不过滤；`FlattenAnnotations` 为整页 2 倍栅格化 POC；`Optimize` 后工作副本为明文（原加密文档需 `SetPasswords` 或 `encryptMode=2/1`）。
+- v3 进度：M0~M7 已全部落地并随 `v3.0` 冻结（含脱敏、覆盖改字、优化、密码、快照字节预算、长任务进度取消/BUSY 保护与就地改字）；`v3.0` 之后按“只追加符号”追加 6 个预览搜索接口，`check_exports.py` 对当前头文件全量命中（共 **108** 导出 = v2 24 + v3 78 + 追加 6），冒烟脚本 `smoke_v3_m2/m4/m5/m6/m7.py` 与 `smoke_electron_sdk.cjs` 见 `tests/README.md`。仍存边界：脱敏对 Pattern/Type3 字形/软蒙版内部不过滤；`FlattenAnnotations` 为整页 2 倍栅格化 POC；`Optimize` 后工作副本为明文（原加密文档需 `SetPasswords` 或 `encryptMode=2/1`）。
 - Electron SDK：N-API 插件已暴露 M0~M7 全量接口（含 M7 脱敏/改字/优化/密码），但仍为同步调用（JS 方法为 Promise 形态、底层同步，须放 `utilityProcess`）；Vue3 示例未做真实 Electron 自动化回归；N-API 异步化/取消/进度桥列为 `v3.0` 之后后续项。
 - 第三方依赖（MuPDF/Poppler 预编译前缀）不随仓库提交，需按 `3rdparty/README.md` 获取或自编。
 
@@ -352,7 +352,7 @@ type=auto
 
 **后续迭代方向**
 
-1. 文本搜索命中高亮与定位（含 v2 `Preview_SearchText` 行为升级）、页码缩略图/大纲（可选）。
+1. 可选增强：页码缩略图/大纲，以及搜索大小写敏感/整词等选项。
 2. `FlattenAnnotations` 生产化（矢量烘焙/表单展平）与脱敏深层过滤（Form XObject/Pattern/Type3/SMask）。
 3. HTML 导出依赖治理：wkhtmltopdf 探测顺序与错误引导、参数可配、临时目录清理、替换/并行方案评估。
 4. 日志埋点接入主路径并补充日志配置（级别/目录/轮转）开关。

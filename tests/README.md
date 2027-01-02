@@ -316,7 +316,7 @@ editAddTextBox/editAddImage/editAddWatermark/editFlattenAnnotations/editResolveT
 
 ---
 
-## qt_preview_async_test.cpp（Qt 预览控件异步渲染，2027-01-02）
+## qt_preview_async_test.cpp（Qt 预览控件异步渲染与搜索高亮定位，2027-01-02）
 
 直接链接 `scpdf_core` 的 Qt Widgets 离线测试（默认不参与构建，`-DSC_PDF_BUILD_TESTS=ON` 时生成 `scChatPdfPreviewAsyncTest_<qt>` 到 `${SC_PDF_OUTPUT_DIR}`）。
 使用 `QT_QPA_PLATFORM=offscreen`，无需真实桌面；测试自动生成 3 页最小 PDF（每页含蓝/红/绿大色块、文字与黑色块）用于像素级断言。
@@ -327,6 +327,7 @@ editAddTextBox/editAddImage/editAddWatermark/editFlattenAnnotations/editResolveT
 - 连续模式 + 35% 缩放：可见多页按队列依次出图（蓝/红/绿均出现）
 - 内存流：`loadFromMemory` 异步打开与渲染、`reloadFromMemory` 非法数据失败不破坏当前内容、合法数据重载后重新就绪并渲染
 - 编辑工作副本：`setEditPageRenderer` 优先于异步出图且不调度后台请求、`refreshDirtyPages` 失效缓存并重绘、越界页返回 false、`clearEditPageRenderer` 后恢复异步渲染且不残留编辑位图
+- 搜索高亮定位：3 页忽略大小写命中 3 次、`searchTextHighlight` 返回命中数、`gotoNextSearchHit`/`gotoPrevSearchHit` 循环并切页、命中高亮像素断言、v2 `searchText` 同时带高亮、未命中/空查询清空、`clearSearchHighlight` 消除高亮、连续模式 150% 搜索后切页并居中滚动（滚动条 value>0）
 - `PdfRenderLimits`：缩放钳制 10%~800%、尺寸限幅单边 8192px / 总像素 64M
 - 在途析构：触发后台渲染请求后立即 `delete` 控件，无崩溃/死锁
 
@@ -343,5 +344,5 @@ build\qt65-msvc\bin\scChatPdfPreviewAsyncTest_qt65.exe
 
 ### 门禁记录
 
-- 2027-01-02（`qt65-msvc`，DLL 重建后）：**44 passed, 0 failed**，耗时约 5s。
-- 同轮回归：`check_exports.py` 102 导出通过；`smoke_v3_m2.py` 172、`m4` 149、`m5` 144、`m6` 156、`m7` 340；`smoke_electron_sdk.cjs` 115 passed（Electron SDK 产物已同步新 DLL）。
+- 2027-01-02（`qt65-msvc`，异步渲染接入首轮）：**44 passed, 0 failed**，耗时约 5s；同轮 `check_exports.py` 102 导出、smoke m2 172 / m4 149 / m5 144 / m6 156 / m7 340、`smoke_electron_sdk.cjs` 115。
+- 2027-01-02（`qt65-msvc`，搜索高亮定位接入后）：**70 passed, 0 failed**；`check_exports.py` **108** 导出（`scChatPdfApi.h` 24 / `scChatPdfEditApi.h` 84 声明全命中，较 v3.0 追加 6 个 `PdfModule_Preview_Search*`）；`smoke_v3_m6.py` **164 passed**（新增 8 项未 Attach 预览的搜索接口安全返回断言），m2 172 / m4 149 / m5 144 / m7 340；`smoke_electron_sdk.cjs` 115 passed（DLL md5 与 qt65-msvc 一致、头文件已同步）。

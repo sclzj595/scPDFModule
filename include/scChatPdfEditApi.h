@@ -58,6 +58,7 @@
 //  @author  lzj  2027-01-01（Electron N-API 补齐 M4/M5 暴露，仅更新实现状态注释）
 //  @author  lzj  2027-01-01（M0~M6 冻结基线 tag v1.2.0，仅补冻结约定说明）
 //  @author  lzj  2027-01-02（M7 转真实实现：脱敏/改字/优化/密码/字节预算/长任务保护；仅更新注释与状态）
+//  @author  lzj  2027-01-02（v3.0 之后追加预览搜索高亮/定位 5 接口与 v2 SearchText 高亮定位增强）
 // ============================================================================
 
 #include "scChatPdfApi.h"
@@ -579,6 +580,24 @@ PDF_API int  PdfView_GetTextQuadsInRects(PdfViewHandle h, int page,
 // 渲染编辑会话当前工作副本的指定页（不落盘；Electron 编辑态预览用）
 PDF_API int  PdfEdit_RenderPage(PdfEditHandle hEdit, int page, int widthPx, int heightPx,
 								int flags, PdfImageView* out, char* err, int errLen);
+
+// ---------------------------------------------------------------------------
+// 预览搜索高亮/定位（v3.0 之后追加；Qt Widgets 宿主）
+// 与 v2 PdfModule_Preview_SearchText 共用命中缓存：SearchText 现在也会高亮全部命中并定位第 1 个。
+// 命中坐标按页面显示坐标换算，支持单页/连续模式与缩放；换文档/重载/进入编辑或脏页刷新会清空。
+// ---------------------------------------------------------------------------
+// 搜索全部页（忽略大小写）并高亮命中、滚动定位到第 1 个命中；返回命中总数（>=0）；
+// query 为空/未命中/未附加预览返回 0（同时清空旧高亮与命中缓存）；query=NULL 返回 0。
+PDF_API int  PdfModule_Preview_SearchHighlight(PdfHandle h, const char* query);
+// 当前搜索命中总数；无搜索/无命中返回 0
+PDF_API int  PdfModule_Preview_SearchGetHitCount(PdfHandle h);
+// 当前命中序号（0-based）；无命中返回 -1
+PDF_API int  PdfModule_Preview_SearchGetCurrentHit(PdfHandle h);
+// 上一个/下一个命中（循环），定位滚动并重绘高亮；返回新的当前序号（无命中返回 -1）
+PDF_API int  PdfModule_Preview_SearchPrev(PdfHandle h);
+PDF_API int  PdfModule_Preview_SearchNext(PdfHandle h);
+// 清除搜索命中缓存与高亮并重绘；返回 0
+PDF_API int  PdfModule_Preview_SearchClear(PdfHandle h);
 
 #ifdef __cplusplus
 }

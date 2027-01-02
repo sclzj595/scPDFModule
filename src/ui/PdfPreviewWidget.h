@@ -26,6 +26,7 @@ namespace scpdf { class PdfRenderService; }
 
 class QScrollArea;
 class QTimer;
+class QPainter;
 
 class PdfPageCanvas;
 class PdfEditOverlay;
@@ -101,6 +102,15 @@ public:
 	// 异步渲染诊断（M7 后续）：后台线程文档是否就绪 / 是否无在途或排队请求
 	bool isAsyncRenderActive() const;
 	bool isAsyncRenderIdle() const;
+
+	// 搜索高亮/定位（v3.0 之后追加）：搜索全部页并高亮命中、定位滚动到第 1 个命中；
+	// 返回命中总数（0 表示无命中并已清空高亮）；SearchText 也复用同一命中缓存与高亮
+	int searchTextHighlight(const QString &text);
+	int searchHitCount() const { return m_searchHits.size(); }
+	int currentSearchHit() const { return m_searchIndex; }
+	int gotoNextSearchHit();          // 循环到下一个命中，返回新序号；无命中返回 -1
+	int gotoPrevSearchHit();          // 循环到上一个命中，返回新序号；无命中返回 -1
+	void clearSearchHighlight();      // 清空命中缓存与高亮并重绘
 	// 宿主加载新文档（loadPdf/loadFromMemory）替换成功后回调：通知编辑会话解除绑定
 	void setEditDetachHook(std::function<void()> fn) { m_editDetachHook = std::move(fn); }
 
@@ -123,6 +133,13 @@ private:
 		qint64 bytes = 0;
 		QSize target;               // 请求的像素尺寸（HiDPI/高倍缩放限幅后）
 	};
+	struct SearchHit {
+		int page = 0;
+		QVector<QRectF> rects;      // 页面显示坐标 pt（Poppler 已换算 /Rotate 与 CropBox）
+	};
+	void resetSearchState();
+	void goToSearchHit(int index);
+	void drawPageSearchHighlights(QPainter &painter, int page, const QRectF &pageRect) const;
 
 	void relayout();
 	void applyScale(double newScale);
@@ -200,6 +217,11 @@ private:
 	QSize m_renderActiveTarget;
 	bool m_renderPumping = false;
 	QSet<int> m_renderFailedPages;              // 异步渲染失败页：退回主线程同步渲染
+
+	// 搜索高亮/定位状态（命中框为页面显示坐标 pt，缩放/视图切换后仍有效）
+	QString m_searchQuery;
+	QVector<SearchHit> m_searchHits;
+	int m_searchIndex = -1;
 
 	// ---------------- v2.0.0 私有实现区 结束 ----------------
 
