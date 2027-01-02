@@ -78,6 +78,7 @@ file(TO_CMAKE_PATH "${SC_PDF_FONT_RESOURCE_DIR}" SCPDF_FONT_RESOURCE_DIR_CMAKE)
 
 option(SC_PDF_BUILD_DLL    "构建 C API 动态库 scChatPdf" ON)
 option(SC_PDF_BUILD_VIEWER "构建独立预览器 scChatPdfViewer（需 app/ 代码就绪）" ON)
+option(SC_PDF_BUILD_TESTS  "构建 Qt 预览控件自动化测试（tests/，默认关闭）" OFF)
 option(SC_PDF_DEPLOY_QT    "对 scChatPdfViewer 执行 windeployqt" OFF)
 
 # —— v3 编辑 API（docs/EDIT_V3_PLAN.md）——
@@ -548,6 +549,10 @@ endfunction()
 
 # ------------------------------------------------------------------ 子目录
 add_subdirectory(src)
+
+if(SC_PDF_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
+  add_subdirectory(tests)
+endif()
 
 if(SC_PDF_BUILD_VIEWER)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/app/main.cpp")

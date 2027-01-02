@@ -313,3 +313,35 @@ editAddTextBox/editAddImage/editAddWatermark/editFlattenAnnotations/editResolveT
 - **冻结范围**：M0~M6 已实现的 C API（`scChatPdfEditApi.h` 75 声明）与 Electron SDK（`@scpdf/pdf-core`）随 tag `v1.2.0` 冻结，只允许追加；
   M7 桩（`RedactRects/RedactQuads/RedactSearchText/ReplaceText/Optimize/SetPasswords`）签名在 `v3.0` 前暂定。详见 `docs/EDIT_V3_SCHEDULE.md §6`。
 - **仍为人工项**：viewer GUI 工具菜单/表单弹框与 Electron/Vue3 真实窗口联调需桌面目视（自动化仍只覆盖无头 C API 与 Node N-API 链路）。
+
+---
+
+## qt_preview_async_test.cpp（Qt 预览控件异步渲染，2027-01-02）
+
+直接链接 `scpdf_core` 的 Qt Widgets 离线测试（默认不参与构建，`-DSC_PDF_BUILD_TESTS=ON` 时生成 `scChatPdfPreviewAsyncTest_<qt>` 到 `${SC_PDF_OUTPUT_DIR}`）。
+使用 `QT_QPA_PLATFORM=offscreen`，无需真实桌面；测试自动生成 3 页最小 PDF（每页含蓝/红/绿大色块、文字与黑色块）用于像素级断言。
+
+覆盖：
+- 路径加载：`loadPdf` 返回时后台打开仍在途（`isAsyncRenderActive()==false`），异步就绪后首帧 `grab()` 仅占位（无页内容色块）且调度后台请求，`pageReady` 到达后重绘出蓝色块与文字
+- 翻页 / 连续快速切页：过期请求被取消/丢弃，只显示最终页（红→绿），`isAsyncRenderIdle()` 收敛
+- 连续模式 + 35% 缩放：可见多页按队列依次出图（蓝/红/绿均出现）
+- 内存流：`loadFromMemory` 异步打开与渲染、`reloadFromMemory` 非法数据失败不破坏当前内容、合法数据重载后重新就绪并渲染
+- 编辑工作副本：`setEditPageRenderer` 优先于异步出图且不调度后台请求、`refreshDirtyPages` 失效缓存并重绘、越界页返回 false、`clearEditPageRenderer` 后恢复异步渲染且不残留编辑位图
+- `PdfRenderLimits`：缩放钳制 10%~800%、尺寸限幅单边 8192px / 总像素 64M
+- 在途析构：触发后台渲染请求后立即 `delete` 控件，无崩溃/死锁
+
+### 构建与运行（Windows MSVC + Qt6 示例）
+
+```powershell
+cmake -S . -B build/qt65-msvc -DSC_PDF_BUILD_TESTS=ON
+cmake --build build/qt65-msvc --target scChatPdfPreviewAsyncTest
+$env:PATH = "F://Apps//QT//6.5.3//msvc2019_64//bin;$env:PATH"
+$env:QT_PLUGIN_PATH = "F:/Apps/QT/6.5.3/msvc2019_64/plugins"
+$env:QT_QPA_PLATFORM = "offscreen"
+build\qt65-msvc\bin\scChatPdfPreviewAsyncTest_qt65.exe
+```
+
+### 门禁记录
+
+- 2027-01-02（`qt65-msvc`，DLL 重建后）：**44 passed, 0 failed**，耗时约 5s。
+- 同轮回归：`check_exports.py` 102 导出通过；`smoke_v3_m2.py` 172、`m4` 149、`m5` 144、`m6` 156、`m7` 340；`smoke_electron_sdk.cjs` 115 passed（Electron SDK 产物已同步新 DLL）。

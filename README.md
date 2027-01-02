@@ -57,7 +57,8 @@
   `dist/scpdf-sdk-electron-win-x64/`（N-API 插件 + `@scpdf/pdf-core` + Vue3 示例，见 `sdk/electron/README.md`）。
 - **回归脚本**：`tests/smoke_v3_m2/m4/m5/m6/m7.py`、`tests/check_exports.py`（导出符号门禁）、
   `tests/smoke_electron_sdk.cjs`（Electron SDK Node 冒烟）、`tests/smoke_electron_app.cjs`
-  （真实 Electron 进程 E2E：`tests/electron_e2e` 应用 + Playwright `_electron` + 打包后的 Vue3 示例），用法见 `tests/README.md`。
+  （真实 Electron 进程 E2E：`tests/electron_e2e` 应用 + Playwright `_electron` + 打包后的 Vue3 示例）、
+  `tests/qt_preview_async_test.cpp`（Qt 预览控件异步渲染，Qt 目标可选 `-DSC_PDF_BUILD_TESTS=ON` 构建），用法见 `tests/README.md`。
 
 ### 工程能力
 
@@ -84,12 +85,12 @@ PdfModule/
 │  ├─ Engine/                    引擎抽象 IPdfDocument + PdfEngineFactory（选择/回退/ini）
 │  │  ├─ poppler/                poppler-qt5 / poppler-qt6 适配
 │  │  └─ muPDF/                  MuPDF 适配
-│  ├─ Render/                    渲染线程层骨架 + PdfRenderLimits（渲染尺寸上限常量）
+│  ├─ Render/                    异步渲染线程层 PdfRenderService/Worker/PageCache + PdfRenderLimits（已接入预览控件）
 │  ├─ export/                    Html2PdfExporter（wkhtmltopdf 调用）
 │  ├─ Logger/                    内置日志适配层 + 内置 spdlog 头
 │  └─ PrivateExport.h            库内导出宏
 ├─ app/                          独立预览器 scChatPdfViewer（仅通过 C API 链接使用）
-├─ tests/                        M1/M2 C API 冒烟、导出符号门禁、Electron SDK 冒烟（见 tests/README.md）
+├─ tests/                        C API 冒烟、导出符号门禁、Electron SDK/E2E 回归、Qt 预览控件异步渲染测试（见 tests/README.md）
 ├─ sdk/electron/                 Electron SDK 源码：N-API 插件、@scpdf/pdf-core、Vue3 最小示例与说明
 ├─ config/scChatPdf.ini          引擎配置模板（构建时复制到产物目录，不覆盖已有配置）
 ├─ cmake/                        部署辅助、SDK 打包脚本、scChatPdfConfig.cmake 配置包模板
@@ -333,7 +334,7 @@ type=auto
 
 **已知限制**
 
-- `src/Render/` 的异步渲染线程层（Worker/Service/PageCache）是 Phase 2 骨架，尚未接入 `PdfPreviewWidget`；当前页渲染在 UI 线程按需同步渲染，配合页位图 LRU 缓存与防抖预渲染。
+- 预览控件已接入 `src/Render/` 异步渲染：后台线程独立打开同一来源文档（路径或内存流）并按队列渲染页图，UI 线程首帧返回占位并在 `pageReady` 后贴图；翻页/缩放/换文档会取消过期请求（排队中的旧请求直接跳过，整页单带渲染中的请求完成后丢弃）。编辑态 `PdfEdit_BindPreview` 的工作副本渲染器仍按原语义在主线程同步渲染（会话非线程安全），`refreshDirtyPages` 同时失效控件缓存与后台服务页缓存；退出编辑态后自动回到异步渲染。`PdfRenderLimits`（10%~800% 缩放、8192px 单边、64M 像素）已在控件与后台渲染生效。
 - `PdfModule_Preview_SearchText` 目前只返回是否命中，尚未做命中高亮/自动滚动定位。
 - 内置 Logger 已编入库，但预览/导出主路径尚未埋点。
 - HTML 导出依赖外部 `wkhtmltopdf`，不随仓库分发，需自行下载放置。
@@ -344,17 +345,17 @@ type=auto
 
 **性能关注点**
 
-- 大页面/高缩放的渲染耗时与内存：页位图按 `缩放 × devicePixelRatio` 渲染，LRU 上限 8 页 / 96MB（`PdfPreviewWidget.cpp` 常量 `kMaxCachedPages` / `kMaxCacheBytes`）兜底；`PdfRenderLimits.h` 中的尺寸/像素上限为异步渲染层预留，当前未在预览控件生效。
+- 大页面/高缩放的渲染耗时与内存：页位图按 `缩放 × devicePixelRatio` 在后台线程渲染，控件 LRU 上限 8 页 / 96MB（`kMaxCachedPages` / `kMaxCacheBytes`），后台服务内部缓存上限 48MB（`kServiceCacheBytes`）；渲染尺寸按 `PdfRenderLimits.h` 限幅（10%~800%、8192px 单边、64M 像素），避免 UI 线程被整页光栅化阻塞。
 - 连续模式快速滚动：通过滚动停止防抖预渲染相邻页，避免频繁同步渲染卡顿。
 - 窗口缩放/适应模式：80ms 防抖后重算缩放，避免拖动窗口时反复重排与重绘。
 - 日志为异步 + `overrun_oldest`，UI 线程不等待落盘；Release 默认编译期裁掉 Trace/Debug。
 
 **后续迭代方向**
 
-1. 将 `PdfRenderService` 异步渲染接入预览控件（后台线程渲染 + 主线程贴图，取消/分带渲染）。
-2. 文本搜索命中高亮与定位、页码缩略图/大纲（可选）。
-3. 日志埋点接入主路径并补充日志配置（级别/目录/轮转）开关。
-4. 统一 HTML 导出引擎评估（wkhtmltopdf 替换/并行方案）与导出超时策略优化。
+1. 文本搜索命中高亮与定位（含 v2 `Preview_SearchText` 行为升级）、页码缩略图/大纲（可选）。
+2. `FlattenAnnotations` 生产化（矢量烘焙/表单展平）与脱敏深层过滤（Form XObject/Pattern/Type3/SMask）。
+3. HTML 导出依赖治理：wkhtmltopdf 探测顺序与错误引导、参数可配、临时目录清理、替换/并行方案评估。
+4. 日志埋点接入主路径并补充日志配置（级别/目录/轮转）开关。
 
 ---
 

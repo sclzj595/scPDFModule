@@ -2,6 +2,8 @@
 #include "PrivateExport.h"
 #include "PdfEngineFactory.h"
 #include "PdfEditOverlay.h"
+#include "PdfRenderLimits.h"
+#include "PdfRenderService.h"
 
 #include <QEvent>
 #include <QFrame>
@@ -27,12 +29,13 @@
 
 namespace {
 
-constexpr double kMinScale = 0.1;
-constexpr double kMaxScale = 8.0;
+constexpr double kMinScale = scpdf::kPdfRenderMinScale;
+constexpr double kMaxScale = scpdf::kPdfRenderMaxScale;
 constexpr double kCanvasPad = 12.0;                    // 连续模式画布四周留白
 constexpr double kPageGap = 12.0;                      // 连续模式页间距
 constexpr int    kMaxCachedPages = 8;                  // 页面位图缓存上限（页数）
 constexpr qint64 kMaxCacheBytes = 96LL * 1024 * 1024;  // 页面位图缓存上限（字节）
+constexpr qint64 kServiceCacheBytes = 48LL * 1024 * 1024; // 后台渲染服务内部缓存上限（避免与控件 LRU 双份膨胀）
 constexpr int    kPrerenderDelayMs = 120;              // 滚动停止后预渲染相邻页的防抖
 constexpr int    kResizeFitDelayMs = 80;               // viewport 尺寸变化后重算适应缩放的防抖
 
@@ -220,12 +223,29 @@ PdfPreviewWidget::PdfPreviewWidget(QWidget *parent) : QWidget(parent)
 	connect(m_fitTimer, &QTimer::timeout, this, [this]() {
 		if (m_pdfDoc && m_fitMode != FitNone) applyScale(computeFitScale(m_fitMode));
 	});
+
+	// 异步渲染服务：工作线程独立打开同一来源文档；UI 线程只贴图，不阻塞在整页光栅化上
+	m_renderService.reset(new scpdf::PdfRenderService());
+	m_renderService->setCacheBytes(kServiceCacheBytes);
+	connect(m_renderService.get(), &scpdf::PdfRenderService::documentOpened,
+			this, &PdfPreviewWidget::onRenderDocumentOpened);
+	connect(m_renderService.get(), &scpdf::PdfRenderService::openFailed,
+			this, &PdfPreviewWidget::onRenderOpenFailed);
+	connect(m_renderService.get(), &scpdf::PdfRenderService::pageReady,
+			this, &PdfPreviewWidget::onRenderPageReady);
+	connect(m_renderService.get(), &scpdf::PdfRenderService::pageFailed,
+			this, &PdfPreviewWidget::onRenderPageFailed);
 }
 
 PdfPreviewWidget::~PdfPreviewWidget()
 {
 	// 预览销毁等同换文档：先通知绑定会话解绑，避免会话残留回调/绑定到已销毁宿主
 	detachEditForNewDocument();
+	// 等待工作线程退出（cancel 会让排队中的请求直接跳过，不会新起整页渲染）
+	if (m_renderService) {
+		m_renderService->cancel();
+		m_renderService.reset();
+	}
 }
 
 bool PdfPreviewWidget::eventFilter(QObject *watched, QEvent *event)
@@ -251,7 +271,7 @@ bool PdfPreviewWidget::loadPdf(const QString &pdfPath, QString &errorMsg)
 		errorMsg = err.message.isEmpty() ? QStringLiteral("load pdf failed") : err.message;
 		return false;
 	}
-	return loadDocumentInternal(std::move(doc), false, errorMsg);
+	return loadDocumentInternal(std::move(doc), false, pdfPath, QByteArray(), errorMsg);
 }
 
 bool PdfPreviewWidget::loadFromMemory(const QByteArray &data, QString &errorMsg)
@@ -264,7 +284,7 @@ bool PdfPreviewWidget::loadFromMemory(const QByteArray &data, QString &errorMsg)
 		errorMsg = err.message.isEmpty() ? QStringLiteral("load pdf from memory failed") : err.message;
 		return false;
 	}
-	return loadDocumentInternal(std::move(doc), false, errorMsg);
+	return loadDocumentInternal(std::move(doc), false, QString(), data, errorMsg);
 }
 
 bool PdfPreviewWidget::reloadFromMemory(const QByteArray &data, QString &errorMsg)
@@ -278,10 +298,12 @@ bool PdfPreviewWidget::reloadFromMemory(const QByteArray &data, QString &errorMs
 		errorMsg = err.message.isEmpty() ? QStringLiteral("reload pdf from memory failed") : err.message;
 		return false;
 	}
-	return loadDocumentInternal(std::move(doc), true, errorMsg);
+	return loadDocumentInternal(std::move(doc), true, QString(), data, errorMsg);
 }
 
-bool PdfPreviewWidget::loadDocumentInternal(std::unique_ptr<scpdf::IPdfDocument> doc, bool preserveView, QString &errorMsg)
+bool PdfPreviewWidget::loadDocumentInternal(std::unique_ptr<scpdf::IPdfDocument> doc, bool preserveView,
+											const QString &sourcePath, const QByteArray &sourceData,
+											QString &errorMsg)
 {
 	if (!doc) {
 		errorMsg = QStringLiteral("load pdf failed");
@@ -317,6 +339,8 @@ bool PdfPreviewWidget::loadDocumentInternal(std::unique_ptr<scpdf::IPdfDocument>
 
 	if (m_canvas) m_canvas->cancelDrag();
 	invalidateImageCache();
+	// 新文档/重载：后台线程按同一来源重新打开并清理旧代次请求
+	restartAsyncRenderer(sourcePath, sourceData);
 
 	if (preserveView && hadDoc) {
 		m_currentPage = qBound(0, oldPage, qMax(0, n - 1));
@@ -827,6 +851,8 @@ void PdfPreviewWidget::invalidateImageCache()
 	m_imgCache.clear();
 	m_lruOrder.clear();
 	m_lruBytes = 0;
+	// 缩放/换页尺寸变化后，在途请求的结果已过期，一并取消
+	cancelPendingPageRequests();
 }
 
 void PdfPreviewWidget::invalidatePageCache(int page)
@@ -842,6 +868,7 @@ void PdfPreviewWidget::invalidatePageCache(int page)
 void PdfPreviewWidget::setEditPageRenderer(EditPageRenderFn fn)
 {
 	m_editPageRenderer = std::move(fn);
+	// 进入/退出编辑态：取消后台在途请求并清空位图缓存；编辑态渲染在下方走主线程回调
 	invalidateImageCache();
 	if (m_canvas) m_canvas->update();
 	schedulePrerender();
@@ -862,7 +889,17 @@ bool PdfPreviewWidget::refreshDirtyPages(const QVector<int> &pages)
 	for (int p : pages) {
 		if (p < 0 || p >= static_cast<int>(m_pageSizesPt.size())) return false;
 	}
-	for (int p : pages) invalidatePageCache(p);
+	for (int p : pages) {
+		invalidatePageCache(p);
+		m_renderFailedPages.remove(p);
+		m_renderQueue.removeAll(p);
+		// 后台服务若缓存过该页旧位图，一并失效（否则重建渲染器后可能命中旧图）
+		if (m_renderService) m_renderService->invalidatePage(p);
+	}
+	if (m_renderActivePage >= 0 && pages.contains(m_renderActivePage)) {
+		m_renderActivePage = -1;
+		m_renderActiveTarget = QSize();
+	}
 	if (m_canvas) m_canvas->update();
 	refreshEditOverlay();
 	schedulePrerender();
@@ -874,6 +911,17 @@ void PdfPreviewWidget::touchLru(int page)
 	const int idx = m_lruOrder.indexOf(page);
 	if (idx >= 0) m_lruOrder.removeAt(idx);
 	m_lruOrder.append(page);
+}
+
+bool PdfPreviewWidget::isAsyncRenderActive() const
+{
+	return m_asyncState == AsyncState::Ready;
+}
+
+bool PdfPreviewWidget::isAsyncRenderIdle() const
+{
+	return m_asyncState != AsyncState::Opening && m_renderQueue.isEmpty() &&
+		   m_renderActivePage < 0 && !m_renderPumping;
 }
 
 void PdfPreviewWidget::evictCacheIfNeeded(int keepPage)
@@ -891,33 +939,228 @@ void PdfPreviewWidget::evictCacheIfNeeded(int keepPage)
 	}
 }
 
-QImage PdfPreviewWidget::pageImage(int page)
+// ---------------------------------------------------------------------------
+// 异步渲染：目标尺寸 / 主线程回退 / 后台服务队列
+// ---------------------------------------------------------------------------
+bool PdfPreviewWidget::computePageTarget(int page, QSize &requested, QSize &target, qreal &dpr) const
 {
-	if (!m_pdfDoc || page < 0 || page >= static_cast<int>(m_pageSizesPt.size())) return QImage();
-
+	if (!m_pdfDoc || page < 0 || page >= static_cast<int>(m_pageSizesPt.size())) return false;
 	const QSizeF pt = m_pageSizesPt.at(page);
-	const double dpr = devicePixelRatioF() > 0.0 ? devicePixelRatioF() : 1.0;
+	dpr = devicePixelRatioF() > 0.0 ? devicePixelRatioF() : 1.0;
 	const double logicalW = qMax(1e-6, pt.width() * m_scale);
 	const double logicalH = qMax(1e-6, pt.height() * m_scale);
-	const QSize requested(qMax(1, qRound(logicalW * dpr)),
-						  qMax(1, qRound(logicalH * dpr)));
+	requested = QSize(qMax(1, qRound(logicalW * dpr)),
+					  qMax(1, qRound(logicalH * dpr)));
 
-	// 与 PdfEdit_RenderPage 同口径限幅：单边 8192px、总像素 64M；超出时等比缩小，DPR 按实际像素反算
-	constexpr int kMaxTargetSide = 8192;
-	constexpr long long kMaxTargetPixels = 64LL * 1024 * 1024;
-	QSize target = requested;
-	if (target.width() > kMaxTargetSide || target.height() > kMaxTargetSide ||
-		static_cast<long long>(target.width()) * static_cast<long long>(target.height()) > kMaxTargetPixels) {
+	// 与 PdfEdit_RenderPage / 异步渲染层同口径限幅：单边 8192px、总像素 64M；超出时等比缩小
+	target = requested;
+	if (target.width() > scpdf::kPdfRenderMaxSide || target.height() > scpdf::kPdfRenderMaxSide ||
+		static_cast<qint64>(target.width()) * static_cast<qint64>(target.height()) > scpdf::kPdfRenderMaxPixels) {
 		double f = 1.0;
-		if (target.width() > kMaxTargetSide) f = std::min(f, static_cast<double>(kMaxTargetSide) / target.width());
-		if (target.height() > kMaxTargetSide) f = std::min(f, static_cast<double>(kMaxTargetSide) / target.height());
+		if (target.width() > scpdf::kPdfRenderMaxSide) {
+			f = std::min(f, static_cast<double>(scpdf::kPdfRenderMaxSide) / target.width());
+		}
+		if (target.height() > scpdf::kPdfRenderMaxSide) {
+			f = std::min(f, static_cast<double>(scpdf::kPdfRenderMaxSide) / target.height());
+		}
 		const double pixels = static_cast<double>(target.width()) * static_cast<double>(target.height());
-		if (pixels > static_cast<double>(kMaxTargetPixels)) {
-			f = std::min(f, std::sqrt(static_cast<double>(kMaxTargetPixels) / pixels));
+		if (pixels > static_cast<double>(scpdf::kPdfRenderMaxPixels)) {
+			f = std::min(f, std::sqrt(static_cast<double>(scpdf::kPdfRenderMaxPixels) / pixels));
 		}
 		target = QSize(qMax(1, static_cast<int>(std::floor(target.width() * f))),
 					   qMax(1, static_cast<int>(std::floor(target.height() * f))));
 	}
+	return true;
+}
+
+QImage PdfPreviewWidget::renderPageSynchronously(int page, const QSize &target)
+{
+	if (!m_pdfDoc) return QImage();
+	scpdf::PdfRenderSpec spec;
+	spec.page = page;
+	spec.targetSize = target;
+	spec.annotations = true;
+	spec.antialias = true;
+
+	scpdf::PdfRenderResult result;
+	scpdf::PdfError err;
+	if (!m_pdfDoc->render(spec, result, err) || result.image.isNull()) return QImage();
+	return result.image;
+}
+
+void PdfPreviewWidget::storeRenderedImage(int page, QImage img, const QSize &requested,
+										  const QSize &target, qreal dpr)
+{
+	if (img.isNull() || page < 0 || page >= static_cast<int>(m_pageSizesPt.size())) return;
+	if (img.size() != target) {
+		img = img.scaled(target, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+		if (img.isNull()) return;
+	}
+	const double logicalW = qMax(1e-6, m_pageSizesPt.at(page).width() * m_scale);
+	// 未限幅时保持原始 DPR；高倍缩放/限幅后按实际像素宽度反算 DPR，保证逻辑尺寸仍等于 pt * m_scale
+	const qreal effDpr = (target == requested)
+							 ? dpr
+							 : static_cast<qreal>(std::max(0.01, std::min(16.0, img.width() / logicalW)));
+	img.setDevicePixelRatio(effDpr);
+
+	auto old = m_imgCache.find(page);
+	if (old != m_imgCache.end()) {
+		m_lruBytes -= old.value().bytes;
+		m_imgCache.erase(old);
+		m_lruOrder.removeOne(page);
+	}
+	CachedImage entry;
+	entry.image = img;
+	entry.bytes = static_cast<qint64>(img.bytesPerLine()) * img.height();
+	entry.target = target;
+	m_imgCache.insert(page, entry);
+	touchLru(page);
+	m_lruBytes += entry.bytes;
+	evictCacheIfNeeded(page);
+}
+
+void PdfPreviewWidget::restartAsyncRenderer(const QString &sourcePath, const QByteArray &sourceData)
+{
+	m_renderQueue.clear();
+	m_renderActivePage = -1;
+	m_renderActiveTarget = QSize();
+	m_renderFailedPages.clear();
+	m_asyncState = AsyncState::Off;
+	if (!m_renderService) return;
+	if (sourcePath.isEmpty() && sourceData.isEmpty()) return;   // 无来源（不应发生）：退回同步渲染
+
+	scpdf::PdfOpenOptions opt;
+	opt.engine = m_engine;
+	m_asyncState = AsyncState::Opening;
+	if (!sourcePath.isEmpty()) m_renderService->open(sourcePath, opt);
+	else m_renderService->openFromMemory(sourceData, opt);
+}
+
+void PdfPreviewWidget::cancelPendingPageRequests()
+{
+	m_renderQueue.clear();
+	m_renderActivePage = -1;
+	m_renderActiveTarget = QSize();
+	if (m_renderService) m_renderService->cancel();
+}
+
+void PdfPreviewWidget::scheduleAsyncPage(int page)
+{
+	if (!m_renderService || m_editPageRenderer) return;
+	if (m_asyncState != AsyncState::Ready && m_asyncState != AsyncState::Opening) return;
+	if (m_renderFailedPages.contains(page)) return;
+	if (page == m_renderActivePage) return;
+	if (m_renderQueue.contains(page)) return;
+	m_renderQueue.append(page);
+	if (m_asyncState == AsyncState::Ready) pumpAsyncRender();
+}
+
+void PdfPreviewWidget::pumpAsyncRender()
+{
+	if (m_renderPumping) return;
+	if (!m_renderService || m_editPageRenderer) return;
+	if (m_asyncState != AsyncState::Ready) return;
+
+	m_renderPumping = true;
+	// 服务同时只处理一页：一页完成后由 pageReady 再次泵出队列里的下一页（可见页优先，预渲染页随后）
+	while (m_renderActivePage < 0 && !m_renderQueue.isEmpty()) {
+		const int page = m_renderQueue.takeFirst();
+		if (!m_pdfDoc || page < 0 || page >= static_cast<int>(m_pageSizesPt.size())) continue;
+		if (m_renderFailedPages.contains(page)) continue;
+		QSize requested, target;
+		qreal dpr = 1.0;
+		if (!computePageTarget(page, requested, target, dpr)) continue;
+		auto it = m_imgCache.find(page);
+		if (it != m_imgCache.end() && it.value().target == target && it.value().image.size() == target) {
+			touchLru(page);
+			continue;
+		}
+		m_renderActivePage = page;
+		m_renderActiveTarget = target;
+		// 服务内部缓存命中时会同步发出 pageReady（本函数在 m_renderPumping 保护下可重入安全）
+		m_renderService->requestPage(page, target, true);
+	}
+	m_renderPumping = false;
+}
+
+void PdfPreviewWidget::updateCanvasPage(int page)
+{
+	if (!m_canvas) return;
+	const QRectF r = pageRectInCanvas(page);
+	if (r.isValid() && !r.isEmpty()) {
+		m_canvas->update(r.toAlignedRect().adjusted(-2, -2, 2, 2));
+	} else {
+		m_canvas->update();
+	}
+}
+
+void PdfPreviewWidget::onRenderDocumentOpened(int pageCount, const QString &engineName)
+{
+	Q_UNUSED(pageCount);
+	Q_UNUSED(engineName);
+	if (m_asyncState != AsyncState::Opening) return;
+	m_asyncState = AsyncState::Ready;
+	pumpAsyncRender();
+	// 打开期间被取消/丢弃的可见页：若队列已空但画布仍显示占位，补一次重绘兜底
+	if (m_renderQueue.isEmpty() && m_renderActivePage < 0 && m_canvas) m_canvas->update();
+}
+
+void PdfPreviewWidget::onRenderOpenFailed(int code, const QString &message)
+{
+	Q_UNUSED(code);
+	Q_UNUSED(message);
+	if (m_asyncState != AsyncState::Opening) return;
+	// 后台打开失败：保留旧行为，页图退回主线程同步渲染，保证仍有可用预览
+	m_asyncState = AsyncState::Failed;
+	m_renderQueue.clear();
+	m_renderActivePage = -1;
+	m_renderActiveTarget = QSize();
+	if (m_canvas) m_canvas->update();
+}
+
+void PdfPreviewWidget::onRenderPageReady(int page, const QImage &image)
+{
+	if (m_renderActivePage == page) {
+		m_renderActivePage = -1;
+		m_renderActiveTarget = QSize();
+	}
+	if (!m_pdfDoc || m_editPageRenderer || m_asyncState != AsyncState::Ready || image.isNull() ||
+		page < 0 || page >= static_cast<int>(m_pageSizesPt.size())) {
+		if (!m_renderPumping) pumpAsyncRender();
+		return;
+	}
+	QSize requested, target;
+	qreal dpr = 1.0;
+	if (computePageTarget(page, requested, target, dpr)) {
+		storeRenderedImage(page, image, requested, target, dpr);
+		updateCanvasPage(page);
+	}
+	if (!m_renderPumping) pumpAsyncRender();
+}
+
+void PdfPreviewWidget::onRenderPageFailed(int page, int code, const QString &message)
+{
+	Q_UNUSED(message);
+	if (m_renderActivePage == page) {
+		m_renderActivePage = -1;
+		m_renderActiveTarget = QSize();
+	}
+	if (code != static_cast<int>(scpdf::PdfErrorCode::Cancelled) && page >= 0 &&
+		page < static_cast<int>(m_pageSizesPt.size())) {
+		// 单页异步失败：该页退回主线程同步渲染（其它页继续走异步）
+		m_renderFailedPages.insert(page);
+		updateCanvasPage(page);
+	}
+	if (!m_renderPumping) pumpAsyncRender();
+}
+
+QImage PdfPreviewWidget::pageImage(int page)
+{
+	if (!m_pdfDoc || page < 0 || page >= static_cast<int>(m_pageSizesPt.size())) return QImage();
+
+	QSize requested, target;
+	qreal dpr = 1.0;
+	if (!computePageTarget(page, requested, target, dpr)) return QImage();
 
 	auto it = m_imgCache.find(page);
 	if (it != m_imgCache.end()) {
@@ -930,47 +1173,35 @@ QImage PdfPreviewWidget::pageImage(int page)
 		m_lruOrder.removeOne(page);
 	}
 
-	QImage img;
 	if (m_editPageRenderer) {
+		// 编辑态工作副本：渲染器直接访问会话（非线程安全，只能主线程调用），保持同步出图
 		QString renderErr;
-		img = m_editPageRenderer(page, target.width(), target.height(), renderErr);
+		QImage img = m_editPageRenderer(page, target.width(), target.height(), renderErr);
 		if (img.isNull()) {
 			// 编辑态渲染失败时直接返回空图：不回退旧预览文档、不写缓存
 			return QImage();
 		}
-		if (img.size() != target) {
-			img = img.scaled(target, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-		}
-		if (img.isNull()) return QImage();
-	} else {
-		scpdf::PdfRenderSpec spec;
-		spec.page = page;
-		spec.targetSize = target;
-		spec.annotations = true;
-		spec.antialias = true;
+		storeRenderedImage(page, img, requested, target, dpr);
+		return m_imgCache.value(page).image;
+	}
 
-		scpdf::PdfRenderResult result;
-		scpdf::PdfError err;
-		if (!m_pdfDoc->render(spec, result, err) || result.image.isNull()) return QImage();
-		img = result.image;
-		if (img.size() != target) {
-			img = img.scaled(target, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-			if (img.isNull()) return QImage();
+	// 普通预览：后台线程渲染，UI 线程只贴缓存；首次绘制先返回占位并在 pageReady 后重绘
+	if (m_asyncState == AsyncState::Ready || m_asyncState == AsyncState::Opening) {
+		if (!m_renderFailedPages.contains(page)) {
+			scheduleAsyncPage(page);
+			// 服务内部缓存命中会同步回调并写入控件缓存，直接返回本次可画
+			auto hit = m_imgCache.constFind(page);
+			if (hit != m_imgCache.constEnd() && hit.value().target == target &&
+				hit.value().image.size() == target) {
+				return hit.value().image;
+			}
+			return QImage();
 		}
 	}
-	// 未限幅时保持原始 DPR；高倍缩放/限幅后按实际像素宽度反算 DPR，保证逻辑尺寸仍等于 pt * m_scale
-	const qreal effDpr = (target == requested)
-							 ? dpr
-							 : static_cast<qreal>(std::max(0.01, std::min(16.0, img.width() / logicalW)));
-	img.setDevicePixelRatio(effDpr);
 
-	CachedImage entry;
-	entry.image = img;
-	entry.bytes = static_cast<qint64>(img.bytesPerLine()) * img.height();
-	entry.target = target;
-	m_imgCache.insert(page, entry);
-	touchLru(page);
-	m_lruBytes += entry.bytes;
-	evictCacheIfNeeded(page);
-	return img;
+	// 回退：异步关闭/后台打开失败/单页失败时在主线程同步渲染
+	QImage img = renderPageSynchronously(page, target);
+	if (img.isNull()) return QImage();
+	storeRenderedImage(page, img, requested, target, dpr);
+	return m_imgCache.value(page).image;
 }

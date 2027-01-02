@@ -7,6 +7,8 @@
 #include <QImage>
 #include <QList>
 #include <QRectF>
+#include <QSet>
+#include <QSize>
 #include <QSizeF>
 #include <QVector>
 #include <QWidget>
@@ -19,6 +21,8 @@
 // 双版本  Qt5 需要 poppler-qt5 库  Qt6  CMake 自动链接
 // 基类 给接口就行
 #include "IPdfDocument.h"
+
+namespace scpdf { class PdfRenderService; }
 
 class QScrollArea;
 class QTimer;
@@ -94,6 +98,9 @@ public:
 	void clearEditPageRenderer();
 	bool hasEditPageRenderer() const { return static_cast<bool>(m_editPageRenderer); }
 	bool refreshDirtyPages(const QVector<int> &pages);
+	// 异步渲染诊断（M7 后续）：后台线程文档是否就绪 / 是否无在途或排队请求
+	bool isAsyncRenderActive() const;
+	bool isAsyncRenderIdle() const;
 	// 宿主加载新文档（loadPdf/loadFromMemory）替换成功后回调：通知编辑会话解除绑定
 	void setEditDetachHook(std::function<void()> fn) { m_editDetachHook = std::move(fn); }
 
@@ -135,9 +142,27 @@ private:
 	void evictCacheIfNeeded(int keepPage);
 	void invalidateImageCache();
 	void invalidatePageCache(int page);
-	bool loadDocumentInternal(std::unique_ptr<scpdf::IPdfDocument> doc, bool preserveView, QString &errorMsg);
+	bool loadDocumentInternal(std::unique_ptr<scpdf::IPdfDocument> doc, bool preserveView,
+							  const QString &sourcePath, const QByteArray &sourceData,
+							  QString &errorMsg);
 	void refreshEditOverlay();
 	void detachEditForNewDocument();
+
+	// ---- 异步渲染（后台线程渲染 + 主线程贴图）----
+	enum class AsyncState { Off, Opening, Ready, Failed };
+	bool computePageTarget(int page, QSize &requested, QSize &target, qreal &dpr) const;
+	QImage renderPageSynchronously(int page, const QSize &target);
+	void storeRenderedImage(int page, QImage img, const QSize &requested,
+							const QSize &target, qreal dpr);
+	void restartAsyncRenderer(const QString &sourcePath, const QByteArray &sourceData);
+	void cancelPendingPageRequests();
+	void scheduleAsyncPage(int page);
+	void pumpAsyncRender();
+	void onRenderDocumentOpened(int pageCount, const QString &engineName);
+	void onRenderOpenFailed(int code, const QString &message);
+	void onRenderPageReady(int page, const QImage &image);
+	void onRenderPageFailed(int page, int code, const QString &message);
+	void updateCanvasPage(int page);
 
 	// poppler-qt5 返回裸指针，poppler-qt6 返回 unique_ptr；统一用 unique_ptr 持有
 	std::unique_ptr<scpdf::IPdfDocument> m_pdfDoc;
@@ -166,6 +191,15 @@ private:
 	PdfEditOverlay *m_editOverlay = nullptr;    // M6：编辑工具 overlay（非拥有指针语义：由 remove 删除）
 	EditPageRenderFn m_editPageRenderer;        // M6 复审：编辑会话页渲染器（可为空）
 	std::function<void()> m_editDetachHook;     // M6 复审：换文档时通知会话解除绑定
+
+	// 异步渲染服务（后台线程独立打开同一来源文档；编辑工作副本渲染器仍在主线程）
+	std::unique_ptr<scpdf::PdfRenderService> m_renderService;
+	AsyncState m_asyncState = AsyncState::Off;
+	QVector<int> m_renderQueue;                 // 待请求页（去重）
+	int m_renderActivePage = -1;                // 服务当前在途页
+	QSize m_renderActiveTarget;
+	bool m_renderPumping = false;
+	QSet<int> m_renderFailedPages;              // 异步渲染失败页：退回主线程同步渲染
 
 	// ---------------- v2.0.0 私有实现区 结束 ----------------
 
