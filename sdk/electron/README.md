@@ -179,7 +179,7 @@ await edit.setPasswords('userpw', 'ownerpw', 3900);           // 后续 save()/e
 - 已知限制（与 C API 一致）：`PdfEdit_ChangedCallback/ProgressCallback/SetTool/GetTool` 与预览联动（`BindPreview` 等）属 Qt 宿主能力，Electron 插件不暴露；
   M7 的 6 个接口（`editRedactRects/editRedactQuads/editRedactSearchText/editReplaceText/editOptimize/editSetPasswords`）已于 2027-01-02 暴露，
   但仍是同步调用（无进度/取消回调）；`maxSnapshotBytes` 在 C API 已启用（`setHistoryLimit` 第二参数），JS 层已透传。
-- JS 冒烟覆盖见 `tests/smoke_electron_sdk.cjs`（M4/M5 92 项 + M7 新增断言）。
+- JS 冒烟覆盖见 `tests/smoke_electron_sdk.cjs`（M4/M5 + M7，共 115 项；在 Node 进程直连 N-API 插件）。
 
 ## Vue3 最小示例
 
@@ -194,5 +194,9 @@ npm start
 
 示例主进程只做窗口/IPC，`worker.cjs` 在 `utilityProcess` 中调用 SDK，`renderer/app.js` 把 RGBA Buffer 画到 `<canvas>`，
 演示打开/翻页/旋转/删页/插空白页/撤销/重做/另存为/表单字段/展平表单。
-**未做真实 Electron 自动化回归**（Node 冒烟只验证同一 N-API 插件的加载与全链路）；Vue3 示例仅作最小参考，
-你的实际项目里建议按「宿主项目接入」一节的 worker 结构自行组织，前端用 `index.d.ts` 的类型做 TS 校验。
+**真实 Electron 进程自动化回归**：`tests/smoke_electron_app.cjs` 用 Playwright `_electron` 启动真实 Electron，
+驱动 `tests/electron_e2e`（主进程 + preload + renderer + `utilityProcess` worker）走完 打开→Canvas 渲染→就地改字/段落回流→
+界面拖拽脱敏→撤销/重做→另存为→重开 校验（35 项），并加载本目录打包后的 Vue3 示例验证「打开 PDF + Canvas 渲染」（4 项）。
+前置条件：本机有 Electron 可执行文件（`--electron` 或 `SCPDF_ELECTRON_EXE`；默认查找 `build/electron-dist/electron.exe`）、
+全局或本地 Playwright（含 `_electron`），Vue3 示例目录已 `npm install --omit=dev` 安装 `vue`（缺失时自动跳过示例阶段）。
+Vue3 示例仍是最小参考，实际项目建议按「宿主项目接入」一节的 worker 结构组织，前端用 `index.d.ts` 做 TS 校验。

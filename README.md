@@ -56,7 +56,8 @@
   `scChatPdf.ini`、`scChatPdfConfig.cmake`）；MSVC + Qt6 可额外构建 Electron SDK
   `dist/scpdf-sdk-electron-win-x64/`（N-API 插件 + `@scpdf/pdf-core` + Vue3 示例，见 `sdk/electron/README.md`）。
 - **回归脚本**：`tests/smoke_v3_m2/m4/m5/m6/m7.py`、`tests/check_exports.py`（导出符号门禁）、
-  `tests/smoke_electron_sdk.cjs`（Electron SDK 冒烟），用法见 `tests/README.md`。
+  `tests/smoke_electron_sdk.cjs`（Electron SDK Node 冒烟）、`tests/smoke_electron_app.cjs`
+  （真实 Electron 进程 E2E：`tests/electron_e2e` 应用 + Playwright `_electron` + 打包后的 Vue3 示例），用法见 `tests/README.md`。
 
 ### 工程能力
 
@@ -240,7 +241,7 @@ MSVC：`-DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DSC_POPPLER_ROOT=.../popp
   或手工拷 `include/scChatPdfApi.h`、导入库、DLL、运行时 DLL、`share/`、`scChatPdf.ini`（也可设置 `SC_PDF_INSTALL_TO=<宿主目录>` 自动同步产物）。
 - **Electron SDK（雏形）**：`dist/scpdf-sdk-electron-win-x64/`，含 `addon/scpdf_addon.node`、`js/@scpdf/pdf-core`（JS + `.d.ts`）与
   Vue3 示例；基于 `qt65-msvc` + `SC_PDF_BUILD_ELECTRON_ADDON=ON` 生成，说明见 [sdk/electron/README.md](sdk/electron/README.md)。
-  2027-01-01 起 N-API/JS 层已补齐 M4 查找/标注与 M5 文本框/图片/水印/字体/展平全部接口（`tests/smoke_electron_sdk.cjs` 92 项通过）。
+  2027-01-01 起 N-API/JS 层已补齐 M4 查找/标注与 M5 文本框/图片/水印/字体/展平全部接口；2027-01-02 随 M7 补齐脱敏/改字/优化/密码/就地改字（`tests/smoke_electron_sdk.cjs` 115 项通过），并以 `tests/smoke_electron_app.cjs` 做真实 Electron 进程 + Vue3 示例自动化回归（39 项通过）。
 
 > 依赖细节：host 程序必须已有 Qt `QApplication` 与 Qt 事件循环；`PdfModule_Preview_Attach` 的 `hostWid` 必须是 **Qt 控件**的 `winId()`（内部通过 `QWidget::find` 定位宿主窗口）。无窗口的 `PdfView_*` / `PdfEdit_*` 不需要 Qt 应用对象。
 

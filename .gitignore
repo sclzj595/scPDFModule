@@ -28,3 +28,6 @@ __pycache__/
 /3rdparty/*
 !/3rdparty/README.md
 !/3rdparty/SHA256SUMS.txt
+
+# 前端依赖
+node_modules/

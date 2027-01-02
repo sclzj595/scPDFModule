@@ -1,0 +1,7 @@
+{
+  "name": "scpdf-electron-e2e",
+  "version": "1.0.0",
+  "private": true,
+  "description": "scChatPdf Electron SDK 真实进程端到端回归测试应用",
+  "main": "main.cjs"
+}

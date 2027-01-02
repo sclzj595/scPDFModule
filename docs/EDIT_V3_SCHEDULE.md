@@ -44,6 +44,9 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 > - **2027-01-01 M0~M6 冻结基线 `v1.2.0`**：版本号 `1.1.0`→`1.2.0`（CMake / Electron 包 / SDK 配置包）；`scChatPdfEditApi.h` 写明里程碑冻结规则（M0~M6 只允许追加，M7 桩签名 v3.0 前暂定）；四预设重编通过，`smoke_v3_m2/m4/m5/m6` = 172/149/144/154 全过、`check_exports.py` 四预设 99 导出全过、`smoke_electron_sdk.cjs` 92/92；打 annotated tag `v1.2.0`。冻结范围与已知限制见本文档 §6，M7 待启动。
 > - **2026-12-31 静态复审与 M4/M5 缺陷修复（云主机工作区，分支 `feat/v3-m4-find-annot`，未提交）**：修复 M5 嵌入字体复用在本页字体字典未初始化/跨页复制失败的 P0；`@document` 支持全文档扫描嵌入字体（含仅未嵌入字体页与空白页）并修正 PARTIAL `missingGlyphCount` 返回原嵌入子集缺字数；FreeText 中文改用嵌入/OFL 字体并手写自包含 AP，AP 外观流走 `pa.top` 显示坐标变换修复旋转/CropBox 页竖排错位；`FlattenAnnotations` 对 flags≠0 与含 Widget 页返回 `INVALID_ARG`（不破坏 `/AcroForm`）；`opacity=0` 默认语义写入头文件注释；`MuPdfDocument::openInternal` 补 `fz_stream` 释放；文本行几何改用定向 `PdfTextQuad` 并修复 `PdfView_FindText` 旋转页二次坐标变换。M4/M5 smoke 与本文档同步更新（新增嵌入复用实际绘制/跨页、旋转页 FreeText/文本框、Widget 拒绝等用例）；纯 MuPDF harness 36 项通过并用 PyMuPDF 独立复核产物；M6 专项复审问题（预览刷新/回调/表单跨页/Qt overlay 等）待用户确认 M5 复测通过后再进入。
 
+> - **2027-01-02 收尾修复与 Electron 真实进程 E2E（已推送 main `4109a55` 及其后提交）**：`PdfEdit_CommitInlineText` 段落回流修复（片段溢出升级整行、几何顺序选行/正序写回、行距取相邻行中位数、origin.y 对齐基线、layoutLines 折行丢空格修复）并补 `smoke_v3_m7.py` r18/r19（340/340）；重编 `scpdf_addon.node` 同步 `dist/scpdf-sdk-electron-win-x64`（DLL 与 `scChatPdf-sdk-qt65-msvc` 一致、含字体资源），`smoke_electron_sdk.cjs` 115/115；新增 `tests/electron_e2e` + `tests/smoke_electron_app.cjs`（Playwright `_electron` 驱动真实 Electron 33.4.11：打开/渲染/就地改字回流/界面拖拽脱敏/撤销重做/另存重开 35 项 + 打包 Vue3 示例 4 项）39/39 通过。
+> - 剩余路线图：① `src/Render/` 异步渲染接入 `PdfPreviewWidget` ② v2 `Preview_SearchText` 高亮定位 ③ `FlattenAnnotations` 生产化 + 脱敏深层过滤 ④ HTML 导出依赖治理（按序推进）。
+
 ### M0 地基（已完成）
 
 

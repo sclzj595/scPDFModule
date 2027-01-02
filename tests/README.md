@@ -191,6 +191,34 @@ python tests\check_exports.py --dll dist\scChatPdf-sdk-qt65-msvc\bin\scChatPdf_q
 # 可选 --write exports.txt 导出符号清单
 ```
 
+## smoke_electron_app.cjs
+
+Electron 真实进程端到端回归（Windows，Playwright `_electron` 驱动，需本机 Electron 可执行文件与 Playwright）：
+启动 `tests/electron_e2e`（真实主进程 + preload + renderer + `utilityProcess` worker 加载 dist 的 `@scpdf/pdf-core` 与
+`scpdf_addon.node`），覆盖：
+
+- 界面点击「打开 PDF」→ worker 打开文档（可编辑、2 页）→ Canvas 按页尺寸 612×792 渲染出文本墨迹
+- 经 utilityProcess 调 M7 `getTextInRect` / `commitInlineText`：加长第二行换行并触发同段第三行下移、undo 归位
+- 界面「框选脱敏区域」在 overlay 上真实拖拽 → `redactRects` 删除 SECRET、Canvas 脱敏区变黑块、其它文本保留；
+  界面「撤销」恢复文本与画面、「重做」再次删除
+- 界面「另存为…」落盘（`%PDF-` 头 + 大小校验）→ 改对话框指向另存文件重新打开：脱敏持久化、其它文本/第 2 页可搜、Canvas 重新渲染
+- renderer 无 console error / pageerror
+- 若 `<sdk>/js/examples/vue3-viewer/node_modules/vue` 已安装，再启动打包后的 **Vue3 示例**：点击「打开 PDF」后状态栏「已打开」、
+  Canvas 按页尺寸（1224×1584，2×）渲染墨迹、无 console error（未安装 vue 时打印 skip）
+
+```powershell
+# 默认 SDK: dist\scpdf-sdk-electron-win-x64；Electron 自动查找 build\electron-dist\electron.exe 等
+node tests\smoke_electron_app.cjs
+# 指定 Electron 可执行文件 / SDK / 应用目录
+node tests\smoke_electron_app.cjs --sdk dist\scpdf-sdk-electron-win-x64 --electron build\electron-dist\electron.exe
+```
+
+- 前置：Electron 可执行文件（`--electron` 或环境变量 `SCPDF_ELECTRON_EXE`；可解压 Electron win32-x64 包到 `build/electron-dist/`）、
+  Playwright（本地 `require('playwright')` 或全局 `%APPDATA%\npm\node_modules\playwright`）、Vue3 示例可选 `npm install --omit=dev`。
+- 脚本会剔除宿主可能注入的 `ELECTRON_RUN_AS_NODE` / `NODE_OPTIONS`，避免 Electron 退化为纯 Node 或被宿主 shim 干扰。
+- 门禁记录：2027-01-02 `qt65-msvc` 重编 addon 并重打包 `dist/scpdf-sdk-electron-win-x64` 后，`smoke_electron_sdk.cjs` **115 passed, 0 failed**；
+  `smoke_electron_app.cjs` **39 passed, 0 failed**（主应用 35 + Vue3 示例 4；Electron 33.4.11 + Playwright 1.63.0）。
+
 ## smoke_electron_sdk.cjs
 
 用 Node 加载 Electron SDK 的 `js/@scpdf/pdf-core`（N-API 插件 + `addon/scpdf_addon.node` + `bin/` 运行时），
