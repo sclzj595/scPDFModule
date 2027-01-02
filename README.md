@@ -2,7 +2,7 @@
 
 面向 Qt 桌面/嵌入端应用的 **PDF 预览与 HTML 导出模块**：以 `C API 动态库（DLL） + 单头文件` 的形式提供给宿主（如 scChat）集成，同时自带一个仅通过 C API 调用的独立预览器 `scChatPdfViewer` 用于联调与验证。
 
-- 当前版本：`scChatPdf 1.2.0`（C API v2.0.0 已冻结；v3 `PdfView_*` / `PdfEdit_*` M0~M6 已落地并随 `v1.2.0` 冻结，M7 脱敏/改字/优化待启动）
+- 当前版本：`scChatPdf 1.3.0`（C API v2.0.0 已冻结；v3 `PdfView_*` / `PdfEdit_*` M0~M7 已全部落地，含脱敏/改字/优化/密码与长任务进度，随 `v3.0` 冻结）
 - 语言/标准：C++17（对外为纯 C ABI）
 - 支持矩阵：Qt 5.15.2 / Qt 6.5.3 × MinGW（GCC 8.1 / 11.2）/ MSVC 2019 x64（Windows），Linux 方向预留
 
@@ -37,22 +37,30 @@
 - 通过外部 `wkhtmltopdf` 子进程导出（与库同目录或系统 `PATH` 查找）。
 - 可配置：页尺寸（mm）、四边距（mm）、横竖屏、JS 渲染等待延迟（适配 ECharts 等图表）。
 
-### v3 无窗口视图与编辑（Phase 1，`include/scChatPdfEditApi.h`）
+### v3 无窗口视图与编辑（`include/scChatPdfEditApi.h`，M0~M7）
 
 - **无窗口视图 `PdfView_*`**：打开/内存打开、页数/页信息、引擎切换/查询、按目标像素渲染 RGBA8888、
-  全文/单页文本查找（quads 显示坐标），不创建 `QApplication/QWidget`，供 Electron/QML/自绘 UI 使用（页索引 1-based）。
-- **编辑内核 `PdfEdit_*`**（仅 MuPDF）：打开/内存打开（内存工作副本，不改原文件）、旋转/设置旋转、
-  元数据、删除/移动/插入空白页/插入 PDF/提取页面、CropBox、批量事务一步撤销、Undo/Redo、
-  Full/Incremental 保存（备份 `.bak` + 临时文件原子替换）、`ExportBuffer`、AES-256 加密（页索引 0-based）。
+  全文/单页文本查找与文本行 quads，不创建 `QApplication/QWidget`，供 Electron/QML/自绘 UI 使用（页索引 1-based）。
+- **编辑内核 `PdfEdit_*`**（仅 MuPDF，M0~M7 全部落地）：打开/内存打开（内存工作副本，不改原文件）、
+  页面增删移、旋转、CropBox、插入/提取、元数据、批量事务与 Undo/Redo（步数 + 快照字节预算 FIFO）、
+  Full/Incremental 保存（`.bak` 备份 + 原子替换）、`ExportBuffer`、AES-256 加密/解密/权限。
+- **查找/标注/内容叠加**：全文/单页查找与 quads 几何、四种文本标注、便签/FreeText/Ink/形状/图片、
+  文本/图片水印、文本框与字体解析（`@document`/`@name`/路径、内置 OFL 中文字体、保存时子集化）、
+  表单字段枚举/改值/展平、注解展平。
+- **M7 编辑能力**：脱敏（矩形/quads/关键字真实删除，支持填色/透明/清元数据）、覆盖式改字
+  （不重排，原位叠字并自动缩放/裁剪）、图片降采样/重编码优化（一步 Undo、同参数幂等）、
+  就地改字（`GetTextInRect`/`GetTextMetricsInRect`/`CommitInlineText`）、密码设置与长任务取消/BUSY 保护。
+- **宿主联动（M6）**：内存加载/重载预览、编辑会话绑定预览与自动刷新、编辑工具模式（0~18）、
+  变更回调与进度回调、编辑工作副本渲染 `PdfEdit_RenderPage`。
 - **SDK 打包**：构建时生成 `dist/scChatPdf-sdk-<qt>-<toolchain>/`（头、导入库、DLL、运行时、`share/poppler`、
-  `scChatPdf.ini`、`scChatPdfConfig.cmake`）；MSVC + Qt6 可额外构建 Electron SDK 雏形
-  `dist/scpdf-sdk-electron-win-x64/`（N-API 插件 + `@scpdf/pdf-core` + Vue3 最小示例，见 `sdk/electron/README.md`）。
-- **回归脚本**：`tests/smoke_v3_m2.py`（C API 冒烟）、`tests/check_exports.py`（导出符号门禁）、
+  `scChatPdf.ini`、`scChatPdfConfig.cmake`）；MSVC + Qt6 可额外构建 Electron SDK
+  `dist/scpdf-sdk-electron-win-x64/`（N-API 插件 + `@scpdf/pdf-core` + Vue3 示例，见 `sdk/electron/README.md`）。
+- **回归脚本**：`tests/smoke_v3_m2/m4/m5/m6/m7.py`、`tests/check_exports.py`（导出符号门禁）、
   `tests/smoke_electron_sdk.cjs`（Electron SDK 冒烟），用法见 `tests/README.md`。
 
 ### 工程能力
 
-- 内置 spdlog 适配层（`src/Logger`，仅一个 TU include spdlog，异步 + 轮转，Release 编译期裁掉低级别日志）；当前预览/导出主路径尚未埋点，接口与宏已预留。
+- 内置 spdlog 适配层（`src/Logger`，仅一个 TU include spdlog，异步 + 轮转，Release 编译期裁掉低级别日志）；v3 编辑 C API 主路径已埋点，v2 预览/HTML 导出主路径尚未埋点。
 - CMake 预设覆盖 Qt5/Qt6 × MinGW/MSVC 四个组合，构建后自动部署运行时 DLL、`poppler-data`、`scChatPdf.ini`，可选用 `windeployqt` 与额外安装目录同步。
 - 内置日志、引擎、渲染层按职责分层，DLL 与独立 viewer 复用同一份 `scpdf_core` 静态库。
 
@@ -68,10 +76,10 @@ PdfModule/
 ├─ src/
 │  ├─ api/                       C API 实现：PdfModuleApi（v2）/ PdfModuleCore（句柄桥接）
 │  │                             + PdfModuleEditApi（PdfEdit_* / PdfView_* 桥接）
-│  ├─ Edit/                      v3 编辑内核：PdfEditSession / PageOps / Save（其余占位，见 docs/EDIT_V3_SCHEDULE.md）
+│  ├─ Edit/                      v3 编辑内核：Session/PageOps/Save/Content/Annot/Font/Redact/Form/Overlay 等（M0~M7）
 │  ├─ View/                      无窗口视图会话 PdfViewSession（PdfView_* 委托层）
 │  ├─ ui/                        PdfPreviewWidget：预览控件（视图模式/缩放/缓存/预渲染/回调）
-│  │  └─ edit/                   v3 编辑工具 overlay / 工具状态机（M6 占位）
+│  │  └─ edit/                   v3 编辑工具 overlay / 工具状态机（M6，工具 0~18 手势层）
 │  ├─ Engine/                    引擎抽象 IPdfDocument + PdfEngineFactory（选择/回退/ini）
 │  │  ├─ poppler/                poppler-qt5 / poppler-qt6 适配
 │  │  └─ muPDF/                  MuPDF 适配
@@ -328,9 +336,9 @@ type=auto
 - `PdfModule_Preview_SearchText` 目前只返回是否命中，尚未做命中高亮/自动滚动定位。
 - 内置 Logger 已编入库，但预览/导出主路径尚未埋点。
 - HTML 导出依赖外部 `wkhtmltopdf`，不随仓库分发，需自行下载放置。
-- HTML 导出存在两处已知问题（v2 冻结暂不改动，v3 一并修复）：① `QProcess::waitForFinished(3000)` 固定 3s 超时，未考虑 `jsDelayMs`（ECharts 等场景配大延迟必超时）；② 超时/失败路径未 kill 子进程，可能残留 wkhtmltopdf 进程。
-- v3 进度：M4 查找/标注、M5 水印/图片签名/文本框/中文字体、M6 表单/预览联动/编辑工具模式已落地并通过 Windows 四预设门禁（`smoke_v3_m2/m4/m5/m6` 172/149/144/154 项、`check_exports.py` 99 导出、Electron 冒烟 40/40，详见 `tests/README.md`）；M7（脱敏/改字/优化/v3.0 冻结）已暂缓。已知占位：`REDACT_RECT` 只输出选区不脱敏；`PdfEdit_SetPasswords` 为 `UNSUPPORTED` 桩；`PdfEdit_SetHistoryLimit` 的 `maxSnapshotBytes` 尚未启用。
-- Electron SDK 为 M3 原型：插件同步调用（JS 方法为 Promise 形态但底层同步，须放 `utilityProcess`）；Vue3 示例未做真实 Electron 自动化回归；N-API 异步化/取消/进度与完整 TS 文档归入 M7。
+- HTML 导出依赖外部 `wkhtmltopdf`，不随仓库分发，需自行下载放置；超时未覆盖 `jsDelayMs` 与失败路径残留子进程两处问题已在 1.3.0 修复（等待 `3000ms + jsDelayMs + 7000ms`，超时/异常退出会 `kill` 子进程）。
+- v3 进度：M0~M7 已全部落地并随 `v3.0` 冻结（含脱敏、覆盖改字、优化、密码、快照字节预算、长任务进度取消/BUSY 保护与就地改字）；`check_exports.py` 对当前头文件全量命中（共 **102** 导出 = v2 24 + v3 78），冒烟脚本 `smoke_v3_m2/m4/m5/m6/m7.py` 与 `smoke_electron_sdk.cjs` 见 `tests/README.md`。仍存边界：脱敏对 Pattern/Type3 字形/软蒙版内部不过滤；`FlattenAnnotations` 为整页 2 倍栅格化 POC；`Optimize` 后工作副本为明文（原加密文档需 `SetPasswords` 或 `encryptMode=2/1`）。
+- Electron SDK：N-API 插件已暴露 M0~M7 全量接口（含 M7 脱敏/改字/优化/密码），但仍为同步调用（JS 方法为 Promise 形态、底层同步，须放 `utilityProcess`）；Vue3 示例未做真实 Electron 自动化回归；N-API 异步化/取消/进度桥列为 `v3.0` 之后后续项。
 - 第三方依赖（MuPDF/Poppler 预编译前缀）不随仓库提交，需按 `3rdparty/README.md` 获取或自编。
 
 **性能关注点**

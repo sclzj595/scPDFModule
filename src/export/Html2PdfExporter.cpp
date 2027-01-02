@@ -69,11 +69,17 @@ bool Html2PdfExporter::exportHtmlToPdf(const QString &html, const QString &outPa
 		errorMsg = "wkhtmltopdf start failed: " + process.errorString();
 		return false;
 	}
-	if (!process.waitForFinished(3000)) {
+	// v3 M7 修复：等待时间必须覆盖 jsDelayMs（--javascript-delay），否则带 JS 延迟的页面必超时
+	const int jsDelay = (conf.jsDelayMs > 0) ? conf.jsDelayMs : 0;
+	const int timeoutMs = 3000 + jsDelay + 7000;   // 启动余量 3s + 延迟 + 渲染收尾 7s
+	if (!process.waitForFinished(timeoutMs)) {
+		// 失败/超时路径必须 kill 子进程，避免残留 wkhtmltopdf 与 QProcess 析构告警
+		process.kill();
+		process.waitForFinished(1000);
 		errorMsg = "wkhtmltopdf timeout";
 		return false;
 	}
-	if (process.exitCode() != 0) {
+	if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
 		errorMsg = "wkhtmltopdf error" + process.readAllStandardError();
 		return false;
 	}

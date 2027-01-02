@@ -670,20 +670,39 @@ std::vector<std::vector<unsigned int>> layoutLines(fz_context *ctx, DrawFont &df
 		}
 		std::vector<unsigned int> cur;
 		double curW = 0.0;
-		for (unsigned int cp : para) {
-			const unsigned int layoutCp = (cp == '\t') ? ' ' : cp;
+		auto measureCp = [&](unsigned int cp) -> double {
 			int cid = 0;
 			double wEm = 0.5;
-			if (!glyphForDraw(ctx, df, layoutCp, cid, wEm)) {
-				// 绘制阶段兜底把缺字换成方框：仍占位不丢字符
-				wEm = 0.5;
-			}
-			const double cw = wEm * fontSize;
+			if (!glyphForDraw(ctx, df, cp, cid, wEm)) wEm = 0.5;
+			return wEm * fontSize;
+		};
+		for (unsigned int cp : para) {
+			const unsigned int layoutCp = (cp == '\t') ? ' ' : cp;
+			const double cw = measureCp(layoutCp);
 			if (!cur.empty() && curW + cw > maxW + 1e-6) {
-				lines.push_back(cur);
-				cur.clear();
-				curW = 0.0;
-				if (isSpaceCp(layoutCp)) continue;   // 行首吞掉折行空格
+				// 词边界优先：回退到本行最后一个空格处断开；行内没有空格（CJK/超长单词）再按字硬断
+				std::size_t brk = 0;
+				for (std::size_t k = cur.size(); k > 0; --k) {
+					if (isSpaceCp(cur[k - 1])) {
+						brk = k - 1;
+						break;
+					}
+				}
+				if (brk == 0) {
+					lines.push_back(cur);
+					cur.clear();
+					curW = 0.0;
+					if (isSpaceCp(layoutCp)) continue;   // 行首吞掉折行空格
+				} else {
+					std::vector<unsigned int> rest(cur.begin() + static_cast<std::ptrdiff_t>(brk) + 1, cur.end());
+					cur.resize(brk);
+					while (!cur.empty() && isSpaceCp(cur.back())) cur.pop_back();   // 行尾不留空格
+					lines.push_back(cur);
+					cur = rest;
+					curW = 0.0;
+					for (unsigned int r : cur) curW += measureCp(r);
+					if (isSpaceCp(layoutCp)) continue;
+				}
 			}
 			cur.push_back(layoutCp);
 			curW += cw;
@@ -805,10 +824,35 @@ void fitImageRect(double imgW, double imgH, const OverlayRect &rect, bool keepAs
 
 } // namespace
 
-bool overlayAddTextBox(fz_context *ctx, pdf_document *doc, int page,
-					   const OverlayRect &rect, const std::string &utf8Text,
-					   const OverlayTextStyle &styleIn, PdfEditFontProvider &fonts,
-					   std::string &err)
+bool overlayFillPolygons(fz_context *ctx, pdf_document *doc, int page, const std::vector<OverlayPolygon> &polys, unsigned int rgb, std::string &err)
+{
+	if (!ctx || !doc) {
+		err = "文档未打开";
+		return false;
+	}
+	if (polys.empty()) return true;
+	PageAccess pa;
+	if (!openPage(ctx, doc, page, pa, err)) return false;
+
+	const double r = ((rgb >> 16) & 0xFF) / 255.0;
+	const double g = ((rgb >> 8) & 0xFF) / 255.0;
+	const double b = (rgb & 0xFF) / 255.0;
+	std::string ops = "q\n" + matStr(pa.top) + " cm\n";
+	ops += fmtNum(r) + " " + fmtNum(g) + " " + fmtNum(b) + " rg\n";
+	for (const OverlayPolygon &poly : polys) {
+		const std::vector<double> &xy = poly.xy;
+		if (xy.size() < 6 || (xy.size() & 1u)) continue;
+		ops += fmtNum(xy[0]) + " " + fmtNum(xy[1]) + " m\n";
+		for (size_t i = 2; i + 1 < xy.size(); i += 2) {
+			ops += fmtNum(xy[i]) + " " + fmtNum(xy[i + 1]) + " l\n";
+		}
+		ops += "h f\n";
+	}
+	ops += "Q\n";
+	return appendPageContent(ctx, doc, pa.pageObj, ops, false, err);
+}
+
+bool overlayAddTextBox(fz_context *ctx, pdf_document *doc, int page, const OverlayRect &rect, const std::string &utf8Text, const OverlayTextStyle &styleIn, PdfEditFontProvider &fonts, std::string &err)
 {
 	if (!ctx || !doc) {
 		err = "文档未打开";
@@ -833,6 +877,12 @@ bool overlayAddTextBox(fz_context *ctx, pdf_document *doc, int page,
 	style.opacity = std::max(0.01, std::min(1.0, style.opacity));
 	if (style.alignment < 0) style.alignment = 0;
 	if (style.alignment > 2) style.alignment = 2;
+	if (style.fitMode == 1) {
+		if (!std::isfinite(style.fitMinScale) || style.fitMinScale <= 0.0) style.fitMinScale = 0.5;
+		if (style.fitMinScale > 1.0) style.fitMinScale = 1.0;
+	} else {
+		style.fitMode = 0;
+	}
 
 	PageAccess pa;
 	if (!openPage(ctx, doc, page, pa, err)) return false;
@@ -848,17 +898,36 @@ bool overlayAddTextBox(fz_context *ctx, pdf_document *doc, int page,
 		return false;
 	}
 
-	const double fontSize = style.fontSizePt;
+	double fontSize = style.fontSizePt;
 	const double lineHeight = style.lineHeight;
 	const double pad = 2.0;
 	const double maxWidth = std::max(1.0, rect.w - pad * 2.0);
-	const std::vector<std::vector<unsigned int>> lines =
+	std::vector<std::vector<unsigned int>> lines =
 		layoutLines(ctx, df, utf8Text, fontSize, lineHeight, maxWidth, style.autoWrap != 0);
+	// fitMode=1：最宽行超过可用宽度时按比例缩字号，下限 fitMinScale 倍；仍超宽交给下方裁剪兜底
+	if (style.fitMode == 1) {
+		double widest = 0.0;
+		for (const std::vector<unsigned int> &ln : lines) {
+			widest = std::max(widest, measureLineWidth(ctx, df, ln, fontSize));
+		}
+		if (widest > maxWidth + 1e-6) {
+			fontSize *= std::max(style.fitMinScale, maxWidth / widest);
+		}
+	}
 
 	const std::string gsName = ensureExtGState(ctx, doc, pa, style.opacity, err);
 	if (style.opacity < 0.999 && gsName.empty()) {
 		releaseDrawFont(ctx, df);
 		return false;
+	}
+
+	// 自动换行时矩形高度可能装不下实际行数（宿主只能估算）：裁剪框按排版结果撑高，
+	// 横向仍受 rect.w 约束（不扩宽），避免最后几行被裁掉
+	double clipH = rect.h;
+	if (style.autoWrap != 0 && style.fitMode == 0) {
+		const double contentH = static_cast<double>(lines.size() - 1) * fontSize * lineHeight +
+								fontSize * 1.2 + pad * 2.0;
+		clipH = std::max(rect.h, contentH);
 	}
 
 	std::string ops;
@@ -885,7 +954,7 @@ bool overlayAddTextBox(fz_context *ctx, pdf_document *doc, int page,
 		ops += fmtNum(cr) + " " + fmtNum(cg) + " " + fmtNum(cb) + " RG\n";
 		ops += fmtNum(std::max(0.2, fontSize * 0.025)) + " w\n";
 	}
-	ops += fmtNum(rect.x) + " " + fmtNum(rect.y) + " " + fmtNum(rect.w) + " " + fmtNum(rect.h) + " re W n\n";
+	ops += fmtNum(rect.x) + " " + fmtNum(rect.y) + " " + fmtNum(rect.w) + " " + fmtNum(clipH) + " re W n\n";
 	ops += "BT\n";
 	ops += "/" + df.resName + " " + fmtNum(fontSize) + " Tf\n";
 	if (style.bold && df.mode == DrawFont::File) ops += "2 Tr\n";
@@ -971,9 +1040,7 @@ bool overlaySetFreeTextAppearance(fz_context *ctx, pdf_document *doc, int page,
 	}
 	fz_rect dispBox = pdf_annot_rect(ctx, annot);
 	if (!(dispBox.x1 > dispBox.x0) || !(dispBox.y1 > dispBox.y0)) {
-		dispBox = fz_make_rect(static_cast<float>(rect.x), static_cast<float>(rect.y),
-							   static_cast<float>(rect.x + rect.w),
-							   static_cast<float>(rect.y + rect.h));
+		dispBox = fz_make_rect(static_cast<float>(rect.x), static_cast<float>(rect.y), static_cast<float>(rect.x + rect.w), static_cast<float>(rect.y + rect.h));
 	}
 	const double dx0 = dispBox.x0;
 	const double dy0 = dispBox.y0;
@@ -996,11 +1063,8 @@ bool overlaySetFreeTextAppearance(fz_context *ctx, pdf_document *doc, int page,
 	const double layoutW = swapDim ? bh : bw;
 	const double layoutH = swapDim ? bw : bh;
 	const double maxWidth = std::max(1.0, layoutW - pad * 2.0);
-	const std::vector<std::vector<unsigned int>> lines =
-		layoutLines(ctx, df, utf8Text, fontSize, lineHeight, maxWidth, true);
-	const Mat textToDisplay = matMul(
-		matTranslate(dx0 + bw * 0.5, dy0 + bh * 0.5),
-		matMul(matRotateDeg(rotDeg), matTranslate(-layoutW * 0.5, -layoutH * 0.5)));
+	const std::vector<std::vector<unsigned int>> lines = layoutLines(ctx, df, utf8Text, fontSize, lineHeight, maxWidth, true);
+	const Mat textToDisplay = matMul(matTranslate(dx0 + bw * 0.5, dy0 + bh * 0.5), matMul(matRotateDeg(rotDeg), matTranslate(-layoutW * 0.5, -layoutH * 0.5)));
 
 	const double cr = style.hasColor ? style.colorR / 255.0 : 0.0;
 	const double cg = style.hasColor ? style.colorG / 255.0 : 0.0;
@@ -1053,21 +1117,17 @@ bool overlaySetFreeTextAppearance(fz_context *ctx, pdf_document *doc, int page,
 	int failed = 0;
 	std::string msg;
 	fz_try(ctx) {
-		buf = fz_new_buffer_from_copied_data(ctx,
-											 reinterpret_cast<const unsigned char *>(ops.data()),
-											 ops.size());
+		buf = fz_new_buffer_from_copied_data(ctx, reinterpret_cast<const unsigned char *>(ops.data()), ops.size());
 		res = pdf_new_dict(ctx, doc, 2);
 		fontDict = pdf_new_dict(ctx, doc, 2);
 		pdf_dict_puts(ctx, fontDict, df.resName.c_str(), fontObj);
 		pdf_dict_put(ctx, res, PDF_NAME(Font), fontDict);
 		pdf_drop_obj(ctx, fontDict);
 		fontDict = nullptr;
-		const fz_rect bbox = fz_make_rect(static_cast<float>(x0), static_cast<float>(y0),
-										  static_cast<float>(x1), static_cast<float>(y1));
+		const fz_rect bbox = fz_make_rect(static_cast<float>(x0), static_cast<float>(y0), static_cast<float>(x1), static_cast<float>(y1));
 		pdf_set_annot_appearance(ctx, annot, "N", nullptr, geom::identityMatrix(), bbox, res, buf);
 		// /DA 也指向页面已注册的字体资源，外部编辑器重新生成外观时不会退回未嵌入的 ChinaS/Helv
-		std::string da = "/" + df.resName + " " + fmtNum(fontSize) + " Tf " +
-						 fmtNum(cr) + " " + fmtNum(cg) + " " + fmtNum(cb) + " rg";
+		std::string da = "/" + df.resName + " " + fmtNum(fontSize) + " Tf " + fmtNum(cr) + " " + fmtNum(cg) + " " + fmtNum(cb) + " rg";
 		pdf_dict_put_text_string(ctx, pdf_annot_obj(ctx, annot), PDF_NAME(DA), da.c_str());
 		if (rotDeg != 0) pdf_dict_put_int(ctx, pdf_annot_obj(ctx, annot), PDF_NAME(Rotate), rotDeg);
 	}
@@ -1088,16 +1148,13 @@ bool overlaySetFreeTextAppearance(fz_context *ctx, pdf_document *doc, int page,
 	return true;
 }
 
-bool overlayAddImage(fz_context *ctx, pdf_document *doc, int page,
-					 const OverlayRect &rect, const std::string &imgBytes,
-					 double opacity, int keepAspect, std::string &err)
+bool overlayAddImage(fz_context *ctx, pdf_document *doc, int page, const OverlayRect &rect, const std::string &imgBytes, double opacity, int keepAspect, std::string &err)
 {
 	if (!ctx || !doc) {
 		err = "文档未打开";
 		return false;
 	}
-	if (!std::isfinite(rect.x) || !std::isfinite(rect.y) ||
-		!std::isfinite(rect.w) || !std::isfinite(rect.h) || rect.w <= 0.0 || rect.h <= 0.0) {
+	if (!std::isfinite(rect.x) || !std::isfinite(rect.y) || !std::isfinite(rect.w) || !std::isfinite(rect.h) || rect.w <= 0.0 || rect.h <= 0.0) {
 		err = "图片矩形非法（宽高必须 > 0）";
 		return false;
 	}
@@ -1150,11 +1207,7 @@ bool overlayAddImage(fz_context *ctx, pdf_document *doc, int page,
 	return appendPageContent(ctx, doc, pa.pageObj, ops, false, err);
 }
 
-bool overlayAddWatermark(fz_context *ctx, pdf_document *doc,
-						 const OverlayWatermarkStyle &styleIn,
-						 const std::vector<int> &pagesIn,
-						 const std::string &imgBytes,
-						 PdfEditFontProvider &fonts, std::string &err)
+bool overlayAddWatermark(fz_context *ctx, pdf_document *doc, const OverlayWatermarkStyle &styleIn, const std::vector<int> &pagesIn, const std::string &imgBytes, PdfEditFontProvider &fonts, std::string &err)
 {
 	if (!ctx || !doc) {
 		err = "文档未打开";

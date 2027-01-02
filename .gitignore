@@ -19,6 +19,7 @@ Desktop.ini
 # 日志与临时文件
 *.log
 *.tmp
+__pycache__/
 
 # AI 工具本地工作目录
 .workbuddy/

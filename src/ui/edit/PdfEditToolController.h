@@ -42,6 +42,17 @@ public:
 	virtual bool setFormFieldValue(const QString &name, const QString &value, QString &err) = 0;
 	// 文本选区更新（M6：SELECT_TEXT 命中后通知会话 markSelectionChanged）
 	virtual void notifySelectionChanged() = 0;
+
+	// INLINE_TEXT（就地编辑，M7 追加）：取页面 pt 命中的文本行（行矩形 + 原文 + 估算字号）；
+	// 命中不到文字返回 false（err 可为空，表示"这里是空白"而非故障）
+	virtual bool lineTextAt(int page, const QPointF &pt, QRectF &lineRect, QString &text,
+							double &fontSizePt) = 0;
+	// INLINE_TEXT 提交：text 为空 = 只删除该行原文；否则透明删除 + 原位覆盖（合并为 1 步撤销）
+	virtual bool commitInlineText(int page, const QRectF &rect, const QString &text,
+								  double fontSizePt, QString &err) = 0;
+	// FREE_TEXT（框选后弹输入）：写 FreeText 注解（手工外观流 + 自包含字体）
+	virtual bool addFreeText(int page, const QRectF &rect, const QString &text,
+							 const PdfEditAnnotStyle &style, QString &err) = 0;
 };
 
 class PdfEditToolController : public QObject
@@ -56,7 +67,11 @@ public:
 	void setTool(int tool);
 	void setTool(int tool, const PdfEditAnnotStyle &style);
 
-	static bool isValidTool(int tool) { return tool >= 0 && tool <= 13; }
+	// 0 NONE 1 SELECT_TEXT 2 HIGHLIGHT 3 UNDERLINE 4 STRIKEOUT 5 REDACT_RECT
+	// 6 NOTE 7 TEXTBOX 8 INK 9 SHAPE_LINE 10 SHAPE_RECT 11 SHAPE_ELLIPSE
+	// 12 IMAGE 13 FORM_FIELD 14 INLINE_TEXT（双击/单击文字行就地改写）
+	// 15 SQUIGGLY 16 SHAPE_ARROW 17 REWRITE（框选后由宿主弹框改写）18 FREE_TEXT
+	static bool isValidTool(int tool) { return tool >= 0 && tool <= 18; }
 
 signals:
 	void toolChanged(int tool);

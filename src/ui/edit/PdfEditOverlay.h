@@ -31,6 +31,8 @@ public:
 signals:
 	void errorOccurred(const QString &message);
 	void redactionReady(int page, const QRectF &rectPage);
+	// REWRITE（工具码 17）：框选完成，交给宿主弹框输入新内容并执行「删原文 + 原位叠加」
+	void rewriteReady(int page, const QRectF &rectPage);
 
 protected:
 	void paintEvent(QPaintEvent *event) override;
@@ -57,6 +59,8 @@ private:
 	void clearSelection();
 
 	void beginTextBox(const PageHit &hit, const QRectF &pageRect);
+	// INLINE_TEXT（M7）：单击文字行 → 就地浮出输入框（预填原文）；空内容提交 = 只删除
+	void beginInlineEdit(const PageHit &hit);
 	void finishTextEditor(bool commit);
 	void commitFormClick(const PageHit &hit);
 	void commitInkGesture();
@@ -86,10 +90,13 @@ private:
 	int m_redactPage = -1;
 	QRectF m_redactRect;
 
-	// TEXTBOX 内联编辑器
+	// TEXTBOX / INLINE_TEXT 内联编辑器
 	QTextEdit *m_textEditor = nullptr;
 	int m_textPage = -1;
 	QRectF m_textRect;
+	bool m_inlineMode = false;       // true = INLINE_TEXT（提交语义：空文本 = 删除）
+	double m_inlineFontPt = 0.0;     // 就地编辑沿用的原文字号
+	qint64 m_inlineGuardUntilMs = 0; // 打开后 300ms 内吞掉落在输入框上的鼠标事件（双击残留）
 };
 
 #endif // PDF_EDIT_OVERLAY_H

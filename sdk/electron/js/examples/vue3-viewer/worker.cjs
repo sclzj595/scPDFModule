@@ -8,6 +8,15 @@ const pdf = require(path.resolve(__dirname, '..', '..'));
 let view = null;
 let edit = null;
 
+async function stateAfterEdit() {
+  return {
+    pageCount: await edit.pageCount(),
+    modified: await edit.isModified(),
+    canUndo: await edit.canUndo(),
+    canRedo: await edit.canRedo(),
+  };
+}
+
 function closeAll() {
   if (edit) { try { edit.close(); } catch (_) {} edit = null; }
   if (view) { try { view.close(); } catch (_) {} view = null; }
@@ -94,6 +103,26 @@ const methods = {
       canUndo: await edit.canUndo(),
       canRedo: await edit.canRedo(),
     };
+  },
+
+  // ---- M7：脱敏 / 改字 / 优化 ----
+
+  async redactRect(page, rect, opt) {
+    if (!edit) throw new Error('当前文档为只读');
+    await edit.redactRects(page, [rect], opt || { fillRgb: 0x000000, fill: true });
+    return stateAfterEdit();
+  },
+
+  async replaceText(page, oldText, newText, style) {
+    if (!edit) throw new Error('当前文档为只读');
+    await edit.replaceText(page, oldText, newText, style || null);
+    return stateAfterEdit();
+  },
+
+  async optimize(opt) {
+    if (!edit) throw new Error('当前文档为只读');
+    await edit.optimize(opt || { maxImageDpi: 150, jpegQuality: 75, removeMetadata: true });
+    return stateAfterEdit();
   },
 
   async state() {

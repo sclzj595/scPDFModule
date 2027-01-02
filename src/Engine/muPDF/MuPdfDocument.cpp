@@ -5,6 +5,7 @@
 #include "MuPdfPixmap.h"
 
 #include <mupdf/fitz.h>
+#include <mupdf/pdf.h>
 
 #include <QByteArray>
 #include <QHash>
@@ -407,6 +408,16 @@ bool MuPdfDocument::render(const PdfRenderSpec &spec, PdfRenderResult &out, PdfE
 	if (bounds.width() <= 0.0 || bounds.height() <= 0.0) {
 		err = muPdfError(PdfErrorCode::Corrupt, QStringLiteral("页面尺寸为 0"));
 		return false;
+	}
+	// 注解外观刷新：外部工具/本模块写入的注解可能没有 AP 外观流，fz_run_page 会直接跳过，
+	// 表现为"文档里有批注但预览看不到"。这里生成/刷新一次 AP（失败只告警，不阻断渲染）。
+	if (spec.annotations) {
+		fz_context *actx = d->ctx.get();
+		fz_try(actx) {
+			pdf_update_page(actx, reinterpret_cast<pdf_page *>(page.get()));
+		} fz_catch(actx) {
+			(void)fz_caught_message(actx);
+		}
 	}
 	QImage image(ts, QImage::Format_RGB32);
 	if (image.isNull()) {

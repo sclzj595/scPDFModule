@@ -59,6 +59,86 @@ bool PdfEditSession::fail(int code, const QString &msg, QString &err)
 	return false;
 }
 
+bool PdfEditSession::runMuOp(const std::function<bool(std::string &)> &op, std::string &opErr)
+{
+	fz_context *c = m_ctx.get();
+	bool ok = false;
+	fz_var(ok);
+	fz_try(c) {
+		ok = op(opErr);
+	}
+	fz_catch(c) {
+		const char *m = fz_caught_message(c);
+		opErr = m ? m : "";
+		ok = false;
+	}
+	return ok;
+}
+
+bool PdfEditSession::abortMutation(bool cancelled, const QList<QByteArray> &redoKeep, const QString &what,
+								   const QString &cancelMsg, const std::string &opErr, int failCode, QString &err)
+{
+	rollbackFailedMutation();
+	m_redo = redoKeep;
+	if (cancelled) return fail(PDF_EDIT_ERR_CANCELLED, cancelMsg, err);
+	const QString msg = opErr.empty() ? QStringLiteral("%1失败").arg(what)
+									  : QStringLiteral("%1失败: %2").arg(what, QString::fromUtf8(opErr.c_str()));
+	return fail(failCode, msg, err);
+}
+
+void PdfEditSession::trimHistoryStack(QList<QByteArray> &stack)
+{
+	while (stack.size() > m_maxSteps) stack.removeFirst();
+	if (m_maxSnapshotBytes <= 0) return;
+	qint64 total = 0;
+	for (const QByteArray &snap : stack) total += snap.size();
+	// 至少保留最近 1 步：预算再小也要让刚发生的修改可撤销
+	while (stack.size() > 1 && total > m_maxSnapshotBytes) {
+		total -= stack.first().size();
+		stack.removeFirst();
+	}
+}
+
+void PdfEditSession::setHistoryLimit(int maxSteps, int maxSnapshotBytes)
+{
+	if (maxSteps > 0) setMaxSteps(maxSteps);
+	m_maxSnapshotBytes = (maxSnapshotBytes < 0) ? 0 : static_cast<qint64>(maxSnapshotBytes);
+	trimHistoryStack(m_undo);   // 调小预算立即裁剪已有历史（FIFO）
+	trimHistoryStack(m_redo);
+}
+
+bool PdfEditSession::enterLongTask(QString &err)
+{
+	if (m_busy) {
+		return fail(PDF_EDIT_ERR_BUSY, QStringLiteral("会话正忙：已有长任务在执行"), err);
+	}
+	m_busy = true;
+	return true;
+}
+
+bool PdfEditSession::setPasswords(const char *userPassword, const char *ownerPassword,
+								  unsigned int permissions, QString &err)
+{
+	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	const QByteArray owner = ownerPassword ? QByteArray(ownerPassword) : QByteArray();
+	const QByteArray user = userPassword ? QByteArray(userPassword) : QByteArray();
+	if (owner.isEmpty()) {
+		return fail(PDF_EDIT_ERR_INVALID_ARG,
+					QStringLiteral("ownerPassword 不能为空（PDF 权限设置需要所有者密码）"), err);
+	}
+	if (owner.size() > 127 || user.size() > 127) {
+		return fail(PDF_EDIT_ERR_INVALID_ARG,
+					QStringLiteral("密码过长（UTF-8 最长 127 字节）"), err);
+	}
+	// 独立生效：不改当前工作副本，登记“后续 KEEP（encryptMode=0）保存/导出按此重设 AES-256 加密”
+	m_baselineReencrypted = true;
+	m_sourceEncrypted = true;
+	m_baselineUserPwd = user;
+	m_baselineOwnerPwd = owner;
+	m_baselinePermissions = permissions;
+	return doneOk(err);
+}
+
 void PdfEditSession::closeDoc()
 {
 	if (m_doc) {
@@ -96,8 +176,7 @@ void PdfEditSession::close()
 	m_baseline = QByteArray();
 	clearPreviewDirty();
 	m_batchChanged = false;
-	m_lastCode = PDF_EDIT_OK;
-	m_lastMsg.clear();
+	markOk();
 }
 
 bool PdfEditSession::replaceDocFromData(const QByteArray &data, bool needAuth, QString &err)
@@ -106,6 +185,7 @@ bool PdfEditSession::replaceDocFromData(const QByteArray &data, bool needAuth, Q
 
 	// 先释放旧文档/旧流，再更新被流引用的字节缓冲
 	closeDoc();
+	m_lastOptimizeKey.clear();
 
 	fz_stream *stm = nullptr;
 	pdf_document *doc = nullptr;
@@ -221,8 +301,7 @@ bool PdfEditSession::open(const QString &path, const QString &password, QString 
 {
 	close();
 	m_password = password;
-	m_lastCode = PDF_EDIT_OK;
-	m_lastMsg.clear();
+	markOk();
 
 	if (!m_ctx.valid()) return fail(PDF_EDIT_ERR_OOM, QStringLiteral("fz_new_context 失败"), err);
 
@@ -253,7 +332,7 @@ bool PdfEditSession::open(const QString &path, const QString &password, QString 
 
 bool PdfEditSession::getPageInfo(int page, PdfEditPageInfo &out, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 	if (page < 0 || page >= m_pageCount) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("page 越界: %1").arg(page), err);
 
 	out.h.structSize = static_cast<int>(sizeof(PdfEditPageInfo));
@@ -328,6 +407,8 @@ PdfEditSaveOptions PdfEditSession::snapshotOptions() const
 
 bool PdfEditSession::snapshotBeforeMutation(QString &err)
 {
+	// 任何内容修改后，上次 Optimize 的幂等指纹失效
+	m_lastOptimizeKey.clear();
 	// 事务内合并为一步撤销：只在 beginBatch 时压一次起点快照，中间修改不再压栈/清重做
 	if (m_inBatch) return true;
 	QByteArray snap;
@@ -335,16 +416,14 @@ bool PdfEditSession::snapshotBeforeMutation(QString &err)
 		return false;   // serializeCurrent 已写 lastCode/lastMsg
 	}
 	m_undo.append(snap);
-	while (m_undo.size() > m_maxSteps) {
-		m_undo.removeFirst();
-	}
+	trimHistoryStack(m_undo);
 	m_redo.clear();
 	return true;
 }
 
 bool PdfEditSession::setPageRotation(int page, int degrees, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 	if (degrees != 0 && degrees != 90 && degrees != 180 && degrees != 270) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("rotation 只能是 0/90/180/270，当前: %1").arg(degrees), err);
 	if (page < 0 || page >= m_pageCount) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("page 越界: %1").arg(page), err);
 
@@ -376,7 +455,7 @@ bool PdfEditSession::setPageRotation(int page, int degrees, QString &err)
 
 bool PdfEditSession::setMetadata(const QString &key, const QString &value, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 
 	pdf_obj *nameKey = nullptr;
 	if (!metadataKeyName(key, &nameKey)) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("不支持的元数据键: %1（支持 title/author/subject/keywords/creator/producer）").arg(key), err);
@@ -417,7 +496,7 @@ bool PdfEditSession::setMetadata(const QString &key, const QString &value, QStri
 
 bool PdfEditSession::serializeCurrent(const PdfEditSaveOptions &opt, QByteArray &out, QString &err, bool subsetFonts)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 	// 加密语义：encryptMode=0（KEEP）保留“基线/原文档”的加密状态。
 	// 若原文档加密、当前工作副本却是明文（undo/redo/cancelBatch/失败回滚重载明文快照后），
 	// 原密码/权限已不可恢复，必须显式报错而不是静默输出明文。
@@ -518,6 +597,8 @@ bool PdfEditSession::saveToFile(const QString &path, const PdfEditSaveOptions &o
 {
 	// 事务进行中禁止保存：Save 会清空撤销栈，与未提交事务冲突
 	if (m_inBatch) return fail(PDF_EDIT_ERR_BUSY, QStringLiteral("事务进行中，请先 EndBatch 或 CancelBatch"), err);
+	if (!enterLongTask(err)) return false;
+	struct LongTaskRelease { PdfEditSession *s; ~LongTaskRelease() { s->leaveLongTask(); } } release{ this };
 	// 进度取消：开始前与写盘前各检查一次，取消不会触碰目标文件
 	if (progressCancelled(0, 3, "save")) {
 		return fail(PDF_EDIT_ERR_CANCELLED, QStringLiteral("保存已取消"), err);
@@ -570,6 +651,11 @@ bool PdfEditSession::undo()
 		fail(PDF_EDIT_ERR_BUSY, QStringLiteral("事务进行中，不能撤销"), err);
 		return false;
 	}
+	// M7：宿主回调（Changed/Progress）内重入撤销会打断正在进行的修改/快照，统一按忙处理
+	if (inCallback()) {
+		fail(PDF_EDIT_ERR_BUSY, QStringLiteral("回调执行中，不能重入撤销"), err);
+		return false;
+	}
 	if (m_undo.isEmpty()) {
 		fail(PDF_EDIT_ERR_STATE, QStringLiteral("没有可撤销的操作"), err);
 		return false;
@@ -581,9 +667,7 @@ bool PdfEditSession::undo()
 
 	const QByteArray target = m_undo.takeLast();
 	m_redo.append(cur);
-	while (m_redo.size() > m_maxSteps) {
-		m_redo.removeFirst();
-	}
+	trimHistoryStack(m_redo);
 
 	if (!replaceDocFromData(target, /*needAuth=*/false, err)) {
 		return false;
@@ -607,6 +691,10 @@ bool PdfEditSession::redo()
 		fail(PDF_EDIT_ERR_BUSY, QStringLiteral("事务进行中，不能重做"), err);
 		return false;
 	}
+	if (inCallback()) {
+		fail(PDF_EDIT_ERR_BUSY, QStringLiteral("回调执行中，不能重入重做"), err);
+		return false;
+	}
 	if (m_redo.isEmpty()) {
 		fail(PDF_EDIT_ERR_STATE, QStringLiteral("没有可重做的操作"), err);
 		return false;
@@ -617,9 +705,7 @@ bool PdfEditSession::redo()
 
 	const QByteArray target = m_redo.takeLast();
 	m_undo.append(cur);
-	while (m_undo.size() > m_maxSteps) {
-		m_undo.removeFirst();
-	}
+	trimHistoryStack(m_undo);
 
 	if (!replaceDocFromData(target, /*needAuth=*/false, err)) {
 		return false;
@@ -635,8 +721,7 @@ bool PdfEditSession::openFromMemory(const QByteArray &data, const QString &passw
 {
 	close();
 	m_password = password;
-	m_lastCode = PDF_EDIT_OK;
-	m_lastMsg.clear();
+	markOk();
 
 	if (!m_ctx.valid()) return fail(PDF_EDIT_ERR_OOM, QStringLiteral("fz_new_context 失败"), err);
 	if (data.isEmpty()) return fail(PDF_EDIT_ERR_IO, QStringLiteral("内存数据为空"), err);
@@ -662,7 +747,7 @@ bool PdfEditSession::openFromMemory(const QByteArray &data, const QString &passw
 
 bool PdfEditSession::beginBatch(const char *name, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 	if (m_inBatch) return fail(PDF_EDIT_ERR_STATE, QStringLiteral("已有进行中的事务"), err);
 
 	// 事务开始：压一份起点快照；事务内的修改由 snapshotBeforeMutation 守卫合并为一步撤销
@@ -675,7 +760,7 @@ bool PdfEditSession::beginBatch(const char *name, QString &err)
 
 bool PdfEditSession::endBatch(QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 	if (!m_inBatch) return fail(PDF_EDIT_ERR_STATE, QStringLiteral("没有进行中的事务"), err);
 	m_inBatch = false;
 	if (m_batchChanged) {
@@ -689,7 +774,7 @@ bool PdfEditSession::endBatch(QString &err)
 
 bool PdfEditSession::cancelBatch(QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 	if (!m_inBatch) return fail(PDF_EDIT_ERR_STATE, QStringLiteral("没有进行中的事务"), err);
 	m_inBatch = false;
 
@@ -742,7 +827,7 @@ bool PdfEditSession::refreshPageCount()
 bool PdfEditSession::listFormFields(std::vector<FormFieldRecord> &out, QString &err)
 {
 	out.clear();
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 
 	std::string opErr;
 	std::vector<FormFieldRecord> list;
@@ -754,14 +839,13 @@ bool PdfEditSession::listFormFields(std::vector<FormFieldRecord> &out, QString &
 	}
 	out.swap(list);
 	err.clear();
-	m_lastCode = PDF_EDIT_OK;
-	m_lastMsg.clear();
+	markOk();
 	return true;
 }
 
 bool PdfEditSession::setFormFieldValue(const QString &fieldName, const QString &value, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 	if (fieldName.trimmed().isEmpty()) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("字段名不能为空"), err);
 
 	const std::string nameUtf8 = fieldName.toUtf8().toStdString();
@@ -797,8 +881,7 @@ bool PdfEditSession::setFormFieldValue(const QString &fieldName, const QString &
 	}
 
 	if (st == FormSetOk) {
-		m_lastCode = PDF_EDIT_OK;
-		m_lastMsg.clear();
+		markOk();
 		err.clear();
 		markModified();
 		return true;
@@ -830,22 +913,20 @@ FormHitStatus PdfEditSession::findFormFieldAt(int page, double x, double y,
 		return st;
 	}
 	if (st == FormHitNone) {
-		m_lastCode = PDF_EDIT_OK;
-		m_lastMsg.clear();
+		markOk();
 		return st;
 	}
 	name = QString::fromUtf8(rec.name.c_str());
 	value = QString::fromUtf8(rec.value.c_str());
 	type = rec.type;
-	m_lastCode = PDF_EDIT_OK;
-	m_lastMsg.clear();
+	markOk();
 	return st;
 }
 
 bool PdfEditSession::formFieldOptions(const QString &fieldName, QVector<QString> &options, QString &err)
 {
 	options.clear();
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 	if (fieldName.trimmed().isEmpty()) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("字段名不能为空"), err);
 	std::vector<std::string> opts;
 	std::string opErr;
@@ -855,8 +936,7 @@ bool PdfEditSession::formFieldOptions(const QString &fieldName, QVector<QString>
 	}
 	for (const std::string &s : opts) options.append(QString::fromUtf8(s.c_str()));
 	err.clear();
-	m_lastCode = PDF_EDIT_OK;
-	m_lastMsg.clear();
+	markOk();
 	return true;
 }
 
@@ -864,7 +944,7 @@ bool PdfEditSession::formFieldDisplayValue(const QString &fieldName, const QStri
 										   QString &display, QString &err)
 {
 	display = rawValue;
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 	if (fieldName.trimmed().isEmpty()) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("字段名不能为空"), err);
 	std::string out;
 	std::string opErr;
@@ -875,14 +955,13 @@ bool PdfEditSession::formFieldDisplayValue(const QString &fieldName, const QStri
 	}
 	display = QString::fromUtf8(out.c_str());
 	err.clear();
-	m_lastCode = PDF_EDIT_OK;
-	m_lastMsg.clear();
+	markOk();
 	return true;
 }
 
 bool PdfEditSession::flattenForm(int flags, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 	// 0/1 进度取消检查必须在拍快照前：取消不修改文档，也不得清 redo/结束事务
 	if (progressCancelled(0, 1, "flatten-form")) {
 		return fail(PDF_EDIT_ERR_CANCELLED, QStringLiteral("已取消"), err);
@@ -905,8 +984,7 @@ bool PdfEditSession::flattenForm(int flags, QString &err)
 	}
 
 	if (st == FormFlattenOk) {
-		m_lastCode = PDF_EDIT_OK;
-		m_lastMsg.clear();
+		markOk();
 		err.clear();
 		markModified();
 		return true;
@@ -923,7 +1001,7 @@ bool PdfEditSession::renderPage(int page, int widthPx, int heightPx, int flags,
 								EditRenderBuffer &out, QString &err)
 {
 	out = EditRenderBuffer{};
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 	// 与 PdfEditRenderOps 保持同一上限：单边 8192px、总像素 64M，参数越界统一返回 INVALID_ARG
 	const long long pixels = static_cast<long long>(widthPx) * static_cast<long long>(heightPx);
 	if (page < 0 || page >= m_pageCount || widthPx <= 0 || heightPx <= 0 ||
@@ -950,14 +1028,13 @@ bool PdfEditSession::renderPage(int page, int widthPx, int heightPx, int flags,
 	}
 	out = tmp;
 	err.clear();
-	m_lastCode = PDF_EDIT_OK;
-	m_lastMsg.clear();
+	markOk();
 	return true;
 }
 
 bool PdfEditSession::bindPreview(PreviewReloadFn reload, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 	if (!reload) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("预览刷新回调为空"), err);
 	m_previewReload = std::move(reload);
 	if (m_previewDirty && m_autoPreviewRefresh) {
@@ -966,8 +1043,7 @@ bool PdfEditSession::bindPreview(PreviewReloadFn reload, QString &err)
 		clearPreviewDirty();
 	}
 	err.clear();
-	m_lastCode = PDF_EDIT_OK;
-	m_lastMsg.clear();
+	markOk();
 	return true;
 }
 
@@ -1034,8 +1110,8 @@ void PdfEditSession::setToolSink(std::function<void(int, const PdfEditAnnotStyle
 
 bool PdfEditSession::setTool(int tool, const PdfEditAnnotStyle *annotStyle, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
-	if (tool < 0 || tool > 13) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("tool 取值非法: %1").arg(tool), err);
+	if (!requireOpen(err)) return false;
+	if (tool < 0 || tool > 18) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("tool 取值非法: %1").arg(tool), err);
 	m_tool = tool;
 	m_toolStyle = PdfEditAnnotStyle{};
 	m_toolStyle.h.structSize = static_cast<int>(sizeof(PdfEditAnnotStyle));
@@ -1055,8 +1131,7 @@ bool PdfEditSession::setTool(int tool, const PdfEditAnnotStyle *annotStyle, QStr
 		sink(m_tool, m_toolStyle);
 	}
 	err.clear();
-	m_lastCode = PDF_EDIT_OK;
-	m_lastMsg.clear();
+	markOk();
 	return true;
 }
 
@@ -1198,7 +1273,7 @@ void PdfEditSession::stopPreviewTimer()
 
 bool PdfEditSession::refreshPreview(QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 	if (!m_previewReload) return fail(PDF_EDIT_ERR_STATE, QStringLiteral("未绑定预览"), err);
 	stopPreviewTimer();
 
@@ -1211,8 +1286,7 @@ bool PdfEditSession::refreshPreview(QString &err)
 			m_allPagesDirty = false;
 			m_previewDirty = false;
 			err.clear();
-			m_lastCode = PDF_EDIT_OK;
-			m_lastMsg.clear();
+			markOk();
 			return true;
 		}
 	}
@@ -1237,8 +1311,7 @@ bool PdfEditSession::refreshPreview(QString &err)
 	clearPreviewDirty();
 	m_forceFullPreview = false;
 	err.clear();
-	m_lastCode = PDF_EDIT_OK;
-	m_lastMsg.clear();
+	markOk();
 	return true;
 }
 

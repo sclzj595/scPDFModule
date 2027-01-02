@@ -7,9 +7,12 @@
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
+#include <QList>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QObject>
+#include <QRectF>
 #include <QShowEvent>
 #include <QStatusBar>
 #include <QStringList>
@@ -131,7 +134,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 	addToolAction(QStringLiteral("下划线（UNDERLINE）"), 3);
 	addToolAction(QStringLiteral("删除线（STRIKEOUT）"), 4);
 	toolMenu->addSeparator();
-	addToolAction(QStringLiteral("框选脱敏（REDACT_RECT，M6 仅选区）"), 5);
+	addToolAction(QStringLiteral("框选脱敏（REDACT_RECT，松手确认后永久删除）"), 5);
 	addToolAction(QStringLiteral("便签（NOTE）"), 6);
 	addToolAction(QStringLiteral("文本框（TEXTBOX）"), 7);
 	addToolAction(QStringLiteral("手绘（INK）"), 8);
@@ -283,9 +286,41 @@ bool MainWindow::reopenEditSession(const QString &path)
 		if (brc != PDF_EDIT_OK) {
 			statusBar()->showMessage(
 				QStringLiteral("预览绑定未启用（rc=%1），刷新回退为明文导出").arg(brc), 5000);
+		} else {
+			hookOverlayRedactionReady();
 		}
 	}
 	return true;
+}
+
+void MainWindow::hookOverlayRedactionReady()
+{
+	// M7：BindPreview 之后预览控件内部已安装 PdfEditOverlay；它对应 REDACT_RECT 工具松手时发
+	// redactionReady(page, rectPage)。viewer 只链接 C API，这里用对象树查找 + 字符串信号签名，
+	// 避免把 DLL 内部头（PdfModuleCore.h/PdfEditOverlay.h）拉进可执行文件。
+	if (!m_host) return;
+	const QList<QObject *> objs = m_host->findChildren<QObject *>();
+	for (QObject *o : objs) {
+		if (qstrcmp(o->metaObject()->className(), "PdfEditOverlay") != 0) continue;
+		disconnect(o, SIGNAL(redactionReady(int,QRectF)), this, SLOT(onEditRedactionReady(int,QRectF)));
+		connect(o, SIGNAL(redactionReady(int,QRectF)), this, SLOT(onEditRedactionReady(int,QRectF)));
+	}
+}
+
+void MainWindow::onEditRedactionReady(int page, const QRectF &rectPage)
+{
+	if (!m_edit || rectPage.isEmpty()) return;
+	const auto ans = QMessageBox::question(this, QStringLiteral("脱敏"),
+		QStringLiteral("确认永久删除该区域内容？\npage=%1 rect=(%2,%3,%4,%5)")
+			.arg(page).arg(rectPage.x()).arg(rectPage.y())
+			.arg(rectPage.width()).arg(rectPage.height()));
+	if (ans != QMessageBox::Yes) return;
+	PdfEditRect rect{ rectPage.x(), rectPage.y(), rectPage.width(), rectPage.height() };
+	const int rc = PdfEdit_RedactRects(m_edit, page, &rect, 1, nullptr);
+	if (!checkEditResult(QStringLiteral("框选脱敏"), rc)) return;
+	refreshPreviewFromEdit();
+	statusBar()->showMessage(QStringLiteral("已脱敏 page=%1 rect=(%2,%3,%4,%5)")
+								 .arg(page).arg(rect.x).arg(rect.y).arg(rect.w).arg(rect.h), 3000);
 }
 
 void MainWindow::onEditChanged(PdfEditHandle hEdit, int reason, void *userData)

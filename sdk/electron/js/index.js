@@ -317,6 +317,21 @@ class PdfEdit {
     return call(loadNative().editGetTextQuadsInRects, this._ensure(), page | 0, rects || null);
   }
 
+  /** 取指定页（0-based）矩形范围内的原文（多行以 \n 连接）：rect 省略/null = 整页 */
+  async getTextInRect(page, rect = null) {
+    return call(loadNative().editGetTextInRect, this._ensure(), page | 0, rect || null);
+  }
+
+  /** 取指定页（0-based）矩形范围内的文本度量（真实字号/行高）：rect 省略/null = 整页 */
+  async getTextMetricsInRect(page, rect = null) {
+    return call(loadNative().editGetTextMetricsInRect, this._ensure(), page | 0, rect || null);
+  }
+
+  /** 就地改字：rect 内文字行透明删除后原位重写（原字号/原字色/原行宽换行，空文本=只删除） */
+  async commitInlineText(page, rect, text) {
+    return call(loadNative().editCommitInlineText, this._ensure(), page | 0, rect, String(text ?? ''));
+  }
+
   /**
    * 文本标注（M4）：kind 见 MARKUP（0 高亮 1 下划线 2 删除线 3 波浪线）。
    * quads 可直接用 findText() 命中的 quads 或 getTextQuadsInRects() 的返回值。
@@ -413,6 +428,40 @@ class PdfEdit {
   async resolveTextFont(page, fontRequest = '', text = '', rect = null) {
     return call(loadNative().editResolveTextFont, this._ensure(), page | 0, rect || null,
       String(fontRequest), String(text));
+  }
+
+  // -----------------------------------------------------------------------
+  // M7：脱敏 / 改字 / 优化 / 密码
+  // -----------------------------------------------------------------------
+
+  /** 脱敏（M7）：rects=[{x,y,w,h}]；opt={ fillRgb, fill, removeMetadata } */
+  async redactRects(page, rects, opt = null) {
+    call(loadNative().editRedactRects, this._ensure(), page | 0, rects, opt);
+  }
+
+  /** quads 直接接 View/FindText 的 quads（{ul,ur,ll,lr}） */
+  async redactQuads(page, quads, opt = null) {
+    call(loadNative().editRedactQuads, this._ensure(), page | 0, quads, opt);
+  }
+
+  /** page: -1=全部页；忽略大小写匹配 */
+  async redactSearchText(query, page = -1, opt = null) {
+    call(loadNative().editRedactSearchText, this._ensure(), String(query), page | 0, opt);
+  }
+
+  /** 覆盖式改字：oldText 命中脱敏 + 原位置叠加 newText（不重排） */
+  async replaceText(page, oldText, newText, style = null) {
+    call(loadNative().editReplaceText, this._ensure(), page | 0, String(oldText), String(newText == null ? '' : newText), style);
+  }
+
+  /** 优化：{ maxImageDpi?: 0..2400, jpegQuality?: 0..100, removeMetadata?: boolean } */
+  async optimize(opt = null) {
+    call(loadNative().editOptimize, this._ensure(), opt);
+  }
+
+  /** 记住后续 save()/exportBuffer() KEEP 沿用的加密设置 */
+  async setPasswords(userPassword, ownerPassword, permissions) {
+    call(loadNative().editSetPasswords, this._ensure(), userPassword || '', ownerPassword || '', (permissions >>> 0));
   }
 
   close() {

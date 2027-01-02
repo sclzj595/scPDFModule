@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -134,12 +135,57 @@ struct RawAnnot {
 	std::string content;
 };
 
+// 注解写入统一模板：加载页 → 创建指定类型注解 → setup(c, annot, msg)（内部自行调 pdf_update_annot）
+// → 释放 annot/pg 并捕获 MuPDF 异常（消息按 opName 归类）。返回 false 时 msg 为失败原因。
+bool runAnnotCreate(fz_context *c, pdf_document *doc, int page, enum pdf_annot_type type, const char *opName,
+					const std::function<bool(fz_context *, pdf_annot *, QString &)> &setup, QString &msg)
+{
+	int failed = 0;
+	pdf_page *pg = nullptr;
+	pdf_annot *annot = nullptr;
+	QString outMsg;
+	fz_var(pg);
+	fz_var(annot);
+	fz_var(outMsg);
+	fz_try(c) {
+		pg = pdf_load_page(c, doc, page);
+		if (!pg) {
+			failed = 1;
+			outMsg = QStringLiteral("加载页面失败");
+		} else {
+			annot = pdf_create_annot(c, pg, type);
+			if (!setup(c, annot, outMsg)) failed = 1;
+		}
+	}
+	fz_always(c) {
+		if (annot) pdf_drop_annot(c, annot);
+		if (pg) pdf_drop_page(c, pg);
+	}
+	fz_catch(c) {
+		failed = 1;
+		outMsg = caughtMuPdfError(c, PdfErrorCode::Internal, opName).message;
+	}
+	msg = outMsg;
+	return failed == 0;
+}
+
 } // namespace
+
+// 注解写入收尾：失败回滚并按 INTERNAL 报错（msg 为空用 defaultMsg），成功标记脏页
+bool PdfEditSession::finishAnnotCreate(bool ok, const QString &msg, const QString &defaultMsg, int page, QString &err)
+{
+	if (!ok) {
+		rollbackFailedMutation();
+		return fail(PDF_EDIT_ERR_INTERNAL, msg.isEmpty() ? defaultMsg : msg, err);
+	}
+	markModifiedPage(page);
+	return true;
+}
 
 bool PdfEditSession::addTextMarkup(int page, const PdfEditQuad *quads, int quadCount, int kind, const PdfEditAnnotStyle *style, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
-	if (page < 0 || page >= m_pageCount) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("page 越界: %1（有效范围 0~%2）").arg(page).arg(m_pageCount - 1), err);
+	if (!requireOpen(err)) return false;
+	if (!requirePage(page, err)) return false;
 	if (!quads || quadCount <= 0) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("quads 为空或 quadCount <= 0"), err);
 	if (kind < 0 || kind > 3)    return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("kind 只能是 0高亮/1下划线/2删除线/3波浪线"), err);
 	for (int i = 0; i < quadCount; ++i) {
@@ -159,48 +205,23 @@ bool PdfEditSession::addTextMarkup(int page, const PdfEditQuad *quads, int quadC
 
 	if (!snapshotBeforeMutation(err)) return false;
 
-	fz_context *c = m_ctx.get();
-	int failed = 0;
 	QString msg;
-	pdf_page *pg = nullptr;
-	pdf_annot *annot = nullptr;
-	fz_var(pg);
-	fz_var(annot);
-	fz_try(c) {
-		pg = pdf_load_page(c, m_doc, page);
-		if (!pg) {
-			failed = 1;
-			msg = QStringLiteral("加载页面失败");
-		} else {
-			annot = pdf_create_annot(c, pg, type);
+	const bool ok = runAnnotCreate(m_ctx.get(), m_doc, page, type, "add-text-markup",
+		[&](fz_context *c, pdf_annot *annot, QString &) {
 			pdf_set_annot_quad_points(c, annot, quadCount, fzQuads.data());
 			float rgb[3] = {st.color[0], st.color[1], st.color[2]};
 			pdf_set_annot_color(c, annot, 3, rgb);
 			pdf_set_annot_opacity(c, annot, st.opacity);
 			pdf_update_annot(c, annot);
-		}
-	}
-	fz_always(c) {
-		if (annot) pdf_drop_annot(c, annot);
-		if (pg) pdf_drop_page(c, pg);
-	}
-	fz_catch(c) {
-		failed = 1;
-		msg = caughtMuPdfError(c, PdfErrorCode::Internal, "add-text-markup").message;
-	}
-	if (failed) {
-		rollbackFailedMutation();
-		return fail(PDF_EDIT_ERR_INTERNAL,
-					msg.isEmpty() ? QStringLiteral("添加文本标记失败") : msg, err);
-	}
-	markModifiedPage(page);
-	return true;
+			return true;
+		}, msg);
+	return finishAnnotCreate(ok, msg, QStringLiteral("添加文本标记失败"), page, err);
 }
 
 bool PdfEditSession::addTextAnnot(int page, PdfEditPoint at, const QString &text, const PdfEditAnnotStyle *style, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
-	if (page < 0 || page >= m_pageCount) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("page 越界: %1（有效范围 0~%2）").arg(page).arg(m_pageCount - 1), err);
+	if (!requireOpen(err)) return false;
+	if (!requirePage(page, err)) return false;
 	if (!geom::pointValid(at)) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("at 含非法坐标"), err);
 	if (text.isEmpty()) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("text 不能为空"), err);
 
@@ -213,20 +234,9 @@ bool PdfEditSession::addTextAnnot(int page, PdfEditPoint at, const QString &text
 
 	if (!snapshotBeforeMutation(err)) return false;
 
-	fz_context *c = m_ctx.get();
-	int failed = 0;
 	QString msg;
-	pdf_page *pg = nullptr;
-	pdf_annot *annot = nullptr;
-	fz_var(pg);
-	fz_var(annot);
-	fz_try(c) {
-		pg = pdf_load_page(c, m_doc, page);
-		if (!pg) {
-			failed = 1;
-			msg = QStringLiteral("加载页面失败");
-		} else {
-			annot = pdf_create_annot(c, pg, PDF_ANNOT_TEXT);
+	const bool ok = runAnnotCreate(m_ctx.get(), m_doc, page, PDF_ANNOT_TEXT, "add-text-annot",
+		[&](fz_context *c, pdf_annot *annot, QString &) {
 			pdf_set_annot_icon_name(c, annot, "Note");
 			pdf_set_annot_rect(c, annot, iconRect);
 			pdf_set_annot_contents(c, annot, utf8.constData());
@@ -234,29 +244,15 @@ bool PdfEditSession::addTextAnnot(int page, PdfEditPoint at, const QString &text
 			pdf_set_annot_color(c, annot, 3, rgb);
 			pdf_set_annot_opacity(c, annot, st.opacity);
 			pdf_update_annot(c, annot);
-		}
-	}
-	fz_always(c) {
-		if (annot) pdf_drop_annot(c, annot);
-		if (pg) pdf_drop_page(c, pg);
-	}
-	fz_catch(c) {
-		failed = 1;
-		msg = caughtMuPdfError(c, PdfErrorCode::Internal, "add-text-annot").message;
-	}
-	if (failed) {
-		rollbackFailedMutation();
-		return fail(PDF_EDIT_ERR_INTERNAL,
-					msg.isEmpty() ? QStringLiteral("添加便签失败") : msg, err);
-	}
-	markModifiedPage(page);
-	return true;
+			return true;
+		}, msg);
+	return finishAnnotCreate(ok, msg, QStringLiteral("添加便签失败"), page, err);
 }
 
 bool PdfEditSession::addFreeText(int page, PdfEditRect rect, const QString &text, const PdfEditAnnotStyle *style, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
-	if (page < 0 || page >= m_pageCount) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("page 越界: %1（有效范围 0~%2）").arg(page).arg(m_pageCount - 1), err);
+	if (!requireOpen(err)) return false;
+	if (!requirePage(page, err)) return false;
 	if (!geom::rectValid(rect) || !(rect.w > 0.0) || !(rect.h > 0.0) ||
 		!std::isfinite(rect.x + rect.w) || !std::isfinite(rect.y + rect.h))
 		return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("rect 宽高必须大于 0"), err);
@@ -269,20 +265,9 @@ bool PdfEditSession::addFreeText(int page, PdfEditRect rect, const QString &text
 
 	if (!snapshotBeforeMutation(err)) return false;
 
-	fz_context *c = m_ctx.get();
-	int failed = 0;
 	QString msg;
-	pdf_page *pg = nullptr;
-	pdf_annot *annot = nullptr;
-	fz_var(pg);
-	fz_var(annot);
-	fz_try(c) {
-		pg = pdf_load_page(c, m_doc, page);
-		if (!pg) {
-			failed = 1;
-			msg = QStringLiteral("加载页面失败");
-		} else {
-			annot = pdf_create_annot(c, pg, PDF_ANNOT_FREE_TEXT);
+	const bool ok = runAnnotCreate(m_ctx.get(), m_doc, page, PDF_ANNOT_FREE_TEXT, "add-freetext",
+		[&](fz_context *c, pdf_annot *annot, QString &msgOut) {
 			pdf_set_annot_rect(c, annot, box);
 			pdf_set_annot_contents(c, annot, utf8.constData());
 			float rgb[3] = {st.color[0], st.color[1], st.color[2]};
@@ -304,11 +289,7 @@ bool PdfEditSession::addFreeText(int page, PdfEditRect rect, const QString &text
 				pdf_dict_put_int(c, pdf_annot_obj(c, annot), PDF_NAME(Rotate), st.rotateDeg);
 			pdf_update_annot(c, annot);
 
-			OverlayRect orect;
-			orect.x = rect.x;
-			orect.y = rect.y;
-			orect.w = rect.w;
-			orect.h = rect.h;
+			OverlayRect orect{ rect.x, rect.y, rect.w, rect.h };
 			OverlayFreeTextStyle fst;
 			fst.fontSizePt = st.fontSize;
 			fst.lineHeight = 1.2;
@@ -327,32 +308,18 @@ bool PdfEditSession::addFreeText(int page, PdfEditRect rect, const QString &text
 			fst.rotateDeg = st.rotateDeg;
 			std::string apErr;
 			if (!overlaySetFreeTextAppearance(c, m_doc, page, annot, orect, utf8Text, fst, m_fonts, apErr)) {
-				failed = 1;
-				msg = QString::fromUtf8(apErr.c_str());
+				msgOut = QString::fromUtf8(apErr.c_str());
+				return false;
 			}
-		}
-	}
-	fz_always(c) {
-		if (annot) pdf_drop_annot(c, annot);
-		if (pg) pdf_drop_page(c, pg);
-	}
-	fz_catch(c) {
-		failed = 1;
-		msg = caughtMuPdfError(c, PdfErrorCode::Internal, "add-freetext").message;
-	}
-	if (failed) {
-		rollbackFailedMutation();
-		return fail(PDF_EDIT_ERR_INTERNAL,
-					msg.isEmpty() ? QStringLiteral("添加 FreeText 失败") : msg, err);
-	}
-	markModifiedPage(page);
-	return true;
+			return true;
+		}, msg);
+	return finishAnnotCreate(ok, msg, QStringLiteral("添加 FreeText 失败"), page, err);
 }
 
 bool PdfEditSession::addInk(int page, const PdfEditPoint *points, int pointCount, const int *strokeStarts, int strokeCount, const PdfEditAnnotStyle *style, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
-	if (page < 0 || page >= m_pageCount) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("page 越界: %1（有效范围 0~%2）").arg(page).arg(m_pageCount - 1), err);
+	if (!requireOpen(err)) return false;
+	if (!requirePage(page, err)) return false;
 	if (!points || pointCount <= 0) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("points 为空或 pointCount <= 0"), err);
 	if (!strokeStarts || strokeCount <= 0) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("strokeStarts 为空或 strokeCount <= 0"), err);
 	for (int i = 0; i < pointCount; ++i) {
@@ -379,48 +346,23 @@ bool PdfEditSession::addInk(int page, const PdfEditPoint *points, int pointCount
 
 	if (!snapshotBeforeMutation(err)) return false;
 
-	fz_context *c = m_ctx.get();
-	int failed = 0;
 	QString msg;
-	pdf_page *pg = nullptr;
-	pdf_annot *annot = nullptr;
-	fz_var(pg);
-	fz_var(annot);
-	fz_try(c) {
-		pg = pdf_load_page(c, m_doc, page);
-		if (!pg) {
-			failed = 1;
-			msg = QStringLiteral("加载页面失败");
-		} else {
-			annot = pdf_create_annot(c, pg, PDF_ANNOT_INK);
+	const bool ok = runAnnotCreate(m_ctx.get(), m_doc, page, PDF_ANNOT_INK, "add-ink",
+		[&](fz_context *c, pdf_annot *annot, QString &) {
 			pdf_set_annot_ink_list(c, annot, strokeCount, counts.data(), pts.data());
 			float rgb[3] = {st.color[0], st.color[1], st.color[2]};
 			pdf_set_annot_color(c, annot, 3, rgb);
 			applyBorderAndOpacity(c, annot, st);
 			pdf_update_annot(c, annot);
-		}
-	}
-	fz_always(c) {
-		if (annot) pdf_drop_annot(c, annot);
-		if (pg) pdf_drop_page(c, pg);
-	}
-	fz_catch(c) {
-		failed = 1;
-		msg = caughtMuPdfError(c, PdfErrorCode::Internal, "add-ink").message;
-	}
-	if (failed) {
-		rollbackFailedMutation();
-		return fail(PDF_EDIT_ERR_INTERNAL,
-					msg.isEmpty() ? QStringLiteral("添加手绘失败") : msg, err);
-	}
-	markModifiedPage(page);
-	return true;
+			return true;
+		}, msg);
+	return finishAnnotCreate(ok, msg, QStringLiteral("添加手绘失败"), page, err);
 }
 
 bool PdfEditSession::addShape(int page, int shape, PdfEditRect rect, const PdfEditAnnotStyle *style, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
-	if (page < 0 || page >= m_pageCount) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("page 越界: %1（有效范围 0~%2）").arg(page).arg(m_pageCount - 1), err);
+	if (!requireOpen(err)) return false;
+	if (!requirePage(page, err)) return false;
 	if (shape < 0 || shape > 3)    return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("shape 只能是 0线/1箭头/2矩形/3椭圆"), err);
 	if (!geom::rectValid(rect) || !std::isfinite(rect.x + rect.w) || !std::isfinite(rect.y + rect.h)) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("rect 含非法坐标"), err);
 	if (shape <= 1) {
@@ -434,67 +376,37 @@ bool PdfEditSession::addShape(int page, int shape, PdfEditRect rect, const PdfEd
 
 	if (!snapshotBeforeMutation(err)) return false;
 
-	fz_context *c = m_ctx.get();
-	int failed = 0;
 	QString msg;
-	pdf_page *pg = nullptr;
-	pdf_annot *annot = nullptr;
-	fz_var(pg);
-	fz_var(annot);
-	fz_try(c) {
-		pg = pdf_load_page(c, m_doc, page);
-		if (!pg) {
-			failed = 1;
-			msg = QStringLiteral("加载页面失败");
-		} else {
+	const bool ok = runAnnotCreate(m_ctx.get(), m_doc, page,
+		(shape <= 1) ? PDF_ANNOT_LINE : (shape == 2 ? PDF_ANNOT_SQUARE : PDF_ANNOT_CIRCLE), "add-shape",
+		[&](fz_context *c, pdf_annot *annot, QString &) {
 			if (shape <= 1) {
-				annot = pdf_create_annot(c, pg, PDF_ANNOT_LINE);
 				const fz_point p1 = geom::toFzPoint(PdfEditPoint{rect.x, rect.y});
 				const fz_point p2 = geom::toFzPoint(PdfEditPoint{rect.x + rect.w, rect.y + rect.h});
 				pdf_set_annot_line(c, annot, p1, p2);
 				if (shape == 1)
 					pdf_set_annot_line_end_style(c, annot, PDF_ANNOT_LE_OPEN_ARROW);
-				float rgb[3] = {st.color[0], st.color[1], st.color[2]};
-				pdf_set_annot_color(c, annot, 3, rgb);
-				applyBorderAndOpacity(c, annot, st);
 			} else {
-				annot = pdf_create_annot(c, pg,
-										 shape == 2 ? PDF_ANNOT_SQUARE : PDF_ANNOT_CIRCLE);
-				const fz_rect box = geom::toFzRect(rect);
-				pdf_set_annot_rect(c, annot, box);
-				float rgb[3] = {st.color[0], st.color[1], st.color[2]};
-				pdf_set_annot_color(c, annot, 3, rgb);
+				pdf_set_annot_rect(c, annot, geom::toFzRect(rect));
 				if (st.hasInterior) {
 					float ic[3] = {st.interior[0], st.interior[1], st.interior[2]};
 					pdf_set_annot_interior_color(c, annot, 3, ic);
 				}
-				applyBorderAndOpacity(c, annot, st);
 			}
+			float rgb[3] = {st.color[0], st.color[1], st.color[2]};
+			pdf_set_annot_color(c, annot, 3, rgb);
+			applyBorderAndOpacity(c, annot, st);
 			pdf_update_annot(c, annot);
-		}
-	}
-	fz_always(c) {
-		if (annot) pdf_drop_annot(c, annot);
-		if (pg) pdf_drop_page(c, pg);
-	}
-	fz_catch(c) {
-		failed = 1;
-		msg = caughtMuPdfError(c, PdfErrorCode::Internal, "add-shape").message;
-	}
-	if (failed) {
-		rollbackFailedMutation();
-		return fail(PDF_EDIT_ERR_INTERNAL,
-					msg.isEmpty() ? QStringLiteral("添加形状失败") : msg, err);
-	}
-	markModifiedPage(page);
-	return true;
+			return true;
+		}, msg);
+	return finishAnnotCreate(ok, msg, QStringLiteral("添加形状失败"), page, err);
 }
 
 bool PdfEditSession::listAnnotations(int page, QVector<AnnotInfo> &out, QString &err)
 {
 	out.clear();
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
-	if (page < -1 || page >= m_pageCount) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("page 越界: %1（-1=全部页，否则 0~%2）").arg(page).arg(m_pageCount - 1), err);
+	if (!requireOpen(err)) return false;
+	if (!requirePageOrAll(page, err)) return false;
 
 	const int first = page < 0 ? 0 : page;
 	const int last = page < 0 ? m_pageCount : page + 1;
@@ -553,15 +465,14 @@ bool PdfEditSession::listAnnotations(int page, QVector<AnnotInfo> &out, QString 
 		info.content = QString::fromUtf8(r.content.c_str());
 		out.push_back(info);
 	}
-	m_lastCode = PDF_EDIT_OK;
-	m_lastMsg.clear();
+	markOk();
 	return true;
 }
 
 bool PdfEditSession::deleteAnnotation(int page, int annotIndex, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
-	if (page < 0 || page >= m_pageCount) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("page 越界: %1（有效范围 0~%2）").arg(page).arg(m_pageCount - 1), err);
+	if (!requireOpen(err)) return false;
+	if (!requirePage(page, err)) return false;
 	if (annotIndex < 0) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("annotIndex 不能为负"), err);
 
 	fz_context *c = m_ctx.get();
@@ -680,8 +591,7 @@ bool PdfEditSession::updateAnnotationAppearances(QString &err)
 		}
 		if (failed) return fail(PDF_EDIT_ERR_INTERNAL, msg.isEmpty() ? QStringLiteral("刷新注解外观失败（page=%1）").arg(p) : msg, err);
 	}
-	m_lastCode = PDF_EDIT_OK;
-	m_lastMsg.clear();
+	markOk();
 	return true;
 }
 

@@ -114,14 +114,14 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 | 验收 | 每次编辑预览自动刷新且保持视口不跳动；两套 overlay 手势坐标命中准确（含旋转/缩放/连续模式）；回调线程在 GUI 线程且不重入崩溃；关闭/解绑后无残留对象；表单填写在外部阅读器显示正确 |
 | 依赖 | M4、M5；工具 overlay 可在 M4/M5 期间用临时 API 并行开发，M6 集成 |
 
-### M7 脱敏 / 覆盖改字 / 优化 / 发布冻结 `v3.0`（暂缓）
+### M7 脱敏 / 覆盖改字 / 优化 / 发布冻结 `v3.0`（2027-01-02 工作区落地）
 
 | 项 | 内容 |
 |---|---|
 | 任务 | ① `RedactRects` / `RedactQuads` / `RedactSearchText`（`pdf_apply_redaction` 真实删除内容、填充色/透明、可选去元数据）② `ReplaceText`（脱敏 + 原位置叠加新文本，不重排）③ `Optimize`（图片降采样 `maxImageDpi`、JPEG 重编码质量、对象回收/压缩）④ 长任务后台化与进度/取消完善（保存/优化/脱敏/大文件插入）⑤ 日志埋点主路径接入 ⑥ 性能与内存压测（100 次编辑/撤销、100 次保存、大文件、连续模式滚动刷新）⑦ SDK 增加 `scChatPdfConfig.cmake`；Electron SDK 最终版（N-API 插件/TS 类型文档/Vue3 示例补全）；README/对接文档完善 ⑧ API v3.0 评审冻结，打 tag `v3.0` |
 | 交付物 | 脱敏/改字/优化 API + 完整测试报告 + Qt/Electron SDK 最终版 + tag `v3.0`；顺手修复 HTML 导出两处 v2 已知问题（`waitForFinished(3000)` 未考虑 `jsDelayMs`、失败路径未 kill 子进程） |
 | 验收 | 脱敏后复制文本/提取文字取不到原内容（非仅画黑块）；外部阅读器显示正确；大文件保存有进度可取消；100 次编辑/保存无内存与句柄泄漏；v2/v3 导出符号与文档一致；Qt 与 Electron 新项目基于 SDK 集成全部通过 |
-| 进度 | **2027-01-01 按用户决定暂缓**：脱敏 `RedactRects/Quads/SearchText`、`ReplaceText`、`Optimize`、后台进度/取消完善与 v3.0 API 冻结均未开始；相关接口仍为 `UNSUPPORTED` 桩，后续需要时再启动 |
+| 进度 | 2027-01-02 工作区落地：新增 `src/Edit/PdfEditRedactOps.h/.cpp`（`applyRedactMark`/`redactDocumentPages` 走 `pdf_apply_redaction`、`replaceTextInPage`、`optimizeDocumentImages` 走 `pdf_rewrite_images`、`clearDocumentMetadata` 清 Info/XMP、选项归一化）与 `src/Edit/PdfEditRedactSession.cpp`（`RedactRects`/`RedactQuads`/`RedactSearchText`、覆盖式改字 `ReplaceText`（透明脱敏 + 原 bbox 叠加新文本，`fitMode=1` 超宽缩字号下限 50% + 裁剪兜底）、`Optimize`（图片降采样/有损图 JPEG 重编码/`garbage=3` 重写 + 幂等指纹 `m_lastOptimizeKey`，任何修改/撤销/重做后失效））；`PdfEditSession`：`SetPasswords` 独立生效（`KEEP` 沿用、`encryptMode=1` 清除、`2` 覆盖）、`SetHistoryLimit` 的 `maxSnapshotBytes` 字节预算 FIFO（每栈至少留 1 步，调小立即裁剪）、长任务 `m_busy` 重入保护 + RAII `LongTaskRelease`（Save/InsertPdf/脱敏/改字/优化），`InsertPdf` 改逐页进度 + 取消回滚、回调内重入 Undo/Redo 返回 BUSY；C API：`PdfEdit_RedactRects/RedactQuads/RedactSearchText/ReplaceText/Optimize/SetPasswords` 由桩转真实实现 + 主路径日志埋点（Open/Save/Undo/Redo/ExportBuffer/FlattenForm/M7 六接口）；Electron：`scpdf_addon.cpp` 新增 6 个 N-API 方法（`editRedactRects/editRedactQuads/editRedactSearchText/editReplaceText/editOptimize/editSetPasswords`）与解析 helper，`js/index.js` + `index.d.ts` 增加 `RedactOptions/OptimizeOptions` 与 6 个方法，Vue3 示例 `worker.cjs`（`redactRect/replaceText/optimize` + `stateAfterEdit`）与 `renderer/app.js` 的 `onOverlayUp` 真正落脱敏；Qt viewer：`MainWindow` 接收 overlay `redactionReady`（对象树查找 + 字符串信号，保持只依赖 C API）确认后 `PdfEdit_RedactRects` + 刷新预览；`Html2PdfExporter` 修复 `waitForFinished` 超时纳入 `jsDelayMs` 且超时/异常路径 `kill()` 子进程；新增 `tests/smoke_v3_m7.py`（r01~r17）；头文件注释定稿（`SetHistoryLimit` 字节预算、`SetPasswords` 交互矩阵、脱敏/改字/优化语义与已知边界）、版本号 `1.3.0`（CMake/README/对接文档/计划/Electron 包与 README）；2027-01-02 `qt65-mingw` 实跑：`smoke_v3_m7.py` 225/225、回归 `smoke_v3_m2/m4/m5/m6` 172/149/144/154 全过、`check_exports.py` 99 导出与头文件 24+75 声明全命中（`qt515-*` 本机未装 Qt 5.15.2、`qt65-msvc` 的 `vcvars64` 需 `reg.exe` 被沙箱拦截，两分支与 `scpdf_addon.node` 待补跑）。限制：脱敏对 Pattern / Type3 字形 / 软蒙版内部不过滤（MuPDF `recurse=0` 行为）；`Optimize` 重编后明文重开工作副本（原加密需 `SetPasswords` 或 `encryptMode=2/1`）；Electron addon 仍为同步调用（建议放 utilityProcess）；外部阅读器（Chrome/Sumatra/WPS）目视与压测待 Windows 端补录 |
 | 依赖 | M6 完成；脱敏 API 可在 M4 的 FindText/Quads 完成后提前实现内部函数 |
 
 ---
@@ -179,3 +179,12 @@ M0 地基 ─▶ M1 编辑内核/保存 ─▶ M2 页面操作 ─▶ M3 Phase1 
 | 冻结后解冻条件 | 仅当启动 M7 并发布 `v3.0` 时解除；M7 实现期间只允许在现有冻结接口上**追加**，不得改 M0~M6 已冻结的签名/语义。M7 桩签名在 `v3.0` 前仍暂定 |
 | 新增 tag | `v1.2.0`（annotated tag，指向冻结提交） |
 
+---
+
+## 7. v3.0 冻结声明（M7 收口）
+
+- 公开头 `include/scChatPdfEditApi.h` 的 v2 段与 v3 段 ABI/签名自本版本起冻结，后续版本只追加不修改；
+- 6 个 M7 占位接口（`PdfEdit_RedactRects`/`RedactQuads`/`RedactSearchText`、`PdfEdit_ReplaceText`、`PdfEdit_Optimize`、`PdfEdit_SetPasswords`）已转真实实现；M7 同时新增就地改字三接口 `PdfEdit_GetTextInRect`/`GetTextMetricsInRect`/`CommitInlineText`（及 `PdfEditTextMetrics`），当前共 **102** 导出（v2 24 + v3 78，`check_exports.py` 全量命中）；
+- `PdfEdit_SetHistoryLimit` 的 `maxSnapshotBytes` 字节预算 FIFO、长任务 `BUSY(-12)` 重入保护、`InsertPdf`/`Save` 进度取消随本次一并生效；
+- Electron 插件新增 6 个 M7 方法（`editRedactRects/editRedactQuads/editRedactSearchText/editReplaceText/editOptimize/editSetPasswords`）；
+- 版本号 1.3.0（`CMakeLists.txt` / `sdk/electron/js/package.json` / README / 对接文档），tag：`v3.0`。

@@ -8,9 +8,9 @@
 //   1. 纯 C ABI，仅新增导出符号，不删改既有符号；v2 头 scChatPdfApi.h 保持字节级冻结。
 //   2. 本头文件自 v3.0 冻结（tag v3.0）之后只允许追加，不得改签名/语义。
 //      里程碑冻结（tag v1.2.0，2027-01-01）：M0~M6 已落地的接口（PdfView_* 与 M1~M6 的
-//      PdfEdit_*）自 v1.2.0 起同样只允许追加；仍为桩的 M7 接口（PdfEdit_RedactRects/
-//      RedactQuads/RedactSearchText/ReplaceText/Optimize、PdfEdit_SetPasswords）签名在
-//      v3.0 冻结前仍可能调整，调用方请按返回值 PDF_EDIT_ERR_UNSUPPORTED 做兼容分支。
+//      PdfEdit_*）自 v1.2.0 起同样只允许追加；M7 接口（PdfEdit_RedactRects/
+//      RedactQuads/RedactSearchText/ReplaceText/Optimize、PdfEdit_SetPasswords）在
+//      tag v3.0 落地时已由桩转为真实实现，随后随本头一起冻结。
 //   3. 结构体首字段固定 { int structSize; int version; }，调用方填
 //      sizeof(结构体) 与 PDF_EDIT_API_VERSION；DLL 按 structSize 做兼容读取。
 //   4. DLL 返回的内存（hits/quads/fields/annotations/buffer）必须用配套的
@@ -45,7 +45,11 @@
 //                   GetTextQuadsInRects/AddTextMarkup/AddTextAnnot/AddFreeText/AddInk/AddShape/
 //                   ListAnnotations/DeleteAnnotation/AddTextBox/AddImage/AddWatermark/
 //                   FlattenAnnotations/ResolveTextFont 及 M6 的表单/渲染（见 sdk/electron/README.md）；
-//                   其余接口（脱敏/改字/优化/加密权限）仍为桩，返回 PDF_EDIT_ERR_UNSUPPORTED（M7）。
+//   - 已实现（M7）：RedactRects/RedactQuads/RedactSearchText/ReplaceText/Optimize/SetPasswords
+//                   （脱敏内核 PdfEditRedactOps + 会话层 PdfEditRedactSession）、
+//                   SetHistoryLimit 的 maxSnapshotBytes 字节预算 FIFO、长任务忙保护（重入返回 BUSY）与
+//                   InsertPdf/Save 进度取消；Electron 插件补齐 6 个 M7 接口
+//                   （editRedactRects/editRedactQuads/editRedactSearchText/editReplaceText/editOptimize/editSetPasswords）。
 //
 //  @author  lzj  2026-12-28（M2 追加 MediaBox 字段与页面操作实现）
 //  @author  lzj  2026-12-31（M4 实现查找/文本几何/标注，追加 PdfView_GetTextQuadsInRects 声明）
@@ -53,6 +57,7 @@
 //  @author  lzj  2026-12-31（M6 实现表单字段/渲染/预览联动/工具模式/回调，仅更新实现状态注释）
 //  @author  lzj  2027-01-01（Electron N-API 补齐 M4/M5 暴露，仅更新实现状态注释）
 //  @author  lzj  2027-01-01（M0~M6 冻结基线 tag v1.2.0，仅补冻结约定说明）
+//  @author  lzj  2027-01-02（M7 转真实实现：脱敏/改字/优化/密码/字节预算/长任务保护；仅更新注释与状态）
 // ============================================================================
 
 #include "scChatPdfApi.h"
@@ -205,6 +210,18 @@ typedef struct {
 	char   message[512];             // UI 提示（UTF-8）
 } PdfEditFontMatchInfo;
 
+// 文本行度量（就地改字用；调用前填 h.structSize = sizeof）
+// fontSizePt 取命中字符的真实字号（fz_stext_char::size 中位数），
+// 不要再用"字框高度 x 0.8"估算——中文字体字框含较大上下伸部，会系统性估大。
+typedef struct {
+	PdfEditHeader h;
+	double fontSizePt;               // 实际字号（页面显示单位 pt）；无文字时为 0
+	double lineHeightPt;             // 行高（多行取相邻行顶差，单行取字框高度）
+	int    lineCount;                // 命中文本行数
+	int    charCount;                // 命中字符数
+	int    colorRgb;                 // 原文字色 0xRRGGBB（渲染采样；-1 = 未判定，调用方用默认色）
+} PdfEditTextMetrics;
+
 // 脱敏选项（真实移除内容）
 typedef struct {
 	PdfEditHeader h;
@@ -287,7 +304,10 @@ PDF_API int  PdfEdit_Redo(PdfEditHandle h);
 // 1/0
 PDF_API int  PdfEdit_CanUndo(PdfEditHandle h);
 PDF_API int  PdfEdit_CanRedo(PdfEditHandle h);
-// 历史步数上限（快照法，默认 20；每步为一整份文档序列化，大文档请调小）
+// 历史步数 / 快照字节预算（快照法，默认 20 步、字节不限）。
+// maxSteps > 0 生效、<= 0 不修改；maxSnapshotBytes：撤销/重做栈各自允许的快照总字节上限，
+// 0 = 不限，< 0 返回 PDF_EDIT_ERR_INVALID_ARG；超限按 FIFO 淘汰最旧快照（每个栈至少保留最近 1 步）。
+// 调小预算立即裁剪已有历史，不触发快照序列化。
 PDF_API int  PdfEdit_SetHistoryLimit(PdfEditHandle h, int maxSteps, int maxSnapshotBytes);
 
 // 批量事务：Begin 到 End 之间的多次修改合并为一步撤销；Cancel 回滚到 Begin 前
@@ -307,6 +327,7 @@ PDF_API int  PdfEdit_CancelBatch(PdfEditHandle h);
 // 失败回滚重载为明文，原密码/权限不可恢复，返回 PDF_EDIT_ERR_STATE(-11)，请显式改 1 去加密或 2 重设密码。
 // 显式 encryptMode=2 保存成功后，会话记住该次密码/权限，后续 KEEP 按该次设置重新加密输出（即使工作副本
 // 仍是旧密文或明文）；encryptMode=1 保存成功后基线视为明文，后续 KEEP 输出明文。
+// 若调用过 PdfEdit_SetPasswords，则 encryptMode=0 也按该设置重新加密输出（见 PdfEdit_SetPasswords）。
 // 成功后撤销历史清空、IsModified 归零。
 PDF_API int  PdfEdit_Save(PdfEditHandle h, const char* outPath,
 						  const PdfEditSaveOptions* opt, char* err, int errLen);
@@ -318,7 +339,12 @@ PDF_API int  PdfEdit_ExportBuffer(PdfEditHandle h, const PdfEditSaveOptions* opt
 								  void** outData, int* outLen, char* err, int errLen);
 PDF_API void PdfEdit_FreeBuffer(void* data);
 
-// 设置保存时的密码/权限（独立于 Save 选项的便捷接口；当前阶段用 Save 选项实现）
+// 设置后续 Save/ExportBuffer（encryptMode=0 KEEP）沿用的 AES-256 密码与权限；独立生效：
+// 不修改当前工作副本、不新增 Undo 步、不影响 IsModified。
+// 校验：ownerPassword 必须非空（NULL/"" -> INVALID_ARG）；userPassword 可 NULL/""（打开无需密码）；
+// 两者 UTF-8 均不超过 127 字节；permissions 取 PDF_EDIT_PERM_* 位掩码。
+// 交互：KEEP -> 按本设置重设 AES-256；Save/Export encryptMode=1 -> 明文并清除本记录；
+// encryptMode=2 -> 以该次选项覆盖本记录（详见 PdfEdit_Save 注释）。
 PDF_API int  PdfEdit_SetPasswords(PdfEditHandle h, const char* userPassword,
 								  const char* ownerPassword, unsigned int permissions);
 
@@ -364,6 +390,25 @@ PDF_API int  PdfEdit_GetTextQuadsInRects(PdfEditHandle h, int page,
 										 PdfEditQuad** outQuads, int* outCount,
 										 char* err, int errLen);
 PDF_API void PdfEdit_FreeQuads(PdfEditQuad* quads);
+
+// 取页面指定矩形内的原文（UTF-8，供“双击就地编辑”预填）：rect 传 NULL = 整页；
+// 命中字符按 MuPDF 行序拼接，多行以 '\n' 连接。
+// 两段式取值：buf==NULL 或 bufLen<=0 时只回填 *outLen（所需字节数，不含终止符），返回 OK；
+// 否则按 UTF-8 截断拷贝（最多 bufLen-1 字节）并以 '\0' 结尾，*outLen = 实际写入字节数。
+PDF_API int  PdfEdit_GetTextInRect(PdfEditHandle h, int page, const PdfEditRect* rect,
+								   char* buf, int bufLen, int* outLen,
+								   char* err, int errLen);
+
+// 取页面指定矩形内的文本度量（真实字号/行高）：rect 传 NULL = 整页；
+// out 由调用方填 h.structSize = sizeof(PdfEditTextMetrics)，区域无文字时返回 OK 且 fontSizePt=0。
+PDF_API int  PdfEdit_GetTextMetricsInRect(PdfEditHandle h, int page, const PdfEditRect* rect,
+										  PdfEditTextMetrics* out, char* err, int errLen);
+
+// 就地改字（单点入口，Qt/Electron 两壳共用）：rect 内的文字行 → 透明删除 → 原位按原字号、
+// 原字色、原行宽度重写新内容；text 为空串 = 只删除该行；超出原行宽度时在原行宽度内换行；
+// 整次操作合并为 1 步撤销。rect 一般传 TextMetrics/GetTextQuadsInRects 取到的行 bbox。
+PDF_API int  PdfEdit_CommitInlineText(PdfEditHandle h, int page, const PdfEditRect* rect,
+									  const char* text, char* err, int errLen);
 
 // ---------------------------------------------------------------------------
 // 标注 / 水印 / 签名（M4~M5）
@@ -414,6 +459,14 @@ PDF_API int  PdfEdit_ListFormFields(PdfEditHandle h, PdfEditFormFieldInfo** out,
 PDF_API void PdfEdit_FreeFormFields(PdfEditFormFieldInfo* fields, int count);
 PDF_API int  PdfEdit_SetFormFieldValue(PdfEditHandle h, const char* fieldName, const char* value);
 PDF_API int  PdfEdit_FlattenForm(PdfEditHandle h, int flags);
+// 脱敏（真实移除内容，不重排）：Redact 注解 + pdf_apply_redaction 删除相交文本/矢量/图片，
+// 再按 opt 填色块（fill=1，fillRgb=0xRRGGBB）或透明删除（fill=0）。
+// opt=NULL -> 默认 {fillRgb=0x000000, removeMetadata=0, fill=1}；structSize 不足 -> INVALID_ARG。
+// rects/quads 为页面显示坐标 pt（含 /Rotate 与 CropBox）；count<=0、空指针、w/h<=0、退化 quad -> INVALID_ARG；
+// page 为 0-based 指定页（RedactSearchText 的 page=-1 表示全部页；忽略大小写与 FindText 默认一致）。
+// 每次调用合并 1 步 Undo；进度回调返回非 0 -> CANCELLED(-9) 并完整回滚（undo/redo 栈与调用前一致）；
+// 长任务执行期间重入 -> BUSY(-12)。removeMetadata=1 清 trailer /Info 与 catalog /Metadata(XMP)。
+// 已知边界：Pattern / Type3 字形 / 软蒙版内部不被 MuPDF 过滤（recurse=0 官方行为）。
 PDF_API int  PdfEdit_RedactRects(PdfEditHandle h, int page,
 								 const PdfEditRect* rects, int count,
 								 const PdfEditRedactOptions* opt);
@@ -422,9 +475,21 @@ PDF_API int  PdfEdit_RedactQuads(PdfEditHandle h, int page,
 								 const PdfEditRedactOptions* opt);
 PDF_API int  PdfEdit_RedactSearchText(PdfEditHandle h, const char* query,
 									  int page /*-1=全部*/, const PdfEditRedactOptions* opt);
-// 覆盖式"改字"：匹配文本脱敏 + 原位置叠加新文本（不重排）
+// 覆盖式改字（不重排）：FindText(oldText, 忽略大小写) 命中 quads -> 逐处透明脱敏 ->
+// 原命中外接矩形内叠加 newText（单行；超宽先按比例缩字号，下限原字号 50%，仍超宽裁剪到 bbox）。
+// style 可空；fontPath 为空默认 "@document"（原文字体优先，缺字回退走 ResolveTextFont 既有链路）；
+// fontSizePt<=0 按首段字高*0.85 估算；newText 为空等价只删除旧词。
+// 0 命中 -> OK 且不改会话（不压 Undo、不清 redo）；成功 1 步 Undo；失败/取消回滚并恢复 redo。
 PDF_API int  PdfEdit_ReplaceText(PdfEditHandle h, const char* oldText, const char* newText,
 								 int page, const PdfEditTextStyle* style);
+// 优化（压缩工作副本，一步 Undo）：maxImageDpi>0 按页面有效 DPI 降采样；
+// jpegQuality 1~100 只重编「原本有损」的彩色/灰度图为 JPEG（无损图保持 Flate 无损，保护截图文字与 SMask；
+// 带 /SMask 主图保留 mask、二值/蒙版图跳过；新图必须更小才替换）；removeMetadata=1 清 Info+XMP；
+// 最后按 garbage=3/compress=1 全量重写并明文重开工作副本（原加密文档若需 KEEP 保存请先
+// SetPasswords 或 Save/Export 用 encryptMode=2/1）。
+// opt=NULL -> 全 0（仅回收/压缩）；maxImageDpi 0~2400、jpegQuality 0~100，负值/越界 -> INVALID_ARG。
+// 同一工作副本相同参数重复调用为 no-op（幂等，不重复降质）；任何修改/撤销/重做后重新生效。
+// 进度回调可取消（CANCELLED + 回滚）；长任务重入 -> BUSY(-12)。
 PDF_API int  PdfEdit_Optimize(PdfEditHandle h, const PdfEditOptimizeOptions* opt,
 							  char* err, int errLen);
 
@@ -445,7 +510,9 @@ PDF_API int  PdfEdit_RefreshPreview(PdfEditHandle hEdit);
 // 工具模式（手势层内置在预览控件；宿主只切换工具/传样式）
 // tool: 0 NONE 1 SELECT_TEXT 2 HIGHLIGHT 3 UNDERLINE 4 STRIKEOUT 5 REDACT_RECT
 //       6 NOTE 7 TEXTBOX 8 INK 9 SHAPE_LINE 10 SHAPE_RECT 11 SHAPE_ELLIPSE
-//       12 IMAGE 13 FORM_FIELD
+//       12 IMAGE 13 FORM_FIELD 14 INLINE_TEXT（就地改字）
+//       15 SQUIGGLY 16 SHAPE_ARROW 17 REWRITE（框选后由宿主弹框改写）
+//       18 FREE_TEXT（框选后弹输入写 FreeText 注解）
 PDF_API int  PdfEdit_SetTool(PdfEditHandle hEdit, int tool, const PdfEditAnnotStyle* annotStyle);
 PDF_API int  PdfEdit_GetTool(PdfEditHandle hEdit);
 

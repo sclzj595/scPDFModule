@@ -40,6 +40,9 @@
 #include <QImage>
 #include <QPointer>
 #include <QTimer>
+#if defined(SCPDF_ENABLE_LOGGER) && SCPDF_ENABLE_LOGGER
+#include "LoggerAdapter.h"
+#endif
 #endif
 
 namespace {
@@ -54,13 +57,33 @@ void setErr(char *err, int errLen, const char *msg)
 	err[errLen - 1] = '\0';
 }
 
-int unsupported(char *err, int errLen)
+// M7 起全部 v3 接口均已实现，本函数仅剩 #else（未编入编辑内核）分支引用
+[[maybe_unused]] int unsupported(char *err, int errLen)
 {
 	setErr(err, errLen, "v3 该接口尚未实现（见 docs/EDIT_V3_SCHEDULE.md M2~M7）");
 	return PDF_EDIT_ERR_UNSUPPORTED;
 }
 
 #if SCPDF_HAS_EDIT
+
+// M7：M4~M7 编辑接口统一日志埋点（未启用 Logger 时为空操作）
+void logEditOk(const char *op, const QString &detail)
+{
+#if defined(SCPDF_ENABLE_LOGGER) && SCPDF_ENABLE_LOGGER
+	SCPDF_LOGI("edit", QStringLiteral("%1 ok %2").arg(QLatin1String(op), detail));
+#else
+	(void)op; (void)detail;
+#endif
+}
+
+void logEditFail(const char *op, int code, const QString &detail)
+{
+#if defined(SCPDF_ENABLE_LOGGER) && SCPDF_ENABLE_LOGGER
+	SCPDF_LOGW("edit", QStringLiteral("%1 rc=%2 %3").arg(QLatin1String(op)).arg(code).arg(detail));
+#else
+	(void)op; (void)code; (void)detail;
+#endif
+}
 
 // M6 复审：C API 句柄包装。回调内调用 PdfEdit_Close 时不能立即 delete 正在外出的调用栈，
 // 通过引用计数把销毁推迟到最外层 API 调用返回之后（closeRequested + refs==0）。
@@ -223,6 +246,7 @@ PDF_API int PdfEdit_Open(const char *pdfPath, const char *password, PdfEditHandl
 				 password ? QString::fromUtf8(password) : QString(), e)) {
 		setErr(err, errLen, s->lastErrorMessage().toUtf8().constData());
 		const int code = s->lastErrorCode();
+		logEditFail("open", code, s->lastErrorMessage());
 		delete s;
 		delete box;
 		return code;
@@ -230,6 +254,7 @@ PDF_API int PdfEdit_Open(const char *pdfPath, const char *password, PdfEditHandl
 	box->session = s;
 	s->setPublicHandle(box);
 	*outHandle = box;
+	logEditOk("open", QString::fromUtf8(pdfPath));
 	return PDF_EDIT_OK;
 #else
 	(void)pdfPath; (void)password; (void)outHandle;
@@ -263,6 +288,7 @@ PDF_API int PdfEdit_OpenFromMemory(const void *data, int len, const char *passwo
 						   password ? QString::fromUtf8(password) : QString(), e)) {
 		setErr(err, errLen, s->lastErrorMessage().toUtf8().constData());
 		const int code = s->lastErrorCode();
+		logEditFail("open-memory", code, s->lastErrorMessage());
 		delete s;
 		delete box;
 		return code;
@@ -270,6 +296,7 @@ PDF_API int PdfEdit_OpenFromMemory(const void *data, int len, const char *passwo
 	box->session = s;
 	s->setPublicHandle(box);
 	*outHandle = box;
+	logEditOk("open-memory", QStringLiteral("bytes=%1").arg(len));
 	return PDF_EDIT_OK;
 #else
 	(void)data; (void)len; (void)password; (void)outHandle;
@@ -368,7 +395,10 @@ PDF_API int PdfEdit_Undo(PdfEditHandle h)
 	EditHandleGuard guard(h);
 	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
-	return s->undo() ? PDF_EDIT_OK : s->lastErrorCode();
+	const int rc = s->undo() ? PDF_EDIT_OK : s->lastErrorCode();
+	if (rc == PDF_EDIT_OK) logEditOk("undo", QStringLiteral("canUndo=%1").arg(s->canUndo() ? 1 : 0));
+	else logEditFail("undo", rc, s->lastErrorMessage());
+	return rc;
 #else
 	(void)h;
 	return PDF_EDIT_ERR_UNSUPPORTED;
@@ -381,7 +411,10 @@ PDF_API int PdfEdit_Redo(PdfEditHandle h)
 	EditHandleGuard guard(h);
 	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
-	return s->redo() ? PDF_EDIT_OK : s->lastErrorCode();
+	const int rc = s->redo() ? PDF_EDIT_OK : s->lastErrorCode();
+	if (rc == PDF_EDIT_OK) logEditOk("redo", QStringLiteral("canRedo=%1").arg(s->canRedo() ? 1 : 0));
+	else logEditFail("redo", rc, s->lastErrorMessage());
+	return rc;
 #else
 	(void)h;
 	return PDF_EDIT_ERR_UNSUPPORTED;
@@ -418,11 +451,8 @@ PDF_API int PdfEdit_SetHistoryLimit(PdfEditHandle h, int maxSteps, int maxSnapsh
 	EditHandleGuard guard(h);
 	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
-	if (maxSteps > 0) {
-		s->setMaxSteps(maxSteps);
-	}
-	// maxSnapshotBytes 暂未启用（快照法按步数封顶）；预留参数，M7 调整
-	(void)maxSnapshotBytes;
+	if (maxSnapshotBytes < 0) return PDF_EDIT_ERR_INVALID_ARG;
+	s->setHistoryLimit(maxSteps, maxSnapshotBytes);
 	return PDF_EDIT_OK;
 #else
 	(void)h; (void)maxSteps; (void)maxSnapshotBytes;
@@ -496,8 +526,10 @@ PDF_API int PdfEdit_Save(PdfEditHandle h, const char *outPath,
 	QString e;
 	if (!s->saveToFile(QString::fromUtf8(outPath), normalizeOpt(opt), e)) {
 		setErr(err, errLen, s->lastErrorMessage().toUtf8().constData());
+		logEditFail("save", s->lastErrorCode(), s->lastErrorMessage());
 		return s->lastErrorCode();
 	}
+	logEditOk("save", QString::fromUtf8(outPath));
 	return PDF_EDIT_OK;
 #else
 	(void)h; (void)outPath; (void)opt;
@@ -530,25 +562,30 @@ PDF_API int PdfEdit_ExportBuffer(PdfEditHandle h, const PdfEditSaveOptions *opt,
 	QString e;
 	if (!s->serializeCurrent(normalizeOpt(opt), data, e, /*subsetFonts=*/true)) {
 		setErr(err, errLen, s->lastErrorMessage().toUtf8().constData());
+		logEditFail("export-buffer", s->lastErrorCode(), s->lastErrorMessage());
 		return s->lastErrorCode();
 	}
 	if (s->progressCancelled(1, 2, "export-buffer")) {
 		setErr(err, errLen, "已取消");
+		logEditFail("export-buffer", PDF_EDIT_ERR_CANCELLED, QStringLiteral("cancelled"));
 		return PDF_EDIT_ERR_CANCELLED;
 	}
 	if (data.isEmpty()) {
 		setErr(err, errLen, "序列化结果为空");
+		logEditFail("export-buffer", PDF_EDIT_ERR_INTERNAL, QStringLiteral("empty"));
 		return PDF_EDIT_ERR_INTERNAL;
 	}
 
 	void *buf = std::malloc(static_cast<size_t>(data.size()));
 	if (!buf) {
 		setErr(err, errLen, "内存不足");
+		logEditFail("export-buffer", PDF_EDIT_ERR_OOM, QStringLiteral("oom"));
 		return PDF_EDIT_ERR_OOM;
 	}
 	std::memcpy(buf, data.constData(), static_cast<size_t>(data.size()));
 	*outData = buf;
 	*outLen = data.size();
+	logEditOk("export-buffer", QStringLiteral("bytes=%1").arg(data.size()));
 	return PDF_EDIT_OK;
 #else
 	(void)h; (void)opt; (void)outData; (void)outLen;
@@ -564,8 +601,21 @@ PDF_API void PdfEdit_FreeBuffer(void *data)
 PDF_API int PdfEdit_SetPasswords(PdfEditHandle h, const char *userPassword,
 								 const char *ownerPassword, unsigned int permissions)
 {
+#if SCPDF_HAS_EDIT
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	QString e;
+	if (!s->setPasswords(userPassword, ownerPassword, permissions, e)) {
+		logEditFail("set-passwords", s->lastErrorCode(), e);
+		return s->lastErrorCode();
+	}
+	logEditOk("set-passwords", QStringLiteral("perms=0x%1").arg(permissions, 0, 16));
+	return PDF_EDIT_OK;
+#else
 	(void)h; (void)userPassword; (void)ownerPassword; (void)permissions;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -837,6 +887,96 @@ PDF_API int PdfEdit_GetTextQuadsInRects(PdfEditHandle h, int page,
 PDF_API void PdfEdit_FreeQuads(PdfEditQuad *quads)
 {
 	std::free(quads);
+}
+
+PDF_API int PdfEdit_GetTextInRect(PdfEditHandle h, int page, const PdfEditRect *rect,
+								  char *buf, int bufLen, int *outLen,
+								  char *err, int errLen)
+{
+#if SCPDF_HAS_EDIT
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	if (!outLen || bufLen < 0 || (bufLen > 0 && !buf)) {
+		setErr(err, errLen, "参数非法");
+		return PDF_EDIT_ERR_INVALID_ARG;
+	}
+	*outLen = 0;
+
+	QString text;
+	QString e;
+	if (!s->textInRect(page, rect, text, e)) {
+		setErr(err, errLen, e.toUtf8().constData());
+		return s->lastErrorCode();
+	}
+	const QByteArray ba = text.toUtf8();
+	const int need = static_cast<int>(ba.size());
+	if (bufLen <= 0) {
+		*outLen = need;                    // 探测模式：只回填所需字节数
+		return PDF_EDIT_OK;
+	}
+	const int n = qMin(need, bufLen - 1);
+	std::memcpy(buf, ba.constData(), static_cast<size_t>(n));
+	buf[n] = '\0';
+	*outLen = n;
+	return PDF_EDIT_OK;
+#else
+	(void)h; (void)page; (void)rect; (void)buf; (void)bufLen; (void)outLen;
+	return unsupported(err, errLen);
+#endif
+}
+
+PDF_API int PdfEdit_GetTextMetricsInRect(PdfEditHandle h, int page, const PdfEditRect *rect,
+										 PdfEditTextMetrics *out, char *err, int errLen)
+{
+#if SCPDF_HAS_EDIT
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	if (!out || out->h.structSize < static_cast<int>(sizeof(PdfEditTextMetrics))) {
+		setErr(err, errLen, "out 参数非法（h.structSize 必须为 sizeof(PdfEditTextMetrics)）");
+		return PDF_EDIT_ERR_INVALID_ARG;
+	}
+	scpdf::PdfEditSession::TextMetrics m;
+	QString e;
+	if (!s->textMetricsInRect(page, rect, m, e)) {
+		setErr(err, errLen, e.toUtf8().constData());
+		return s->lastErrorCode();
+	}
+	out->fontSizePt = m.fontSizePt;
+	out->lineHeightPt = m.lineHeightPt;
+	out->lineCount = m.lineCount;
+	out->charCount = m.charCount;
+	out->colorRgb = m.colorRgb;
+	out->h.version = PDF_EDIT_API_VERSION;
+	return PDF_EDIT_OK;
+#else
+	(void)h; (void)page; (void)rect; (void)out;
+	return unsupported(err, errLen);
+#endif
+}
+
+PDF_API int PdfEdit_CommitInlineText(PdfEditHandle h, int page, const PdfEditRect *rect,
+									 const char *text, char *err, int errLen)
+{
+#if SCPDF_HAS_EDIT
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	if (!rect) {
+		setErr(err, errLen, "rect 不能为空");
+		return PDF_EDIT_ERR_INVALID_ARG;
+	}
+	QString e;
+	if (!s->commitInlineText(page, *rect, QString::fromUtf8(text ? text : ""), e)) {
+		setErr(err, errLen, e.toUtf8().constData());
+		return s->lastErrorCode();
+	}
+	return PDF_EDIT_OK;
+#else
+	(void)h; (void)page; (void)rect; (void)text;
+	return unsupported(err, errLen);
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1219,8 +1359,10 @@ PDF_API int PdfEdit_FlattenForm(PdfEditHandle h, int flags)
 	scpdf::PdfEditSession *s = guard.session;
 	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
 	QString e;
-	if (!s->flattenForm(flags, e)) return s->lastErrorCode();
-	return PDF_EDIT_OK;
+	const int rc = s->flattenForm(flags, e) ? PDF_EDIT_OK : s->lastErrorCode();
+	if (rc == PDF_EDIT_OK) logEditOk("flatten-form", QStringLiteral("flags=%1").arg(flags));
+	else logEditFail("flatten-form", rc, s->lastErrorMessage());
+	return rc;
 #else
 	(void)h; (void)flags;
 	return PDF_EDIT_ERR_UNSUPPORTED;
@@ -1231,37 +1373,112 @@ PDF_API int PdfEdit_RedactRects(PdfEditHandle h, int page,
 								const PdfEditRect *rects, int count,
 								const PdfEditRedactOptions *opt)
 {
+#if SCPDF_HAS_EDIT
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	QString e;
+	if (!s->redactRects(page, rects, count, opt, e)) {
+		logEditFail("redact-rects", s->lastErrorCode(), e);
+		return s->lastErrorCode();
+	}
+	logEditOk("redact-rects", QStringLiteral("page=%1 count=%2").arg(page).arg(count));
+	return PDF_EDIT_OK;
+#else
 	(void)h; (void)page; (void)rects; (void)count; (void)opt;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_RedactQuads(PdfEditHandle h, int page,
 								const PdfEditQuad *quads, int count,
 								const PdfEditRedactOptions *opt)
 {
+#if SCPDF_HAS_EDIT
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	QString e;
+	if (!s->redactQuads(page, quads, count, opt, e)) {
+		logEditFail("redact-quads", s->lastErrorCode(), e);
+		return s->lastErrorCode();
+	}
+	logEditOk("redact-quads", QStringLiteral("page=%1 count=%2").arg(page).arg(count));
+	return PDF_EDIT_OK;
+#else
 	(void)h; (void)page; (void)quads; (void)count; (void)opt;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_RedactSearchText(PdfEditHandle h, const char *query,
 									 int page, const PdfEditRedactOptions *opt)
 {
+#if SCPDF_HAS_EDIT
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	if (!query) return PDF_EDIT_ERR_INVALID_ARG;
+	QString e;
+	if (!s->redactSearchText(QString::fromUtf8(query), page, opt, e)) {
+		logEditFail("redact-search", s->lastErrorCode(), e);
+		return s->lastErrorCode();
+	}
+	logEditOk("redact-search", QStringLiteral("page=%1 query=%2").arg(page).arg(QString::fromUtf8(query)));
+	return PDF_EDIT_OK;
+#else
 	(void)h; (void)query; (void)page; (void)opt;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_ReplaceText(PdfEditHandle h, const char *oldText, const char *newText,
 								int page, const PdfEditTextStyle *style)
 {
+#if SCPDF_HAS_EDIT
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
+	if (!s) return PDF_EDIT_ERR_NOT_OPEN;
+	if (!oldText) return PDF_EDIT_ERR_INVALID_ARG;
+	PdfEditTextStyle st;
+	if (!normalizeTextStyle(style, st)) return PDF_EDIT_ERR_INVALID_ARG;
+	QString e;
+	if (!s->replaceText(QString::fromUtf8(oldText),
+						newText ? QString::fromUtf8(newText) : QString(),
+						page, &st, e)) {
+		logEditFail("replace-text", s->lastErrorCode(), e);
+		return s->lastErrorCode();
+	}
+	logEditOk("replace-text", QStringLiteral("page=%1").arg(page));
+	return PDF_EDIT_OK;
+#else
 	(void)h; (void)oldText; (void)newText; (void)page; (void)style;
 	return PDF_EDIT_ERR_UNSUPPORTED;
+#endif
 }
 
 PDF_API int PdfEdit_Optimize(PdfEditHandle h, const PdfEditOptimizeOptions *opt,
 							 char *err, int errLen)
 {
+#if SCPDF_HAS_EDIT
+	EditHandleGuard guard(h);
+	scpdf::PdfEditSession *s = guard.session;
+	if (!s) {
+		setErr(err, errLen, "编辑会话未打开或已关闭");
+		return PDF_EDIT_ERR_NOT_OPEN;
+	}
+	QString e;
+	if (!s->optimize(opt, e)) {
+		setErr(err, errLen, s->lastErrorMessage().toUtf8().constData());
+		logEditFail("optimize", s->lastErrorCode(), e);
+		return s->lastErrorCode();
+	}
+	logEditOk("optimize", QStringLiteral("ok"));
+	return PDF_EDIT_OK;
+#else
 	(void)h; (void)opt;
 	return unsupported(err, errLen);
+#endif
 }
 
 // ---------------------------------------------------------------------------

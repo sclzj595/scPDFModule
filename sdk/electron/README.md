@@ -1,4 +1,4 @@
-# scpdf Electron SDK（Windows x64，v1.2.0 / M0~M6 已冻结）
+# scpdf Electron SDK（Windows x64，v1.3.0 / v3.0 M0~M7 已冻结）
 
 `dist/scpdf-sdk-electron-win-x64/` 是基于 `qt65-msvc` 构建产物打包的 Electron 宿主 SDK：
 通过 N-API 原生插件把 scChatPdf 的 v3 Headless/Edit C API（`PdfView_*` / `PdfEdit_*`）暴露给 Node/Electron，
@@ -7,6 +7,8 @@
 
 > 2027-01-01 补齐：N-API 插件与 `@scpdf/pdf-core` 已暴露 **M4 查找/文本几何/标注** 与 **M5 文本框/图片/水印/展平/字体解析** 全部接口
 > （此前仅暴露到 M6 的 `editRenderPage/editListFormFields/editSetFormFieldValue/editFlattenForm`）。
+> 2027-01-02 M7 补齐：新增 `editRedactRects/editRedactQuads/editRedactSearchText/editReplaceText/editOptimize/editSetPasswords`
+> 6 个 N-API 方法及对应 JS/TS 声明（`RedactOptions`/`OptimizeOptions`）。
 
 ## 目录结构
 
@@ -127,13 +129,38 @@ await edit.flattenAnnotations([0], 0);   // POC：整页栅格化后清注解；
 - **`@scpdf/pdf-core` 导出**：`CODE`、`ANNOT_TYPE`、`SHAPE`、`MARKUP`、`ScPdfError`、`PdfView`、`PdfEdit`、
   `openView`、`openViewFromMemory`、`openEdit`、`openEditFromMemory`；方法签名见 `js/index.d.ts`。
 
+## M7 能力与用法（2027-01-02 补齐）
+
+```js
+// —— M7：脱敏 / 覆盖改字 / 优化 / 密码 ——
+await edit.redactRects(0, [{ x: 40, y: 60, w: 200, h: 24 }], { fillRgb: 0x000000, fill: true, removeMetadata: false });
+const hits = await edit.findText('机密', -1, false);
+await edit.redactQuads(hits[0].page, hits[0].quads);          // 直接接 FindText 的 quads（{ul,ur,ll,lr}）
+await edit.redactSearchText('身份证号', -1, { fill: false });   // page=-1 全部页；fill:false 透明删除
+await edit.replaceText(0, '旧价', '新价', { fontSizePt: 14, color: { r: 0, g: 0, b: 0 } }); // 不重排；newText='' 等价删除
+await edit.optimize({ maxImageDpi: 150, jpegQuality: 75, removeMetadata: true });          // 一步 Undo；同参数重复为 no-op
+await edit.setPasswords('userpw', 'ownerpw', 3900);           // 后续 save()/exportBuffer() 的 KEEP 沿用；owner 不能为空
+```
+
+要点：
+
+- **脱敏语义**：真实删除与矩形/quad 相交的文本、矢量与图片（不是只画黑块），`fill=true` 按 `fillRgb` 填色块、`fill=false` 透明删除；
+  `removeMetadata=true` 清 `/Info` 与 XMP。整次调用合并为 1 步 Undo；任何坐标都是页面显示坐标 pt（含 `/Rotate` 与 CropBox）。
+- **`replaceText`**：`newText` 单行绘制在原命中 bbox 内，超宽先按比例缩字号（下限原字号 50%），仍超宽则裁剪；
+  `style.fontPath` 留空默认 `@document`（原文字体优先）。0 命中时 OK 且不压 Undo/不改 `isModified`。
+- **`optimize`**：`maxImageDpi` 0~2400、`jpegQuality` 0~100，越界抛 `INVALID_ARG`；只对原本有损的彩色/灰度图重编码 JPEG，无损图保持 Flate；
+  产物为 `garbage=3` 全量重写且工作副本明文重开（原加密文档需先 `setPasswords` 或 `save` 用 `encryptMode: 1/2`）。
+- **`setPasswords`**：独立生效（不改当前工作副本、不压 Undo、不影响 `isModified`）；`save(path, {})`（`encryptMode: 0` KEEP）按此设置输出 AES-256；
+  `save(..., { encryptMode: 1 })` 输出明文并清除记录；`save(..., { encryptMode: 2 })` 以该次选项覆盖。
+- **同步调用**：6 个新方法同样是同步 N-API（与其它方法一致），请放在 utilityProcess 中调用；进度/取消回调在该层尚未暴露。
+
 ## 线程模型（M3 原型限制）
 
 - 当前插件是**原始 N-API 同步实现**；JS 方法虽声明为 `async` 返回 Promise，但底层在调用线程同步执行。
   在 Electron 主进程/渲染进程直接调用大文件渲染或保存会卡住事件循环，因此必须放进 `utilityProcess`（示例已如此），
   再把结果经 `MessagePort`/`ipcRenderer` 传回界面。
-- 长任务异步化（`napi_async_work` / 取消 / 进度）、TS 文档完善、N-API 与 Electron 版本矩阵打包属于 M7 的最终版工作；
-  M3 只验证 `Addon → scChatPdf_qt65.dll` 的加载、渲染与页面级编辑链路。
+- M7 的 6 个新接口（脱敏/改字/优化/密码）同样是同步实现，建议继续放 `utilityProcess`；
+  长任务异步化（`napi_async_work` / 取消 / 进度桥）与 N-API × Electron 版本矩阵打包列为 v3.0 之后的后续项。
 
 ## 页面索引、坐标与渲染约定
 
@@ -149,10 +176,10 @@ await edit.flattenAnnotations([0], 0);   // POC：整页栅格化后清注解；
 - 所有原生失败统一抛 `ScPdfError`，`error.code` 为 `PDF_EDIT_ERR_*` 负值：
   `INVALID_ARG=-1`、`NOT_OPEN=-2`、`PASSWORD=-3`、`BAD_PASSWORD=-4`、`PERMISSION=-5`、`UNSUPPORTED=-6`、
   `IO=-7`、`CORRUPT=-8`、`CANCELLED=-9`、`OOM=-10`、`STATE=-11`、`BUSY=-12`、`INTERNAL=-13`。
-- 已知限制（与 C API 一致）：`PdfEdit_SetPasswords` 尚未实现；`maxSnapshotBytes` 参数未启用；
-  `PdfEdit_ChangedCallback/ProgressCallback/SetTool/GetTool` 与预览联动（`BindPreview` 等）属 Qt 宿主能力，Electron 插件不暴露；
-  M7 的脱敏/改字/优化接口仍为 `UNSUPPORTED` 桩，插件也未暴露。
-- M4/M5 本轮的 JS 冒烟覆盖见 `tests/smoke_electron_sdk.cjs`（92 项通过）。
+- 已知限制（与 C API 一致）：`PdfEdit_ChangedCallback/ProgressCallback/SetTool/GetTool` 与预览联动（`BindPreview` 等）属 Qt 宿主能力，Electron 插件不暴露；
+  M7 的 6 个接口（`editRedactRects/editRedactQuads/editRedactSearchText/editReplaceText/editOptimize/editSetPasswords`）已于 2027-01-02 暴露，
+  但仍是同步调用（无进度/取消回调）；`maxSnapshotBytes` 在 C API 已启用（`setHistoryLimit` 第二参数），JS 层已透传。
+- JS 冒烟覆盖见 `tests/smoke_electron_sdk.cjs`（M4/M5 92 项 + M7 新增断言）。
 
 ## Vue3 最小示例
 

@@ -30,6 +30,9 @@ public:
 				  const PdfEditAnnotStyle &style, QString &err) override;
 	bool addTextBox(int page, const QRectF &rect, const QString &text,
 					const PdfEditAnnotStyle &style, QString &err) override;
+	// FREE_TEXT（工具码 18）：框选区域后由 overlay 弹输入，写成 FreeText 注解
+	bool addFreeText(int page, const QRectF &rect, const QString &text,
+					 const PdfEditAnnotStyle &style, QString &err) override;
 	bool addImage(int page, const QRectF &rect, const QString &filePath,
 				  double opacity, int keepAspect, QString &err) override;
 	bool findFormFieldAt(int page, const QPointF &pt, QString &name,
@@ -39,6 +42,11 @@ public:
 							   QString &display, QString &err) override;
 	bool setFormFieldValue(const QString &name, const QString &value, QString &err) override;
 	void notifySelectionChanged() override;
+	// INLINE_TEXT（就地编辑）：命中行 → 行矩形 + 原文；提交时空文本 = 只删除
+	bool lineTextAt(int page, const QPointF &pt, QRectF &lineRect, QString &text,
+					double &fontSizePt) override;
+	bool commitInlineText(int page, const QRectF &rect, const QString &text,
+						  double fontSizePt, QString &err) override;
 
 private:
 	PdfEditSession *m_session = nullptr;

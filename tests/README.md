@@ -138,6 +138,44 @@ python tests\smoke_v3_m6.py --bin build\qt65-msvc\bin
 
 ---
 
+## smoke_v3_m7.py
+
+v3 编辑内核 M7（脱敏 / 覆盖改字 / 优化 / 密码与字节预算 / 进度取消与重入）冒烟（Windows，Python 3 标准库 + ctypes）。
+脚本在 `%TEMP%\scpdf_测试语料_m7` 下运行时生成 3 份最小语料（不落仓库二进制）：
+2 页文本 `m7_text.pdf`（含 `/Info` 标题 `M7-META-MARKER`）、旋转/CropBox 页 `m7_rot.pdf`（0/90/180/270 + CropBox）、
+内嵌 400×400 Flate 大图 `m7_img.pdf`。覆盖（对应需求 r01~r17）：
+
+- r01/r08 `PdfEdit_RedactRects`（`opt=NULL` 默认黑块）：`FindText` 旧词 0 命中、邻词/他页保留、渲染像素接近 #000；`Undo` 恢复原文可搜且像素回白、`Redo` 再删、撤销到底 `IsModified=0`
+- r02/r03 选项：`fill=0` 透明删除（文字消失且无黑块）、`fillRgb=0xFF0000` 渲染接近红、`removeMetadata=1` 清除 Info（导出字节中无标记）
+- r04 参数边界：`structSize` 8/12 不足、`w/h<=0`、页越界、`count=0`、`rects=NULL` -> `INVALID_ARG(-1)`；空句柄 -> `NOT_OPEN(-2)`
+- r05/r06 `PdfEdit_RedactQuads`（接 `FindText` quads，只删该词、退化 quad/count=0 报错）；`PdfEdit_RedactSearchText`（`page=-1` 全页、空词/0 命中 OK 且不压 Undo/不改 IsModified、`NULL`/页越界/坏 structSize 报错）
+- r07 旋转 90/180/270 页 + CropBox 页：quads 与 rects 两种路径都能落位（该页 0 命中）
+- r10/r11 `PdfEdit_ReplaceText`：旧词 0 命中/新词 1 命中、`page=-1` 全页、`style`（红字 + 字号）生效、保存重开新词仍在、0 命中不改会话、`newText=""` 等价删除、`oldText` 空/NULL 或页越界报错
+- r12/r13 `PdfEdit_Optimize`：`opt=NULL` 体积不增；`maxImageDpi=72` 体积明显下降且页数/文字不变；同参数第二次 no-op（字节长度不变、不再压栈）；换参数重新生效；`Undo` 体积回升；`maxImageDpi=-1/2401`、`jpegQuality=-5/101`、坏 structSize 报错
+- r14 `PdfEdit_SetPasswords`：owner 空/NULL、密码超 127 字节报错；不改工作副本/不压 Undo/不改 IsModified；`KEEP` 保存后重开需密码（无密码 `-3`、错密码 `-4`、正确密码 OK）；`encryptMode=1` 保存后 `KEEP` 输出明文；`encryptMode=2` 覆盖旧密码
+- r15 `PdfEdit_SetHistoryLimit`：`maxSnapshotBytes<0` 报错；4KB 预算下 10 步编辑后被 FIFO 裁剪（步数 1~9）且撤销到底不崩；`maxSteps=3` 恰好保留 3 步
+- r09/r16 进度与重入：回调返回 1 -> `CANCELLED(-9)` 且 undo/redo 栈与调用前一致（redo 保留）、文档未改；Save/Optimize 取消同样回滚且不落盘；回调内调 `PdfEdit_Undo` -> `BUSY(-12)`，外层脱敏照常成功
+- r17 保存重开：`PdfEdit_OpenFromMemory` 校验页数、旧词/邻词搜索、脱敏区域渲染像素仍为黑
+
+### 用法
+
+```powershell
+# 默认测 build/qt65-mingw/bin
+python tests\smoke_v3_m7.py
+
+# 指定 DLL 目录（如 MSVC 构建）
+python tests\smoke_v3_m7.py --bin build\qt65-msvc\bin
+```
+
+### 门禁记录
+
+- 2027-01-02（`qt65-mingw` 实跑）：`smoke_v3_m7.py` **225 passed, 0 failed**（连跑 3 次稳定）；同机回归 `smoke_v3_m2.py` 172/172、`smoke_v3_m4.py` 149/149、`smoke_v3_m5.py` 144/144、`smoke_v3_m6.py` 154/154；`check_exports.py` 导出 99 个、`scChatPdfApi.h` 24 / `scChatPdfEditApi.h` 75 声明全部命中（M7 只替换桩实现、不加符号）。
+- 2027-01-02（`qt65-msvc` 复跑，v3.0 冻结前）：`smoke_v3_m7.py` **244 passed, 0 failed**（补充 `SetTool(15 SQUIGGLY)` 合法 / `SetTool(19)` 越界断言，工具范围 0~18）；`check_exports.py` **102** 导出、`scChatPdfApi.h` 24 / `scChatPdfEditApi.h` 78 声明全命中（含 M7 新增 `GetTextInRect`/`GetTextMetricsInRect`/`CommitInlineText`）。
+  - 本机只装了 `F:/Apps/QT/6.5.3`，`qt515-mingw` / `qt515-msvc`（依赖 `F:/Apps/Qt5.15.2`）无法在本机重建；`qt65-msvc` 的 `vcvars64.bat` 需读注册表（`reg.exe` 被本会话沙箱策略拦截），故 MSVC 预设与 `scpdf_addon.node` 编译待在有完整工具链的终端补跑：`node tests\smoke_electron_sdk.cjs --sdk dist\scpdf-sdk-electron-win-x64`。
+- 外部阅读器（Chrome / SumatraPDF / WPS）打开脱敏与改字产物、压测（100 次编辑+Undo / 100 次 Save / 大图文档 / 连续滚动刷新）为人工项，待补录。
+
+---
+
 ## check_exports.py
 
 直接解析 DLL 的 PE 导出表（只用 Python 标准库，不依赖 `dumpbin`/`objdump`），校验 `include/scChatPdfApi.h` +

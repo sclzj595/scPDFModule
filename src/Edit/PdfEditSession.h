@@ -19,6 +19,7 @@
 #include <QVector>
 
 #include <functional>
+#include <string>
 #include <vector>
 
 struct pdf_document;
@@ -26,6 +27,8 @@ struct fz_stream;
 class QTimer;
 
 namespace scpdf {
+
+struct RedactPagePlan;   // PdfEditRedactOps.h（M7 脱敏计划，runRedactBatch 参数）
 
 class PdfEditSession
 {
@@ -98,6 +101,23 @@ public:
 	bool findText(const QString &query, int page, bool caseSensitive, QVector<TextHit> &hits, QString &err);
 	// 取指定矩形内的文本行 quad（按文本行聚合；rects=null/count<=0 表示整页）
 	bool textQuadsInRects(int page, const PdfEditRect *rects, int rectCount, QVector<PdfEditQuad> &outQuads, QString &err);
+	// 取指定矩形内的原文（多行以 '\n' 连接；rect=null 表示整页）——仅供"双击就地编辑"预填
+	bool textInRect(int page, const PdfEditRect *rect, QString &outText, QString &err);
+	// 文本行度量：字号取命中字符 fz_stext_char::size 的中位数（即真实设置的字号，
+	// 与"字框高度 x 0.8"的估算不同，中文字体的字框含很大上下伸部会估大）。
+	// rect=null 表示整页；命中区域没有文字时返回 true 且各字段为 0。
+	struct TextMetrics {
+		double fontSizePt = 0.0;      // 实际字号（页面显示单位 pt）
+		double lineHeightPt = 0.0;    // 行高：多行取相邻行顶差，单行取字框高度
+		int lineCount = 0;
+		int charCount = 0;
+		int colorRgb = -1;            // 原文字色（0xRRGGBB，渲染采样）；-1 = 未能判定
+	};
+	bool textMetricsInRect(int page, const PdfEditRect *rect, TextMetrics &out, QString &err);
+	// 就地改字（单点入口，两壳共用）：命中 rect 内的文字行 → 透明删除 → 原位按原字号/原字色/
+	// 原行宽度重写。text 为空 = 只删除；超宽在原行宽度内换行；合并为 1 步撤销。
+	// rect 用"行框"（一般是 TextMetrics/TextQuadsInRects 取到的行 bbox）。
+	bool commitInlineText(int page, const PdfEditRect &rect, const QString &text, QString &err);
 
 	// ---- 标注（M4，PdfEditAnnotOps.cpp）----
 	// kind: 0 高亮 1 下划线 2 删除线 3 波浪线；quads 显示坐标
@@ -194,6 +214,27 @@ public:
 	void markStructureModified();         // 页树/旋转/裁剪等结构变化：下次整篇重载
 	void markSelectionChanged();
 
+	// M7 覆盖改字 
+	// 坐标均为页面显示坐标 pt（左上原点，含 /Rotate 与 CropBox）；
+	// page=-1 仅 redactSearchText/replaceText 表示全部页，其余要求 0-based 指定页。
+	bool redactRects(int page, const PdfEditRect *rects, int count, const PdfEditRedactOptions *opt, QString &err);
+	bool redactQuads(int page, const PdfEditQuad *quads, int count, const PdfEditRedactOptions *opt, QString &err);
+	bool redactSearchText(const QString &query, int page, const PdfEditRedactOptions *opt, QString &err);
+	bool replaceText(const QString &oldText, const QString &newText, int page, const PdfEditTextStyle *style, QString &err);
+	bool optimize(const PdfEditOptimizeOptions *opt, QString &err);
+
+	// ---- 密码 / 历史字节预算（M7，PdfEditSession.cpp）----
+	// SetPasswords：登记后续 Save/ExportBuffer（encryptMode=0 KEEP）沿用的 AES-256 密码/权限；
+	// 不改当前工作副本、不记 Undo；ownerPassword 必须非空，userPassword 可空，UTF-8 均 <=127 字节
+	bool setPasswords(const char *userPassword, const char *ownerPassword, unsigned int permissions, QString &err);
+	// 历史预算：maxSteps<=0 不修改；maxSnapshotBytes<0 由 C API 拦截；0=不限；
+	// 撤销/重做栈各自统计，超限按 FIFO 淘汰最旧快照（每个栈至少保留最近 1 步）
+	void setHistoryLimit(int maxSteps, int maxSnapshotBytes);
+	// 长任务重入保护：执行前 enterLongTask() 置 m_busy（重入返回 BUSY(-12)），
+	// 作用域守卫（如 PdfEditRedactSession.cpp 的 LongTaskRelease）退出时调 leaveLongTask() 复位
+	bool enterLongTask(QString &err);
+	void leaveLongTask() { m_busy = false; }
+
 	// ---- 序列化 / 保存 ----
 	// 按调用方选项序列化当前工作副本（Save 与 ExportBuffer 共用）
 	// subsetFonts=true 时先明文重开临时文档执行 pdf_subset_fonts 再按 opt 写出；
@@ -211,10 +252,64 @@ private:
 	PdfEditSaveOptions snapshotOptions() const;
 	void closeDoc();
 	bool fail(int code, const QString &msg, QString &err);
+
+	// ---- 会话层公共前置 / 收尾（M4~M7 各会话文件复用，错误文案与流程单点维护）----
+	// 会话未打开统一返回 NOT_OPEN
+	bool requireOpen(QString &err)
+	{
+		if (valid()) return true;
+		return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	}
+	// 0-based 指定页校验：越界统一返回 INVALID_ARG（消息带有效范围）
+	bool requirePage(int page, QString &err)
+	{
+		if (page >= 0 && page < m_pageCount) return true;
+		return fail(PDF_EDIT_ERR_INVALID_ARG,
+					QStringLiteral("page 越界: %1（有效范围 0~%2）").arg(page).arg(m_pageCount - 1), err);
+	}
+	// 允许 page=-1（表示全部页）的页号校验
+	bool requirePageOrAll(int page, QString &err)
+	{
+		if (page >= -1 && page < m_pageCount) return true;
+		return fail(PDF_EDIT_ERR_INVALID_ARG,
+					QStringLiteral("page 越界: %1（-1=全部页，否则 0~%2）").arg(page).arg(m_pageCount - 1), err);
+	}
+	// 成功收尾：lastCode=OK 并清 lastMsg；doneOk 额外清 err 并固定返回 true（便于 `return doneOk(err);`）
+	void markOk()
+	{
+		m_lastCode = PDF_EDIT_OK;
+		m_lastMsg.clear();
+	}
+	bool doneOk(QString &err)
+	{
+		markOk();
+		err.clear();
+		return true;
+	}
+	// 在 fz_try/fz_catch 保护下执行纯内核调用，异常消息写入 opErr（null 归一为空串）
+	bool runMuOp(const std::function<bool(std::string &)> &op, std::string &opErr);
+	// 长任务进度回调桥：把 progressCancelled 适配为 C 内核用的 int 回调（0=继续 1=取消）
+	std::function<int(int, int, const char *)> progressBridge()
+	{
+		return [this](int done, int total, const char *stage) {
+			return progressCancelled(done, total, stage) ? 1 : 0;
+		};
+	}
+	// 失败/取消统一收尾：回滚快照 → 恢复 redo → 取消优先返回 CANCELLED，否则按 what 拼「what失败[: opErr]」
+	bool abortMutation(bool cancelled, const QList<QByteArray> &redoKeep, const QString &what,
+					   const QString &cancelMsg, const std::string &opErr, int failCode, QString &err);
+	// M4：注解写入收尾（失败回滚并按 INTERNAL 报错，成功标记脏页）
+	bool finishAnnotCreate(bool ok, const QString &msg, const QString &defaultMsg, int page, QString &err);
+	// M7：脱敏批次公共流程（进度首检 → 拍快照 → 内核脱敏 → 失败/取消回滚，成功标脏页并收尾）
+	bool runRedactBatch(const std::vector<RedactPagePlan> &plans, int fillRgb, int fill, int removeMetadata,
+						const char *stage, int totalSteps, QString &err);
 	// 保存/快照序列化前对含注解的页面统一 pdf_update_page（PdfEditAnnotOps.cpp）
 	bool updateAnnotationAppearances(QString &err);
 	// 修改失败时回滚刚压入的快照，并恢复事务/撤销/预览状态（事务内回滚事务起点并结束事务）
 	void rollbackFailedMutation();
+
+	// M7：历史字节预算（长任务重入保护 enterLongTask/leaveLongTask 已公开，见上方）
+	void trimHistoryStack(QList<QByteArray> &stack);
 
 	// 结构变更之后  重读页树
 	bool refreshPageCount();
@@ -237,6 +332,11 @@ private:
 	QList<QByteArray> m_undo;
 	QList<QByteArray> m_redo;
 	int m_maxSteps = 20;
+
+   	// ---- M7 ----
+	qint64 m_maxSnapshotBytes = 0;       // 0=不限（撤销/重做栈各自统计）
+	bool m_busy = false;                 // 长任务执行中（重入返回 BUSY(-12)）
+	QString m_lastOptimizeKey;           // 已成功 Optimize 的参数指纹（幂等；任何修改/重载后清空）
 
 	bool m_inBatch = false;
 

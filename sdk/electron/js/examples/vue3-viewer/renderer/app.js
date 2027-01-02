@@ -1,7 +1,7 @@
 'use strict';
 
-// M6 参考 overlay：页面仍由 PdfEdit_RenderPage 输出 RGBA 位图；
-// 上层透明 canvas 负责表单字段框提示/点击填写与 REDACT_RECT 选区（M6 只输出选区，M7 才真正脱敏）。
+// M6/M7 参考 overlay：页面仍由 PdfEdit_RenderPage 输出 RGBA 位图；
+// 上层透明 canvas 负责表单字段框提示/点击填写与 REDACT_RECT 框选（M7 起松手即执行真实脱敏，可 Undo）。
 const { createApp, ref } = Vue;
 
 createApp({
@@ -231,7 +231,7 @@ createApp({
       }
       updateCursor();
       status.value = redactMode.value
-        ? '脱敏框选：在页面上拖拽（M6 仅记录选区，不执行脱敏）'
+        ? '脱敏框选：在页面上拖拽选区，松手即永久删除该区域内容（可 Undo）'
         : '已退出脱敏框选';
     }
 
@@ -337,11 +337,21 @@ createApp({
       if (redactRect && info && ov && redactRect.w > 0 && redactRect.h > 0) {
         const sx = info.widthPt / ov.width;
         const sy = info.heightPt / ov.height;
-        const x = (redactRect.x * sx).toFixed(1);
-        const y = (redactRect.y * sy).toFixed(1);
-        const w = (redactRect.w * sx).toFixed(1);
-        const h = (redactRect.h * sy).toFixed(1);
-        status.value = `脱敏选区（M6 仅输出，M7 执行）：page=${page.value} rect=(${x}, ${y}, ${w}, ${h})`;
+        const rect = {
+          x: redactRect.x * sx,
+          y: redactRect.y * sy,
+          w: redactRect.w * sx,
+          h: redactRect.h * sy,
+        };
+        return run(async () => {
+          const st = await call('redactRect', page.value, rect);
+          redactRect = null;
+          canUndo.value = !!st.canUndo;
+          canRedo.value = !!st.canRedo;
+          await render();
+          await refreshState();
+          status.value = `已脱敏 page=${page.value}`;
+        });
       }
     }
 

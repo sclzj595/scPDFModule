@@ -150,7 +150,7 @@ pdf_document *openSourceDocument(fz_context *c, const QByteArray &data, const QS
 
 bool PdfEditSession::deletePages(const int *pages, int count, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 
 	QList<int> list;
 	int code = PDF_EDIT_OK;
@@ -186,7 +186,7 @@ bool PdfEditSession::deletePages(const int *pages, int count, QString &err)
 
 bool PdfEditSession::movePage(int from, int to, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 
 	if (from < 0 || from >= m_pageCount) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("from 越界: %1（有效范围 0~%2）").arg(from).arg(m_pageCount - 1), err);
 	if (to < 0 || to >= m_pageCount) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("to 越界: %1（有效范围 0~%2）").arg(to).arg(m_pageCount - 1), err);
@@ -225,7 +225,7 @@ bool PdfEditSession::movePage(int from, int to, QString &err)
 
 bool PdfEditSession::insertBlankPage(int at, double widthPt, double heightPt, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 	if (at < 0 || at > m_pageCount) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("at 越界: %1（有效范围 0~%2）").arg(at).arg(m_pageCount), err);
 
 	// (0, 14400] pt：14400pt = 200in，PDF 规范页面尺寸上限
@@ -264,11 +264,13 @@ bool PdfEditSession::insertBlankPage(int at, double widthPt, double heightPt, QS
 
 bool PdfEditSession::insertPdf(int at, const QString &srcPath, const QString &srcPassword, const int *pages, int count, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 	if (at < 0 || at > m_pageCount) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("at 越界: %1（有效范围 0~%2）").arg(at).arg(m_pageCount), err);
 	if (srcPath.isEmpty()) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("srcPath 为空"), err);
 	if (count < 0) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("count 不能为负数"), err);
 	if (!pages && count > 0) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("pages 为空但 count > 0"), err);
+	if (!enterLongTask(err)) return false;
+	struct LongTaskRelease { PdfEditSession *s; ~LongTaskRelease() { s->leaveLongTask(); } } release{ this };
 
 	// 源文件走 Qt 读取（中文路径稳定）；fileData 活到 graft 结束（fz_open_memory 挂引用）
 	QFile f(srcPath);
@@ -315,6 +317,13 @@ bool PdfEditSession::insertPdf(int at, const QString &srcPath, const QString &sr
 		}
 	}
 
+	const int totalSteps = list.size() + 1;
+	if (progressCancelled(0, totalSteps, "insert-pdf")) {
+		fz_drop_document(c, reinterpret_cast<fz_document *>(srcDoc));
+		fz_drop_stream(c, srcStream);
+		return fail(PDF_EDIT_ERR_CANCELLED, QStringLiteral("插入PDF已取消"), err);
+	}
+	const QList<QByteArray> redoKeep = m_redo;
 	if (!snapshotBeforeMutation(err)) {
 		fz_drop_document(c, reinterpret_cast<fz_document *>(srcDoc));
 		fz_drop_stream(c, srcStream);
@@ -323,21 +332,43 @@ bool PdfEditSession::insertPdf(int at, const QString &srcPath, const QString &sr
 
 	pdf_graft_map *map = nullptr;
 	failed = 0;
+	bool cancelled = false;
 	QString mupMsg;
 	fz_var(map);
 	fz_try(c) {
 		map = pdf_new_graft_map(c, m_doc);
-		// 同一份 graft map：多页共享资源只拷贝一次；at + i 保持传入顺序
-		for (int i = 0; i < list.size(); ++i)    pdf_graft_mapped_page(c, map, at + i, srcDoc, list.at(i));
 	}
-	fz_always(c)    if (map) pdf_drop_graft_map(c, map);
 	fz_catch(c) {
 		failed = 1;
 		mupMsg = caughtMuPdfError(c, PdfErrorCode::Internal, "insert-pdf").message;
 	}
+	// 逐页 graft + 进度检查：progressCancelled 必须放在 fz_try 之外（Qt 分配不跨 setjmp）
+	for (int i = 0; !failed && map && i < list.size(); ++i) {
+		if (progressCancelled(i + 1, totalSteps, "insert-pdf")) {
+			cancelled = true;
+			break;
+		}
+		int oneFailed = 0;
+		fz_try(c) {
+			// 同一份 graft map：多页共享资源只拷贝一次；at + i 保持传入顺序
+			pdf_graft_mapped_page(c, map, at + i, srcDoc, list.at(i));
+		}
+		fz_catch(c) {
+			oneFailed = 1;
+			mupMsg = caughtMuPdfError(c, PdfErrorCode::Internal, "insert-pdf").message;
+		}
+		if (oneFailed) failed = 1;
+	}
+	if (map) pdf_drop_graft_map(c, map);
 
 	fz_drop_document(c, reinterpret_cast<fz_document *>(srcDoc));
 	fz_drop_stream(c, srcStream);
+
+	if (cancelled) {
+		rollbackFailedMutation();
+		m_redo = redoKeep;
+		return fail(PDF_EDIT_ERR_CANCELLED, QStringLiteral("插入PDF已取消（已回滚）"), err);
+	}
 
 	if (!failed && !refreshPageCount()) {
 		failed = 1;
@@ -354,7 +385,7 @@ bool PdfEditSession::insertPdf(int at, const QString &srcPath, const QString &sr
 
 bool PdfEditSession::extractPages(const int *pages, int count, const QString &outPath, const PdfEditSaveOptions &opt, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 	if (outPath.isEmpty()) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("outPath 为空"), err);
 
 	QList<int> list;
@@ -400,8 +431,8 @@ bool PdfEditSession::extractPages(const int *pages, int count, const QString &ou
 
 bool PdfEditSession::setCropBox(int page, const PdfEditRect *rect, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
-	if (page < 0 || page >= m_pageCount) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("page 越界: %1（有效范围 0~%2）").arg(page).arg(m_pageCount - 1), err);
+	if (!requireOpen(err)) return false;
+	if (!requirePage(page, err)) return false;
 	if (rect && (!geom::rectValid(*rect) || !(rect->w > 0.0) || !(rect->h > 0.0) ||
 				 !std::isfinite(rect->x + rect->w) || !std::isfinite(rect->y + rect->h))) {
 		return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("CropBox 坐标非法（含 NaN/Inf）或宽高必须大于 0"), err);

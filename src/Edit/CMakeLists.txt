@@ -22,6 +22,9 @@ target_sources(scpdf_core PRIVATE
   PdfEditOverlaySession.cpp # M5：会话层封装（校验/QFile 读图/快照回滚/ResolveTextFont）
   PdfEditOverlayBridge.cpp  # M6：overlay 手势 → PdfEditSession 后端桥接（Qt 控件层依赖）
   PdfEditOverlayBridge.h    # M6 overlay 桥接头
+  PdfEditRedactOps.cpp      # M7：脱敏/改字/Optimize 内核（applyRedactMark/redactDocumentPages/replaceTextInPage/optimizeDocument）
+  PdfEditRedactOps.h        # M7 脱敏/改字内核头
+  PdfEditRedactSession.cpp  # M7：会话层封装（RedactRects/RedactQuads/RedactSearchText/ReplaceText/Optimize）
 )
 
 # 桥接层 src/api/PdfModuleEditApi.cpp 通过该 include 找到 Session 头

@@ -433,6 +433,69 @@ async function main() {
   check(m5DocHits.length >= 1, `@document 复用字体文本框保存后可搜索（${m5DocHits.length} 处）`);
   m5v.close();
 
+  // ---------- M7：脱敏 / 改字 / 优化 / 密码 ----------
+  const m7 = await pdfcore.openEdit(pdfPath, '');
+  check(await m7.pageCount() === 3, 'M7 openEdit pageCount=3');
+  const m7Hits = await m7.findText('Hello', 0, false);
+  check(m7Hits.length >= 1 && m7Hits[0].quads.length > 0,
+    `M7 findText('Hello') 命中 ${m7Hits.length} 处`);
+  await m7.redactQuads(0, m7Hits[0].quads);
+  check((await m7.findText('Hello', 0, false)).length === 0, 'redactQuads 删除第 0 页 Hello');
+  check((await m7.findText('Hello', 1, false)).length >= 1, 'redactQuads 保留第 1 页 Hello');
+  await m7.undo();
+  check((await m7.findText('Hello', 0, false)).length >= 1, 'undo 恢复 redactQuads 前文本');
+
+  await m7.redactRects(0, [{ x: 20, y: 15, w: 280, h: 60 }], { fillRgb: 0xff0000, fill: true });
+  check((await m7.findText('Hello', 0, false)).length === 0, 'redactRects 删除第 0 页 Hello');
+  await m7.undo();
+  check((await m7.findText('Hello', 0, false)).length >= 1, 'undo 恢复 redactRects 前文本');
+
+  await m7.redactSearchText('scPdf', -1, null);
+  check((await m7.findText('scPdf', -1, false)).length === 0, 'redactSearchText 全页删除 scPdf');
+  await m7.undo();
+  check((await m7.findText('scPdf', -1, false)).length >= 1, 'undo 恢复 redactSearchText 前文本');
+
+  await m7.replaceText(0, 'Hello', 'World', null);
+  check((await m7.findText('Hello', 0, false)).length === 0 &&
+    (await m7.findText('World', 0, false)).length === 1,
+    'replaceText Hello -> World（旧词 0 命中、新词 1 命中）');
+  await m7.undo();
+  check((await m7.findText('Hello', 0, false)).length >= 1, 'undo 恢复 replaceText 前文本');
+  await m7.replaceText(0, 'Hello', 'World', { fontSizePt: 14, color: { r: 0, g: 0, b: 0 } });
+  check((await m7.findText('World', 0, false)).length === 1, 'replaceText 带 style 生效');
+  await m7.undo();
+
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m7.replaceText(9, 'Hello', 'X', null),
+    'M7 replaceText 越界页 -> INVALID_ARG');
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m7.redactRects(0, [], null),
+    'M7 redactRects 空数组 -> INVALID_ARG');
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m7.redactSearchText('Hello', 9, null),
+    'M7 redactSearchText 越界页 -> INVALID_ARG');
+
+  await m7.optimize({ maxImageDpi: 150, jpegQuality: 80, removeMetadata: true });
+  check(await m7.pageCount() === 3 && (await m7.findText('Hello', -1, false)).length >= 3,
+    'optimize 后页数/文本不变');
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m7.optimize({ maxImageDpi: -1 }),
+    'M7 optimize maxImageDpi=-1 -> INVALID_ARG');
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m7.optimize({ jpegQuality: 101 }),
+    'M7 optimize jpegQuality=101 -> INVALID_ARG');
+  await m7.undo();
+
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m7.setPasswords('u', '', 3900),
+    'M7 setPasswords owner 空 -> INVALID_ARG');
+  await m7.setPasswords('userpw', 'ownerpw', 3900);
+  const m7Out = path.join(tmpDir, '测试-m7-out.pdf');
+  await m7.save(m7Out, { makeBackup: false });
+  check(fs.existsSync(m7Out), 'M7 save（KEEP 沿用 SetPasswords）生成输出文件');
+  m7.close();
+  await expectError(pdfcore.CODE.PASSWORD, () => pdfcore.openEdit(m7Out, ''),
+    'M7 加密产物无密码打开 -> PASSWORD');
+  await expectError(pdfcore.CODE.BAD_PASSWORD, () => pdfcore.openEdit(m7Out, 'wrongpw'),
+    'M7 加密产物错密码打开 -> BAD_PASSWORD');
+  const m7Open = await pdfcore.openEdit(m7Out, 'userpw');
+  check(await m7Open.pageCount() === 3, 'M7 加密产物用 userpw 可打开且页数=3');
+  m7Open.close();
+
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
 
   console.log(`\n${passed} passed, ${failed} failed`);

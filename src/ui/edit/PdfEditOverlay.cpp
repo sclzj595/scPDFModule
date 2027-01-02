@@ -2,7 +2,9 @@
 
 #include "PdfPreviewWidget.h"
 
+#include <QAbstractTextDocumentLayout>
 #include <QColor>
+#include <QDateTime>
 #include <QEvent>
 #include <QFileDialog>
 #include <QFocusEvent>
@@ -15,7 +17,10 @@
 #include <QPainterPath>
 #include <QPen>
 #include <QPolygonF>
+#include <QPointF>
+#include <QPointer>
 #include <QStringList>
+#include <QTextDocument>
 #include <QTextEdit>
 #include <QtMath>
 
@@ -42,6 +47,7 @@ bool isRectTool(int tool)
 	switch (tool) {
 		case 1: case 2: case 3: case 4: case 5:
 		case 7: case 9: case 10: case 11: case 12:
+		case 15: case 16: case 17: case 18:   // 波浪线 / 箭头 / 原位改写 / 自由文本
 			return true;
 		default:
 			return false;
@@ -87,7 +93,10 @@ void PdfEditOverlay::setTool(int tool, const PdfEditAnnotStyle &style)
 	m_redactPage = -1;
 	m_redactRect = QRectF();
 	setAttribute(Qt::WA_TransparentForMouseEvents, m_tool == 0);
-	setCursor(m_tool == 0 ? Qt::ArrowCursor : Qt::CrossCursor);
+	if (m_tool == 14)
+		setCursor(Qt::IBeamCursor);
+	else
+		setCursor(m_tool == 0 ? Qt::ArrowCursor : Qt::CrossCursor);
 	update();
 }
 
@@ -309,6 +318,12 @@ void PdfEditOverlay::mousePressEvent(QMouseEvent *event)
 		m_active = PageHit();
 		return;
 	}
+	if (m_tool == 14) {
+		// INLINE_TEXT：单击文字行即就地进入编辑态（WPS 式双击/单击一致）
+		beginInlineEdit(hit);
+		m_active = PageHit();
+		return;
+	}
 
 	m_pressed = true;
 	if (m_tool == 8) {
@@ -382,6 +397,13 @@ void PdfEditOverlay::mouseReleaseEvent(QMouseEvent *event)
 	}
 
 	if (tooSmall) {
+		// 脱敏工具下"单击"= 按关键词脱敏入口（与 Electron 壳同交互）：发出空 rect 交给宿主
+		if (m_tool == 5) {
+			m_hasRedact = false;
+			m_redactPage = -1;
+			m_redactRect = QRectF();
+			emit redactionReady(m_active.page, QRectF());
+		}
 		m_active = PageHit();
 		update();
 		return;
@@ -400,8 +422,9 @@ void PdfEditOverlay::mouseReleaseEvent(QMouseEvent *event)
 			m_backend->notifySelectionChanged();
 			update();
 		}
-	} else if (m_tool == 2 || m_tool == 3 || m_tool == 4) {
-		const int kind = (m_tool == 2) ? 0 : (m_tool == 3 ? 1 : 2);
+	} else if (m_tool == 2 || m_tool == 3 || m_tool == 4 || m_tool == 15) {
+		// 15 = 波浪线（markup kind 3）；2/3/4 = 高亮/下划线/删除线
+		const int kind = (m_tool == 2) ? 0 : (m_tool == 3 ? 1 : (m_tool == 4 ? 2 : 3));
 		const QVector<PdfEditQuad> quads = m_backend->textQuadsInRect(m_active.page, pageRect);
 		if (quads.isEmpty()) {
 			reportError(QStringLiteral("选区内没有可标记的文字"));
@@ -414,15 +437,29 @@ void PdfEditOverlay::mouseReleaseEvent(QMouseEvent *event)
 		m_redactPage = m_active.page;
 		m_redactRect = pageRect;
 		emit redactionReady(m_active.page, pageRect);
-	} else if (m_tool == 9 || m_tool == 10 || m_tool == 11) {
-		const int shape = (m_tool == 9) ? 0 : (m_tool == 10 ? 2 : 3);
+	} else if (m_tool == 9 || m_tool == 10 || m_tool == 11 || m_tool == 16) {
+		// 16 = 箭头（shape 1）；9/10/11 = 直线/矩形/椭圆
+		const int shape = (m_tool == 9) ? 0 : (m_tool == 16 ? 1 : (m_tool == 10 ? 2 : 3));
 		QRectF box = pageRect;
-		if (shape == 0) {
+		if (shape == 0 || shape == 1) {
 			if (box.width() < 1.0) box.setWidth(1.0);
 			if (box.height() < 1.0) box.setHeight(1.0);
 		}
 		if (!m_backend->addShape(m_active.page, shape, box, m_style, err)) {
 			reportError(err.isEmpty() ? QStringLiteral("添加形状失败") : err);
+		}
+	} else if (m_tool == 17) {
+		// REWRITE：框选要改写的文字区域，由宿主弹框输入新内容后执行「删除原文 + 原位叠加」
+		emit rewriteReady(m_active.page, pageRect);
+	} else if (m_tool == 18) {
+		// FREE_TEXT：框选区域后弹出多行输入，直接写成 FreeText 注解（手工外观流，字体自包含）
+		bool ok = false;
+		const QString text = QInputDialog::getMultiLineText(this, QStringLiteral("添加自由文本"),
+															QStringLiteral("文本内容:"), QString(), &ok);
+		if (ok && !text.trimmed().isEmpty()) {
+			if (!m_backend->addFreeText(m_active.page, pageRect, text.trimmed(), m_style, err)) {
+				reportError(err.isEmpty() ? QStringLiteral("添加自由文本失败") : err);
+			}
 		}
 	} else if (m_tool == 12) {
 		const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("选择图片"), QString(),
@@ -449,15 +486,31 @@ void PdfEditOverlay::keyPressEvent(QKeyEvent *event)
 
 bool PdfEditOverlay::eventFilter(QObject *watched, QEvent *event)
 {
-	if (watched == m_textEditor && m_textEditor) {
+	// QTextEdit 是 QAbstractScrollArea：鼠标事件发给 viewport 子控件，两个都要拦
+	const bool onEditor = m_textEditor
+						  && (watched == m_textEditor || watched == m_textEditor->viewport());
+	if (onEditor) {
+		// 双击打开就地编辑时，第二下会落在刚创建的输入框上（QTextEdit 双击 = 选中一个词），
+		// 会把预选整行塌缩成一个词：开场 300ms 内吞掉鼠标事件并保持全选。
+		if (m_inlineMode && m_inlineGuardUntilMs > 0
+			&& QDateTime::currentMSecsSinceEpoch() < m_inlineGuardUntilMs
+			&& (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonRelease
+				|| event->type() == QEvent::MouseButtonDblClick)) {
+			if (event->type() != QEvent::MouseButtonPress) m_textEditor->selectAll();
+			return true;
+		}
 		if (event->type() == QEvent::KeyPress) {
 			QKeyEvent *ke = static_cast<QKeyEvent *>(event);
 			if (ke->key() == Qt::Key_Escape) {
 				finishTextEditor(false);
 				return true;
 			}
-			if ((ke->key() == Qt::Key_Return || ke->key() == Qt::Key_Enter) &&
-				(ke->modifiers() & Qt::ControlModifier)) {
+			// INLINE_TEXT：回车即提交（与 WPS 就地改字一致）；TEXTBOX 仍用 Ctrl+回车
+			const bool submit =
+				(m_inlineMode && (ke->key() == Qt::Key_Return || ke->key() == Qt::Key_Enter))
+				|| ((ke->key() == Qt::Key_Return || ke->key() == Qt::Key_Enter)
+					&& (ke->modifiers() & Qt::ControlModifier));
+			if (submit) {
 				finishTextEditor(true);
 				return true;
 			}
@@ -467,6 +520,66 @@ bool PdfEditOverlay::eventFilter(QObject *watched, QEvent *event)
 		}
 	}
 	return QWidget::eventFilter(watched, event);
+}
+
+void PdfEditOverlay::beginInlineEdit(const PageHit &hit)
+{
+	if (!m_preview || !m_backend) return;
+	QRectF lineRect;
+	QString original;
+	double fontPt = 0.0;
+	const bool ok = m_backend->lineTextAt(hit.page, hit.pt, lineRect, original, fontPt);
+	if (!ok) {
+		reportError(QStringLiteral("这里没有可编辑的文字（要新增文字请用文本框工具）"));
+		return;
+	}
+	const QRectF pr = m_preview->pageRectInCanvas(hit.page);
+	const double s = m_preview->viewScale();
+	if (pr.isEmpty() || s <= 0.0) return;
+	finishTextEditor(false);
+
+	m_textPage = hit.page;
+	m_textRect = lineRect;
+	m_inlineMode = true;
+	m_inlineFontPt = fontPt;
+
+	QRectF cr(pr.left() + lineRect.x() * s, pr.top() + lineRect.y() * s,
+			  qMax(lineRect.width() * s, 40.0),
+			  qMax(lineRect.height() * s, fontPt > 0.0 ? fontPt * s * 1.6 : 22.0));
+	m_textEditor = new QTextEdit(this);
+	m_textEditor->setGeometry(cr.toAlignedRect());
+	m_textEditor->setStyleSheet(QStringLiteral(
+		"QTextEdit { background: #FFFFFF; color: #111827; border: 2px solid #4F46E5;"
+		" border-radius: 3px; padding: 0px 2px; }"));
+	// 与原行同宽：超出即换行（所见即所得，不再横向溢出页面），高度随行数自动增高
+	m_textEditor->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+	m_textEditor->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	m_textEditor->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	QFont f = m_textEditor->font();
+	if (fontPt > 0.0) {
+		// 页面 1pt 在预览里 = s 个设备像素；QFont 的 pointSize 会再乘 96/72，必须用像素字号才对得上
+		f.setPixelSize(qBound(6, qRound(fontPt * s), 400));
+	}
+	m_textEditor->setFont(f);
+	m_textEditor->setPlainText(original);      // 预填原文：Del 清空即删除
+	m_textEditor->selectAll();
+	m_textEditor->installEventFilter(this);
+	m_textEditor->viewport()->installEventFilter(this);
+	m_textEditor->show();
+	m_textEditor->setFocus(Qt::OtherFocusReason);
+	m_inlineGuardUntilMs = QDateTime::currentMSecsSinceEpoch() + 300;
+	// 输入增删时按排版后的文档高度增高/回落（宽度固定为原行宽度）
+	const QPointer<QTextEdit> guard(m_textEditor);
+	const int minH = cr.height();
+	connect(m_textEditor->document()->documentLayout(), &QAbstractTextDocumentLayout::documentSizeChanged,
+			this, [this, guard, minH](const QSizeF &size) {
+				QTextEdit *ed = guard.data();
+				if (!ed || ed != m_textEditor) return;
+				const int need = qCeil(size.height()) + 2 * ed->frameWidth() + 4;
+				QRect g = ed->geometry();
+				const int h = qMax(minH, need);
+				if (h != g.height()) ed->setGeometry(g.x(), g.y(), g.width(), h);
+			});
 }
 
 void PdfEditOverlay::beginTextBox(const PageHit &hit, const QRectF &pageRect)
@@ -497,16 +610,31 @@ void PdfEditOverlay::finishTextEditor(bool commit)
 	QTextEdit *editor = m_textEditor;
 	m_textEditor = nullptr;
 	editor->removeEventFilter(this);
-	const QString text = editor->toPlainText().trimmed();
+	QString text = editor->toPlainText();
+	if (m_inlineMode)
+		text = text.replace(QLatin1Char('\n'), QLatin1Char(' ')).trimmed();
+	else
+		text = text.trimmed();
 	const int page = m_textPage;
 	const QRectF rect = m_textRect;
+	const bool inlineMode = m_inlineMode;
+	const double fontPt = m_inlineFontPt;
+	m_inlineMode = false;
+	m_inlineFontPt = 0.0;
 	editor->hide();
 	editor->deleteLater();
 
-	if (commit && !text.isEmpty() && m_backend && page >= 0) {
+	if (commit && m_backend && page >= 0) {
 		QString err;
-		if (!m_backend->addTextBox(page, rect, text, m_style, err)) {
-			reportError(err.isEmpty() ? QStringLiteral("添加文本框失败") : err);
+		if (inlineMode) {
+			// 空文本 = 只删除原行内容；非空 = 透明删除 + 原位覆盖（1 步撤销）
+			if (!m_backend->commitInlineText(page, rect, text, fontPt, err)) {
+				reportError(err.isEmpty() ? QStringLiteral("就地编辑失败") : err);
+			}
+		} else if (!text.isEmpty()) {
+			if (!m_backend->addTextBox(page, rect, text, m_style, err)) {
+				reportError(err.isEmpty() ? QStringLiteral("添加文本框失败") : err);
+			}
 		}
 	}
 	update();

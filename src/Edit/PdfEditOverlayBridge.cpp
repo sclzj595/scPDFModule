@@ -123,6 +123,16 @@ bool PdfEditSessionOverlayBackend::addTextBox(int page, const QRectF &rect, cons
 	return m_session->addTextBox(page, toEditRect(rect), text, &ts, err);
 }
 
+bool PdfEditSessionOverlayBackend::addFreeText(int page, const QRectF &rect, const QString &text,
+											   const PdfEditAnnotStyle &style, QString &err)
+{
+	if (!m_session || !m_session->valid()) {
+		err = QStringLiteral("会话未打开");
+		return false;
+	}
+	return m_session->addFreeText(page, toEditRect(rect), text, &style, err);
+}
+
 bool PdfEditSessionOverlayBackend::addImage(int page, const QRectF &rect, const QString &filePath,
 											double opacity, int keepAspect, QString &err)
 {
@@ -187,6 +197,63 @@ bool PdfEditSessionOverlayBackend::setFormFieldValue(const QString &name, const 
 		return false;
 	}
 	return m_session->setFormFieldValue(name, value, err);
+}
+
+bool PdfEditSessionOverlayBackend::commitInlineText(int page, const QRectF &rect,
+												   const QString &text, double fontSizePt, QString &err)
+{
+	(void)fontSizePt;   // 字号/字色/换行已下沉到内核 PdfEditSession::commitInlineText，两壳同源
+	if (!m_session || !m_session->valid()) {
+		err = QStringLiteral("会话未打开");
+		return false;
+	}
+	return m_session->commitInlineText(page, toEditRect(rect), text, err);
+}
+
+bool PdfEditSessionOverlayBackend::lineTextAt(int page, const QPointF &pt, QRectF &lineRect,
+											  QString &text, double &fontSizePt)
+{
+	lineRect = QRectF();
+	text.clear();
+	fontSizePt = 0.0;
+	if (!m_session || !m_session->valid()) return false;
+
+	QVector<PdfEditQuad> quads;
+	QString e;
+	if (!m_session->textQuadsInRects(page, nullptr, 0, quads, e)) return false;
+
+	bool found = false;
+	double bestArea = 0.0;
+	QRectF best;
+	const double tol = 2.0;   // pt：允许点在字形框边缘外一点点
+	for (const PdfEditQuad &q : quads) {
+		const double x0 = qMin(qMin(q.ul.x, q.ur.x), qMin(q.ll.x, q.lr.x));
+		const double x1 = qMax(qMax(q.ul.x, q.ur.x), qMax(q.ll.x, q.lr.x));
+		const double y0 = qMin(qMin(q.ul.y, q.ur.y), qMin(q.ll.y, q.lr.y));
+		const double y1 = qMax(qMax(q.ul.y, q.ur.y), qMax(q.ll.y, q.lr.y));
+		if (pt.x() < x0 - tol || pt.x() > x1 + tol || pt.y() < y0 - tol || pt.y() > y1 + tol)
+			continue;
+		const double area = (x1 - x0) * (y1 - y0);
+		if (!found || area < bestArea) {
+			found = true;
+			bestArea = area;
+			best = QRectF(x0, y0, x1 - x0, y1 - y0);
+		}
+	}
+	if (!found) return false;
+
+	const PdfEditRect r = toEditRect(best);
+	QString te;
+	if (!m_session->textInRect(page, &r, text, te) || text.isEmpty()) return false;
+	lineRect = best;
+	// 输入框字号跟随原文真实字号（估算值只作兜底）
+	PdfEditSession::TextMetrics metrics;
+	QString me;
+	if (m_session->textMetricsInRect(page, &r, metrics, me) && metrics.fontSizePt > 0.0)
+		fontSizePt = qBound(4.0, metrics.fontSizePt, 300.0);
+	else
+		fontSizePt = qBound(4.0, best.height() * 0.8, 300.0);
+	return true;
 }
 
 } // namespace scpdf

@@ -41,6 +41,8 @@ struct OverlayTextStyle {
 	double lineHeight = 1.2;
 	double opacity = 1.0;
 	int autoWrap = 1;
+	int fitMode = 0;              // 0 固定字号；1 超宽按比例缩字号（按最宽行整体缩）；
+	double fitMinScale = 0.5;     // fitMode=1 的最小缩放比例（相对 fontSizePt，取值 (0,1]）；缩到下限仍超宽由文本框裁剪兜底
 	int backgroundRgb = -1;       // -1 无背景；否则 0xRRGGBB
 	bool hasColor = false;        // color.a==0 时沿用默认黑色
 	unsigned char colorR = 0;
@@ -80,6 +82,14 @@ struct OverlayFreeTextStyle {
 	double opacity = 1.0;
 	int rotateDeg = 0;
 };
+
+// 纯色填充 多边形 xy = 顶点对 自动闭合填充
+struct OverlayPolygon {
+	std::vector<double> xy;
+};
+
+// 页面内容 顶部叠加纯色多边形 0xRRGGBB
+bool overlayFillPolygons(fz_context *ctx, pdf_document *doc, int page, const std::vector<OverlayPolygon> &polys, unsigned int rgb, std::string &err);
 
 // 文本框：rect 为页面显示坐标；text 为 UTF-8。
 // 字体先按 style.fontRequest 走 PdfEditFontProvider 解析；若解析到复用嵌入字体，

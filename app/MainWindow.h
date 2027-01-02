@@ -11,6 +11,7 @@ class QLabel;
 class QLineEdit;
 class QShowEvent;
 class QTemporaryFile;
+class QRectF;
 
 class MainWindow : public QMainWindow
 {
@@ -68,6 +69,9 @@ private slots:
 	void editFlattenForm();
 	void editSetTool(int tool);
 
+	// v3 M7：框选脱敏确认（overlay 发出 redactionReady 后执行真实脱敏，1 步 Undo）
+	void onEditRedactionReady(int page, const QRectF &rectPage);
+
 private:
 	static void onEditChanged(PdfEditHandle hEdit, int reason, void *userData);
 	static int onEditProgress(int done, int total, const char *stage, void *userData);
@@ -79,6 +83,9 @@ private:
 	bool ensureEditSession();
 	bool refreshPreviewFromEdit();
 	bool checkEditResult(const QString &what, int rc, const char *err = nullptr);
+	// M7：绑定预览后把内部 overlay 的 redactionReady 接到本窗口（viewer 仅依赖 C API，
+	// 因此走对象树查找 + 字符串信号签名，不引入 DLL 内部头）
+	void hookOverlayRedactionReady();
 
 	PdfHandle m_handle = nullptr;
 	QWidget *m_host = nullptr;

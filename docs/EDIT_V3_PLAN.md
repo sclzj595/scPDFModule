@@ -30,7 +30,7 @@
 | 项 | 约定 |
 |---|---|
 | v2 基线 | `include/scChatPdfApi.h` **不再做任何改动**（字节级冻结），v2 导出符号与行为保持不变；已 tag `v1.0.0` |
-| v3 新增 | 新增 `include/scChatPdfEditApi.h`，API 版本 `3.0`；DLL 工程版本 M3 基线为 `1.1.0`、M0~M6 收口冻结为 `1.2.0`，产物名/导出名不变（`scChatPdf_qt65.dll` / `scChatPdf_qt515.dll`） |
+| v3 新增 | 新增 `include/scChatPdfEditApi.h`，API 版本 `3.0`；DLL 工程版本 M3 基线为 `1.1.0`、M0~M6 收口冻结为 `1.2.0`、M7 收口为 `1.3.0`（tag `v3.0`），产物名/导出名不变（`scChatPdf_qt65.dll` / `scChatPdf_qt515.dll`） |
 | ABI 规则 | 纯 C ABI，仅新增导出符号；不删改已有函数；新结构体首部固定 `{ int structSize; int version; }`，后续只允许追加字段；DLL 分配的内存必须由 DLL 释放（`PdfEdit_FreeBuffer` 等） |
 | 兼容性 | 同工具链的旧宿主（如 scChat）直接替换 DLL 即可，无需重编；新项目通过头文件 + 导入库 link DLL |
 | 引擎 | 编辑只走 MuPDF（`libmupdf.dll 1.28.2`，编辑 API 已确认齐全）；**Auto 默认引擎已切换为 MuPDF 优先**（失败回退 Poppler），保证预览/编辑引擎一致；Poppler 保持只读回退。未编入 MuPDF（`SCPDF_HAS_MUPDF=0`）时编辑接口全部编为桩，返回 `PDF_EDIT_ERR_UNSUPPORTED` |
@@ -572,7 +572,7 @@ PdfEdit_Close(edit);
 | `SC_PDF_BUILD_ELECTRON_ADDON` | `OFF` | 构建 N-API 插件并打包 Electron SDK（MSVC + Qt6 + Node 头/库） |
 | `SC_PDF_ELECTRON_SDK_DIR` | `${PROJECT_SOURCE_DIR}/dist/scpdf-sdk-electron-win-x64` | Electron SDK 输出目录 |
 | `SC_PDF_EDIT_FONT_FILE` | `resources/fonts/...` | 内置字体路径（可覆盖） |
-| 工程版本 | `1.2.0` | v3 加入后递增（M3 基线 `1.1.0` → M0~M6 冻结 `1.2.0`），产物名不变 |
+| 工程版本 | `1.3.0` | v3 加入后递增（M3 基线 `1.1.0` → M0~M6 冻结 `1.2.0` → M7 收口 `1.3.0`），产物名不变 |
 
 ### 5.2 SDK 目录布局
 

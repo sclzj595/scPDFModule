@@ -121,11 +121,8 @@ bool normalizePageList(const int *pages, int pageCount, int totalPages,
 bool PdfEditSession::addTextBox(int page, PdfEditRect rect, const QString &text,
 								const PdfEditTextStyle *style, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
-	if (page < 0 || page >= m_pageCount) {
-		return fail(PDF_EDIT_ERR_INVALID_ARG,
-					QStringLiteral("page 越界: %1（有效范围 0~%2）").arg(page).arg(m_pageCount - 1), err);
-	}
+	if (!requireOpen(err)) return false;
+	if (!requirePage(page, err)) return false;
 	if (!geom::rectValid(rect) || rect.w <= 0.0 || rect.h <= 0.0) {
 		return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("文本框 rect 非法（宽高必须 > 0）"), err);
 	}
@@ -157,18 +154,11 @@ bool PdfEditSession::addTextBox(int page, PdfEditRect rect, const QString &text,
 
 	if (!snapshotBeforeMutation(err)) return false;
 
-	fz_context *c = m_ctx.get();
 	const std::string utf8 = toUtf8Std(text);
 	std::string opErr;
-	bool ok = false;
-	fz_var(ok);
-	fz_try(c) {
-		ok = overlayAddTextBox(c, m_doc, page, toOverlayRect(rect), utf8, st, m_fonts, opErr);
-	}
-	fz_catch(c) {
-		opErr = fz_caught_message(c);
-		ok = false;
-	}
+	const bool ok = runMuOp([&](std::string &e) {
+		return overlayAddTextBox(m_ctx.get(), m_doc, page, toOverlayRect(rect), utf8, st, m_fonts, e);
+	}, opErr);
 	if (!ok) {
 		rollbackFailedMutation();
 		const int code = isFontRequestArgError(opErr) ? PDF_EDIT_ERR_INVALID_ARG : PDF_EDIT_ERR_INTERNAL;
@@ -178,20 +168,14 @@ bool PdfEditSession::addTextBox(int page, PdfEditRect rect, const QString &text,
 					err);
 	}
 	markModifiedPage(page);
-	m_lastCode = PDF_EDIT_OK;
-	m_lastMsg.clear();
-	err.clear();
-	return true;
+	return doneOk(err);
 }
 
 bool PdfEditSession::addImage(int page, PdfEditRect rect, const QString &imgPath,
 							  double opacity, int keepAspect, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
-	if (page < 0 || page >= m_pageCount) {
-		return fail(PDF_EDIT_ERR_INVALID_ARG,
-					QStringLiteral("page 越界: %1（有效范围 0~%2）").arg(page).arg(m_pageCount - 1), err);
-	}
+	if (!requireOpen(err)) return false;
+	if (!requirePage(page, err)) return false;
 	if (!geom::rectValid(rect) || rect.w <= 0.0 || rect.h <= 0.0) {
 		return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("图片 rect 非法（宽高必须 > 0）"), err);
 	}
@@ -203,17 +187,10 @@ bool PdfEditSession::addImage(int page, PdfEditRect rect, const QString &imgPath
 
 	if (!snapshotBeforeMutation(err)) return false;
 
-	fz_context *c = m_ctx.get();
 	std::string opErr;
-	bool ok = false;
-	fz_var(ok);
-	fz_try(c) {
-		ok = overlayAddImage(c, m_doc, page, toOverlayRect(rect), imgBytes, opacity, keepAspect, opErr);
-	}
-	fz_catch(c) {
-		opErr = fz_caught_message(c);
-		ok = false;
-	}
+	const bool ok = runMuOp([&](std::string &e) {
+		return overlayAddImage(m_ctx.get(), m_doc, page, toOverlayRect(rect), imgBytes, opacity, keepAspect, e);
+	}, opErr);
 	if (!ok) {
 		rollbackFailedMutation();
 		return fail(PDF_EDIT_ERR_INTERNAL,
@@ -222,16 +199,13 @@ bool PdfEditSession::addImage(int page, PdfEditRect rect, const QString &imgPath
 					err);
 	}
 	markModifiedPage(page);
-	m_lastCode = PDF_EDIT_OK;
-	m_lastMsg.clear();
-	err.clear();
-	return true;
+	return doneOk(err);
 }
 
 bool PdfEditSession::addWatermark(const PdfEditWatermarkStyle *style, const int *pages,
 								  int pageCount, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 	if (!style) return fail(PDF_EDIT_ERR_INVALID_ARG, QStringLiteral("style 不能为空"), err);
 
 	const QString text = style->text ? QString::fromUtf8(style->text) : QString();
@@ -274,17 +248,10 @@ bool PdfEditSession::addWatermark(const PdfEditWatermarkStyle *style, const int 
 
 	if (!snapshotBeforeMutation(err)) return false;
 
-	fz_context *c = m_ctx.get();
 	std::string opErr;
-	bool ok = false;
-	fz_var(ok);
-	fz_try(c) {
-		ok = overlayAddWatermark(c, m_doc, ws, pageList, imgBytes, m_fonts, opErr);
-	}
-	fz_catch(c) {
-		opErr = fz_caught_message(c);
-		ok = false;
-	}
+	const bool ok = runMuOp([&](std::string &e) {
+		return overlayAddWatermark(m_ctx.get(), m_doc, ws, pageList, imgBytes, m_fonts, e);
+	}, opErr);
 	if (!ok) {
 		rollbackFailedMutation();
 		return fail(PDF_EDIT_ERR_INTERNAL,
@@ -293,15 +260,12 @@ bool PdfEditSession::addWatermark(const PdfEditWatermarkStyle *style, const int 
 					err);
 	}
 	markModified();
-	m_lastCode = PDF_EDIT_OK;
-	m_lastMsg.clear();
-	err.clear();
-	return true;
+	return doneOk(err);
 }
 
 bool PdfEditSession::flattenAnnotations(const int *pages, int pageCount, int flags, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
+	if (!requireOpen(err)) return false;
 
 	std::vector<int> pageList;
 	QString pageErr;
@@ -348,15 +312,9 @@ bool PdfEditSession::flattenAnnotations(const int *pages, int pageCount, int fla
 	if (!snapshotBeforeMutation(err)) return false;
 
 	std::string opErr;
-	bool ok = false;
-	fz_var(ok);
-	fz_try(c) {
-		ok = overlayFlattenAnnotations(c, m_doc, pageList, flags, opErr);
-	}
-	fz_catch(c) {
-		opErr = fz_caught_message(c);
-		ok = false;
-	}
+	const bool ok = runMuOp([&](std::string &e) {
+		return overlayFlattenAnnotations(c, m_doc, pageList, flags, e);
+	}, opErr);
 	if (!ok) {
 		rollbackFailedMutation();
 		return fail(PDF_EDIT_ERR_INTERNAL,
@@ -365,20 +323,14 @@ bool PdfEditSession::flattenAnnotations(const int *pages, int pageCount, int fla
 					err);
 	}
 	markModified();
-	m_lastCode = PDF_EDIT_OK;
-	m_lastMsg.clear();
-	err.clear();
-	return true;
+	return doneOk(err);
 }
 
 bool PdfEditSession::resolveTextFont(int page, const PdfEditRect *rect, const char *fontRequest,
 									 const QString &text, PdfEditFontMatchInfo &out, QString &err)
 {
-	if (!valid()) return fail(PDF_EDIT_ERR_NOT_OPEN, QStringLiteral("会话未打开"), err);
-	if (page < 0 || page >= m_pageCount) {
-		return fail(PDF_EDIT_ERR_INVALID_ARG,
-					QStringLiteral("page 越界: %1（有效范围 0~%2）").arg(page).arg(m_pageCount - 1), err);
-	}
+	if (!requireOpen(err)) return false;
+	if (!requirePage(page, err)) return false;
 	double area[4] = {0.0, 0.0, 0.0, 0.0};
 	const double *areaPtr = nullptr;
 	if (rect) {
@@ -396,16 +348,9 @@ bool PdfEditSession::resolveTextFont(int page, const PdfEditRect *rect, const ch
 	const std::string utf8Text = toUtf8Std(text);
 	PdfEditFontMatch match;
 	std::string opErr;
-	bool ok = false;
-	fz_var(ok);
-	fz_context *c = m_ctx.get();
-	fz_try(c) {
-		ok = m_fonts.resolve(c, m_doc, page, areaPtr, request.c_str(), utf8Text, match, opErr);
-	}
-	fz_catch(c) {
-		opErr = fz_caught_message(c);
-		ok = false;
-	}
+	const bool ok = runMuOp([&](std::string &e) {
+		return m_fonts.resolve(m_ctx.get(), m_doc, page, areaPtr, request.c_str(), utf8Text, match, e);
+	}, opErr);
 	if (!ok) {
 		// 请求标记/字体名/令牌/路径类错误属于调用方参数问题，统一映射 INVALID_ARG；其余为运行期失败
 		int code = PDF_EDIT_ERR_INTERNAL;
@@ -427,10 +372,7 @@ bool PdfEditSession::resolveTextFont(int page, const PdfEditRect *rect, const ch
 	copyUtf8(out.fontName, match.fontName);
 	copyUtf8(out.token, match.token);
 	copyUtf8(out.message, match.message);
-	m_lastCode = PDF_EDIT_OK;
-	m_lastMsg.clear();
-	err.clear();
-	return true;
+	return doneOk(err);
 }
 
 } // namespace scpdf

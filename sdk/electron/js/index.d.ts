@@ -212,6 +212,24 @@ export interface SaveOptions {
   linearize?: boolean | 0 | 1;
 }
 
+/** 脱敏选项（M7）：真实移除内容 */
+export interface RedactOptions {
+  /** 0xRRGGBB，默认 0x000000 */
+  fillRgb?: number;
+  removeMetadata?: boolean;
+  /** true 填色块（默认），false 透明删除 */
+  fill?: boolean;
+}
+
+/** 优化选项（M7） */
+export interface OptimizeOptions {
+  /** 0 = 不降采样；超过阈值的图按有效 DPI 缩到该值 */
+  maxImageDpi?: number;
+  /** 0 = 不重编码；1~100 只重编原本有损的彩色/灰度图为 JPEG */
+  jpegQuality?: number;
+  removeMetadata?: boolean;
+}
+
 export class PdfView {
   pageCount(): Promise<number>;
   pageInfo(page: number): Promise<PageInfo>;
@@ -259,6 +277,19 @@ export class PdfEdit {
   findText(query: string, page?: number, caseSensitive?: boolean): Promise<TextHit[]>;
   /** 页面文本行 quads：rects 省略/null = 整页 */
   getTextQuadsInRects(page: number, rects?: Rect[] | null): Promise<Quad[]>;
+  /** 页面指定矩形内的原文（多行以 \n 连接）：rect 省略/null = 整页 */
+  getTextInRect(page: number, rect?: Rect | null): Promise<string>;
+  /** 页面指定矩形内的文本度量：fontSizePt 为真实字号（就地改字用）；rect 省略/null = 整页 */
+  getTextMetricsInRect(page: number, rect?: Rect | null): Promise<{
+    fontSizePt: number;
+    lineHeightPt: number;
+    lineCount: number;
+    charCount: number;
+    /** 原文字色 0xRRGGBB；-1 = 未能判定 */
+    colorRgb: number;
+  }>;
+  /** 就地改字：rect 内文字行透明删除后原位重写（原字号/原字色/原行宽换行；空文本 = 只删除） */
+  commitInlineText(page: number, rect: Rect, text: string): Promise<void>;
   /** 文本标注：kind 见 MARKUP */
   addTextMarkup(page: number, quads: Quad[], kind?: 0 | 1 | 2 | 3, style?: AnnotStyle | null): Promise<void>;
   /** 便签/文本注解：at = {x,y} 显示坐标 */
@@ -294,6 +325,20 @@ export class PdfEdit {
     text?: string,
     rect?: Rect | null
   ): Promise<FontMatchInfo>;
+
+  // ---- M7：脱敏 / 改字 / 优化 / 密码 ----
+
+  /** 脱敏：rects 为页面显示坐标 pt；opt 省略 = 黑色不透明填充 */
+  redactRects(page: number, rects: Rect[], opt?: RedactOptions | null): Promise<void>;
+  /** quads 直接接 View/FindText 的 quads（{ul,ur,ll,lr}） */
+  redactQuads(page: number, quads: Quad[], opt?: RedactOptions | null): Promise<void>;
+  /** page: -1 = 全部页；忽略大小写匹配 */
+  redactSearchText(query: string, page?: number, opt?: RedactOptions | null): Promise<void>;
+  /** 覆盖式改字：oldText 命中脱敏 + 原位置叠加 newText（不重排） */
+  replaceText(page: number, oldText: string, newText: string, style?: TextStyle | null): Promise<void>;
+  optimize(opt?: OptimizeOptions | null): Promise<void>;
+  /** 记住后续 save()/exportBuffer() KEEP 沿用的加密设置 */
+  setPasswords(userPassword: string, ownerPassword: string, permissions?: number): Promise<void>;
 
   close(): void;
 }

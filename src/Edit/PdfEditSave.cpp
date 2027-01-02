@@ -183,7 +183,18 @@ bool pdfEditAtomicWrite(const QString &path, const QByteArray &data,
 		return false;
 	}
 	if (!file.commit()) {
-		err = QStringLiteral("提交失败: %1").arg(file.errorString());
+		const QString commitErr = file.errorString();
+		// Windows：目标文件仍被 MuPDF 的读句柄占用时 ReplaceFile 会被拒绝（拒绝访问）。
+		// 此时退化为直接截断写入（前面已做过 .bak，最坏情况可回滚）。
+		QFile direct(fi.absoluteFilePath());
+		if (direct.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+			const qint64 n = direct.write(data);
+			direct.flush();
+			direct.close();
+			if (n == data.size())
+				return true;
+		}
+		err = QStringLiteral("提交失败: %1").arg(commitErr);
 		return false;
 	}
 	return true;
