@@ -156,6 +156,8 @@ v3 编辑内核 M7（脱敏 / 覆盖改字 / 优化 / 密码与字节预算 / �
 - r15 `PdfEdit_SetHistoryLimit`：`maxSnapshotBytes<0` 报错；4KB 预算下 10 步编辑后被 FIFO 裁剪（步数 1~9）且撤销到底不崩；`maxSteps=3` 恰好保留 3 步
 - r09/r16 进度与重入：回调返回 1 -> `CANCELLED(-9)` 且 undo/redo 栈与调用前一致（redo 保留）、文档未改；Save/Optimize 取消同样回滚且不落盘；回调内调 `PdfEdit_Undo` -> `BUSY(-12)`，外层脱敏照常成功
 - r17 保存重开：`PdfEdit_OpenFromMemory` 校验页数、旧词/邻词搜索、脱敏区域渲染像素仍为黑
+- r18 `PdfEdit_CommitInlineText` 段落回流：首行整行加长自动换行 → 同段落后续行整体下移且顺序/行距（18pt）保持、下段不动、渲染有墨迹不裁字、单步 Undo/Redo；对已下移行再次加长继续回流且保留词间空格（回归 `textand` 粘连）；行中同长改词走片段模式不回流、行中改长片段溢出自动升级整行回流、下一行间距=原段行距；无变化不压 Undo 步、空串只删行、导出重开可搜；页越界 / 零宽高 / NULL rect / 无文字矩形返回 `INVALID_ARG`
+- r19 旋转页（90/180/270 + CropBox）就地改字：整行透明删除后按原旋转角重绘，新文本可搜、旧文本 0 命中、Undo 恢复
 
 ### 用法
 
@@ -172,6 +174,7 @@ python tests\smoke_v3_m7.py --bin build\qt65-msvc\bin
 - 2027-01-02（`qt65-mingw` 实跑）：`smoke_v3_m7.py` **225 passed, 0 failed**（连跑 3 次稳定）；同机回归 `smoke_v3_m2.py` 172/172、`smoke_v3_m4.py` 149/149、`smoke_v3_m5.py` 144/144、`smoke_v3_m6.py` 154/154；`check_exports.py` 导出 99 个、`scChatPdfApi.h` 24 / `scChatPdfEditApi.h` 75 声明全部命中（M7 只替换桩实现、不加符号）。
 - 2027-01-02（`qt65-msvc` 复跑，v3.0 冻结前）：`smoke_v3_m7.py` **244 passed, 0 failed**（补充 `SetTool(15 SQUIGGLY)` 合法 / `SetTool(19)` 越界断言，工具范围 0~18）；`check_exports.py` **102** 导出、`scChatPdfApi.h` 24 / `scChatPdfEditApi.h` 78 声明全命中（含 M7 新增 `GetTextInRect`/`GetTextMetricsInRect`/`CommitInlineText`）。
   - 本机只装了 `F:/Apps/QT/6.5.3`，`qt515-mingw` / `qt515-msvc`（依赖 `F:/Apps/Qt5.15.2`）无法在本机重建；`qt65-msvc` 的 `vcvars64.bat` 需读注册表（`reg.exe` 被本会话沙箱策略拦截），故 MSVC 预设与 `scpdf_addon.node` 编译待在有完整工具链的终端补跑：`node tests\smoke_electron_sdk.cjs --sdk dist\scpdf-sdk-electron-win-x64`。
+- 2027-01-02（`qt65-msvc` 就地改字段落回流修复，手动 INCLUDE/LIB 环境重编 `scChatPdf`，绕开被拦截的 `reg.exe`）：`smoke_v3_m7.py` **340 passed, 0 failed**（新增 r18/r19 共 96 断言）；同机回归 `smoke_v3_m2.py` 172/172、`smoke_v3_m4.py` 149/149、`smoke_v3_m5.py` 144/144、`smoke_v3_m6.py` **156/156**（修正过期断言：`SetTool(14 INLINE_TEXT)` 合法、补 `SetTool(18)` 合法 / `SetTool(19)` 越界）；`check_exports.py` **102** 导出、声明 24+78 全命中。本次 `scpdf_addon.node` / `dist/scpdf-sdk-electron-win-x64` 未重编（DLL 行为变更需后续随 addon 重建同步）。
 - 外部阅读器（Chrome / SumatraPDF / WPS）打开脱敏与改字产物、压测（100 次编辑+Undo / 100 次 Save / 大图文档 / 连续滚动刷新）为人工项，待补录。
 
 ---

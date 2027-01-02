@@ -26,6 +26,10 @@ struct pdf_annot;
 
 namespace scpdf {
 
+// 水平排版时文本框首行基线距 rect 顶边的比例（baseline = rect.y + fontSize * 该值）。
+// 就地改字（PdfEdit_CommitInlineText）用同一常数反推 rect.y，把新文字基线对齐原行基线。
+inline constexpr double kOverlayTextBaselineAscent = 0.88;
+
 struct OverlayRect {
 	double x = 0.0;
 	double y = 0.0;
@@ -48,6 +52,9 @@ struct OverlayTextStyle {
 	unsigned char colorR = 0;
 	unsigned char colorG = 0;
 	unsigned char colorB = 0;
+	// 旋转绘制（度）：页面显示坐标 y 向下，正角度为顺时针；0 = 水平。
+	// 非 0 时以 rect 中心为旋转锚点，逐行沿文本方向居中排版（用于竖排/斜排文字的就地重排）。
+	double rotationDeg = 0.0;
 };
 
 struct OverlayWatermarkStyle {
@@ -94,10 +101,19 @@ bool overlayFillPolygons(fz_context *ctx, pdf_document *doc, int page, const std
 // 文本框：rect 为页面显示坐标；text 为 UTF-8。
 // 字体先按 style.fontRequest 走 PdfEditFontProvider 解析；若解析到复用嵌入字体，
 // 但实际绘制时发现缺字，会整段切内置黑体兜底。
+// outLineCount（可空）：回填实际排版的视觉行数，供就地改字回流计算后续行下移量。
 bool overlayAddTextBox(fz_context *ctx, pdf_document *doc, int page,
 					   const OverlayRect &rect, const std::string &utf8Text,
 					   const OverlayTextStyle &style, PdfEditFontProvider &fonts,
-					   std::string &err);
+					   std::string &err, int *outLineCount = nullptr);
+
+// 度量：按同一排版规则返回文本框视觉行数（不追加页面内容流；可能向页面补充字体资源）。
+// outMaxLineWidth（可空）：回填最宽行宽度（pt）；供回流重绘时按实际字宽扩裁框。
+// 供就地改字在真正绘制前判断是否需要段落回流下移、以及片段是否溢出改为整行重排。
+bool overlayMeasureTextBoxLines(fz_context *ctx, pdf_document *doc, int page,
+								const OverlayRect &rect, const std::string &utf8Text,
+								const OverlayTextStyle &style, PdfEditFontProvider &fonts,
+								int &lineCount, std::string &err, double *outMaxLineWidth = nullptr);
 
 // FreeText 注解：丢弃 MuPDF 内置未嵌入的 ChinaS/Helv 外观，改用手写 /AP 外观流 +
 // PdfEditFontProvider 解析出的字体资源（优先复用文档嵌入字体，否则内置 OFL 字体），

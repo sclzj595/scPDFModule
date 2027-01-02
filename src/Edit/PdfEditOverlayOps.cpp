@@ -701,7 +701,9 @@ std::vector<std::vector<unsigned int>> layoutLines(fz_context *ctx, DrawFont &df
 					cur = rest;
 					curW = 0.0;
 					for (unsigned int r : cur) curW += measureCp(r);
-					if (isSpaceCp(layoutCp)) continue;
+					// 注意：这里的断行空格在 cur 内部（rest 开头没有空格），不能吞掉；
+					// 触发溢出的当前字符若本身是空格，它正是 rest 与后续字符之间的分隔，
+					// 必须落到下一行开头临时占位，再由行尾可见空格规则处理，否则会出现 "textand"。
 				}
 			}
 			cur.push_back(layoutCp);
@@ -852,8 +854,9 @@ bool overlayFillPolygons(fz_context *ctx, pdf_document *doc, int page, const std
 	return appendPageContent(ctx, doc, pa.pageObj, ops, false, err);
 }
 
-bool overlayAddTextBox(fz_context *ctx, pdf_document *doc, int page, const OverlayRect &rect, const std::string &utf8Text, const OverlayTextStyle &styleIn, PdfEditFontProvider &fonts, std::string &err)
+bool overlayAddTextBox(fz_context *ctx, pdf_document *doc, int page, const OverlayRect &rect, const std::string &utf8Text, const OverlayTextStyle &styleIn, PdfEditFontProvider &fonts, std::string &err, int *outLineCount)
 {
+	if (outLineCount) *outLineCount = 0;
 	if (!ctx || !doc) {
 		err = "文档未打开";
 		return false;
@@ -901,7 +904,15 @@ bool overlayAddTextBox(fz_context *ctx, pdf_document *doc, int page, const Overl
 	double fontSize = style.fontSizePt;
 	const double lineHeight = style.lineHeight;
 	const double pad = 2.0;
-	const double maxWidth = std::max(1.0, rect.w - pad * 2.0);
+	const bool rotated = std::isfinite(style.rotationDeg) && std::fabs(style.rotationDeg) > 0.01;
+	// 旋转排版：文本沿旋转方向延伸，可用宽度取 rect 在文本方向上的投影（±90° 时即 rect.h），
+	// 否则竖排文字的 rect.w 只有字高，会把整行挤成逐字一列。
+	double maxWidth = std::max(1.0, rect.w - pad * 2.0);
+	if (rotated) {
+		const double rad = style.rotationDeg * 3.14159265358979323846 / 180.0;
+		const double projW = std::fabs(rect.w * std::cos(rad)) + std::fabs(rect.h * std::sin(rad));
+		maxWidth = std::max(1.0, projW - pad * 2.0);
+	}
 	std::vector<std::vector<unsigned int>> lines =
 		layoutLines(ctx, df, utf8Text, fontSize, lineHeight, maxWidth, style.autoWrap != 0);
 	// fitMode=1：最宽行超过可用宽度时按比例缩字号，下限 fitMinScale 倍；仍超宽交给下方裁剪兜底
@@ -920,6 +931,7 @@ bool overlayAddTextBox(fz_context *ctx, pdf_document *doc, int page, const Overl
 		releaseDrawFont(ctx, df);
 		return false;
 	}
+	if (outLineCount) *outLineCount = static_cast<int>(lines.size());
 
 	// 自动换行时矩形高度可能装不下实际行数（宿主只能估算）：裁剪框按排版结果撑高，
 	// 横向仍受 rect.w 约束（不扩宽），避免最后几行被裁掉
@@ -954,25 +966,109 @@ bool overlayAddTextBox(fz_context *ctx, pdf_document *doc, int page, const Overl
 		ops += fmtNum(cr) + " " + fmtNum(cg) + " " + fmtNum(cb) + " RG\n";
 		ops += fmtNum(std::max(0.2, fontSize * 0.025)) + " w\n";
 	}
-	ops += fmtNum(rect.x) + " " + fmtNum(rect.y) + " " + fmtNum(rect.w) + " " + fmtNum(clipH) + " re W n\n";
+	if (!rotated) ops += fmtNum(rect.x) + " " + fmtNum(rect.y) + " " + fmtNum(rect.w) + " " + fmtNum(clipH) + " re W n\n";
 	ops += "BT\n";
 	ops += "/" + df.resName + " " + fmtNum(fontSize) + " Tf\n";
 	if (style.bold && df.mode == DrawFont::File) ops += "2 Tr\n";
-	const double ascent = 0.88;
-	for (size_t i = 0; i < lines.size(); ++i) {
-		const double lineW = measureLineWidth(ctx, df, lines[i], fontSize);
-		double x = rect.x + pad;
-		if (style.alignment == 1) x = rect.x + (rect.w - lineW) * 0.5;
-		else if (style.alignment == 2) x = rect.x + rect.w - pad - lineW;
-		if (x < rect.x + pad) x = rect.x + pad;
-		const double baseline = rect.y + fontSize * ascent + static_cast<double>(i) * fontSize * lineHeight;
-		const Mat tm = matMul(matTranslate(x, baseline), matScale(1.0, -1.0));
-		ops += matStr(tm) + " Tm <" + buildTextRunOps(ctx, df, lines[i], fontSize) + "> Tj\n";
+	if (rotated) {
+		// 以 rect 中心为旋转锚点，多行沿文本垂直方向居中堆叠、逐行沿文本方向居中
+		const double cx = rect.x + rect.w * 0.5;
+		const double cy = rect.y + rect.h * 0.5;
+		const double lineStep = fontSize * lineHeight;
+		const Mat base = matMul(matTranslate(cx, cy), matRotateDeg(style.rotationDeg));
+		const double n = static_cast<double>(lines.size());
+		for (size_t i = 0; i < lines.size(); ++i) {
+			const double lineW = measureLineWidth(ctx, df, lines[i], fontSize);
+			const double dy = (static_cast<double>(i) - (n - 1.0) * 0.5) * lineStep;
+			Mat m = matMul(base, matTranslate(0.0, dy));
+			m = matMul(m, matScale(1.0, -1.0));
+			m = matMul(m, matTranslate(-lineW * 0.5, -fontSize * 0.30));
+			ops += matStr(m) + " Tm <" + buildTextRunOps(ctx, df, lines[i], fontSize) + "> Tj\n";
+		}
+	} else {
+		const double ascent = kOverlayTextBaselineAscent;
+		for (size_t i = 0; i < lines.size(); ++i) {
+			const double lineW = measureLineWidth(ctx, df, lines[i], fontSize);
+			double x = rect.x + pad;
+			if (style.alignment == 1) x = rect.x + (rect.w - lineW) * 0.5;
+			else if (style.alignment == 2) x = rect.x + rect.w - pad - lineW;
+			if (x < rect.x + pad) x = rect.x + pad;
+			const double baseline = rect.y + fontSize * ascent + static_cast<double>(i) * fontSize * lineHeight;
+			const Mat tm = matMul(matTranslate(x, baseline), matScale(1.0, -1.0));
+			ops += matStr(tm) + " Tm <" + buildTextRunOps(ctx, df, lines[i], fontSize) + "> Tj\n";
+		}
 	}
 	ops += "ET\nQ\n";
 
 	releaseDrawFont(ctx, df);
 	if (!appendPageContent(ctx, doc, pa.pageObj, ops, false, err)) return false;
+	return true;
+}
+
+// 度量文本框视觉行数：与 overlayAddTextBox 完全同一套排版规则，但不追加内容流，
+// 只可能向页面补充字体资源（Embedded 复用为同一资源名；File 模式仅多一个别名）。
+bool overlayMeasureTextBoxLines(fz_context *ctx, pdf_document *doc, int page,
+								const OverlayRect &rect, const std::string &utf8Text,
+								const OverlayTextStyle &styleIn, PdfEditFontProvider &fonts,
+								int &lineCount, std::string &err, double *outMaxLineWidth)
+{
+	lineCount = 0;
+	if (outMaxLineWidth) *outMaxLineWidth = 0.0;
+	if (!ctx || !doc) {
+		err = "文档未打开";
+		return false;
+	}
+	if (utf8Text.empty()) return true;
+	if (!std::isfinite(rect.x) || !std::isfinite(rect.y) ||
+		!std::isfinite(rect.w) || !std::isfinite(rect.h) || rect.w <= 0.0 || rect.h <= 0.0) {
+		err = "文本框矩形非法（宽高必须 > 0）";
+		return false;
+	}
+
+	OverlayTextStyle style = styleIn;
+	if (!std::isfinite(style.fontSizePt) || style.fontSizePt <= 0.0) style.fontSizePt = 12.0;
+	style.fontSizePt = std::max(4.0, std::min(300.0, style.fontSizePt));
+	if (!std::isfinite(style.lineHeight) || style.lineHeight <= 0.0) style.lineHeight = 1.2;
+	style.lineHeight = std::max(0.8, std::min(5.0, style.lineHeight));
+	if (style.fitMode == 1) {
+		if (!std::isfinite(style.fitMinScale) || style.fitMinScale <= 0.0) style.fitMinScale = 0.5;
+		if (style.fitMinScale > 1.0) style.fitMinScale = 1.0;
+	} else {
+		style.fitMode = 0;
+	}
+
+	PageAccess pa;
+	if (!openPage(ctx, doc, page, pa, err)) return false;
+
+	const double area[4] = {rect.x, rect.y, rect.w, rect.h};
+	PdfEditResolvedFont resolved;
+	if (!fonts.resolveForDraw(ctx, doc, page, area, style.fontRequest.c_str(), utf8Text, resolved, err))
+		return false;
+	DrawFont df;
+	if (!prepareDrawFont(ctx, doc, page, pa, resolved, utf8Text, fonts, df, err)) return false;
+
+	double fontSize = style.fontSizePt;
+	const double pad = 2.0;
+	const bool rotated = std::isfinite(style.rotationDeg) && std::fabs(style.rotationDeg) > 0.01;
+	// 与 overlayAddTextBox 保持同一套旋转/水平投影排版规则，否则旋转文本的度量与绘制会不一致
+	double maxWidth = std::max(1.0, rect.w - pad * 2.0);
+	if (rotated) {
+		const double rad = style.rotationDeg * 3.14159265358979323846 / 180.0;
+		const double projW = std::fabs(rect.w * std::cos(rad)) + std::fabs(rect.h * std::sin(rad));
+		maxWidth = std::max(1.0, projW - pad * 2.0);
+	}
+	std::vector<std::vector<unsigned int>> lines =
+		layoutLines(ctx, df, utf8Text, fontSize, style.lineHeight, maxWidth, style.autoWrap != 0);
+	double widest = 0.0;
+	for (const std::vector<unsigned int> &ln : lines) {
+		widest = std::max(widest, measureLineWidth(ctx, df, ln, fontSize));
+	}
+	if (style.fitMode == 1) {
+		if (widest > maxWidth + 1e-6) fontSize *= std::max(style.fitMinScale, maxWidth / widest);
+	}
+	lineCount = static_cast<int>(lines.size());
+	if (outMaxLineWidth) *outMaxLineWidth = widest;
+	releaseDrawFont(ctx, df);
 	return true;
 }
 
@@ -1094,7 +1190,7 @@ bool overlaySetFreeTextAppearance(fz_context *ctx, pdf_document *doc, int page,
 	ops += "BT\n";
 	ops += fmtNum(cr) + " " + fmtNum(cg) + " " + fmtNum(cb) + " rg\n";
 	ops += "/" + df.resName + " " + fmtNum(fontSize) + " Tf\n";
-	const double ascent = 0.88;
+	const double ascent = kOverlayTextBaselineAscent;
 	for (size_t i = 0; i < lines.size(); ++i) {
 		const double lineW = measureLineWidth(ctx, df, lines[i], fontSize);
 		double x = pad;

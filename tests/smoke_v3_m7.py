@@ -24,6 +24,11 @@
   r15 maxSnapshotBytes：小预算压缩 canUndo 步数但 >=1、撤销不崩；maxSteps 生效
   r16 回调重入：ProgressCallback 内调 PdfEdit_Undo -> BUSY(-12)
   r17 保存重开：OpenFromMemory 校验搜索/像素；Save 取消不落盘
+  r18 CommitInlineText 段落回流：整行加长换行 → 同段落后续行按下移量顺序下移、
+      行距保持原段行距、下段不动、单步 Undo；对已下移行再次编辑仍回流；
+      行中改长自动升级整行回流不竖排溢出；行中同长改词走片段模式不回流；
+      空串删除 / 无变化不产生撤销步 / 参数与页越界拒绝 / 导出重开可搜
+  r19 CommitInlineText 旋转页（90/180/270 + CropBox）：整行透明删除后按原旋转角重绘
 """
 
 import argparse
@@ -332,6 +337,8 @@ def bind(dll):
     fn("PdfEdit_ResolveTextFont", ctypes.c_int,
        [H, ctypes.c_int, ctypes.POINTER(EditRect), ctypes.c_char_p, ctypes.c_char_p,
         ctypes.POINTER(FontMatchInfo), errp, ctypes.c_int])
+    fn("PdfEdit_CommitInlineText", ctypes.c_int,
+       [H, ctypes.c_int, ctypes.POINTER(EditRect), ctypes.c_char_p, errp, ctypes.c_int])
     fn("PdfEdit_SetTool", ctypes.c_int, [H, ctypes.c_int, vp])
     fn("PdfEdit_GetTool", ctypes.c_int, [H])
     return d
@@ -567,6 +574,265 @@ def test_inline_edit(api, pdf_path):
         expect_eq(find_count(api, h, "SECRET", 0)[1], 1, "其它行不受影响")
 
     api["PdfEdit_Close"](h)
+
+
+# ---------------------------------------------------------------------------
+# r18 / r19：PdfEdit_CommitInlineText 就地改字 + 段落回流
+# ---------------------------------------------------------------------------
+REFLOW_PAGES = [
+    {"lines": [("First line of the paragraph here", 72, 700, 12),
+               ("Second line continues the text", 72, 682, 12),
+               ("Third line holds the rest", 72, 664, 12),
+               ("Fourth line closes it", 72, 646, 12),
+               ("Next paragraph body line", 72, 480, 12)]},
+    {"lines": [("The quick brown fox jumps", 72, 700, 12),
+               ("Second row stays below", 72, 682, 12)]},
+]
+
+
+def commit_inline(api, h, page, rect, text):
+    err = ctypes.create_string_buffer(ERR_BUF)
+    rc = api["PdfEdit_CommitInlineText"](h, page, ctypes.byref(rect),
+                                         text.encode("utf-8") if text is not None else None,
+                                         err, ERR_BUF)
+    return rc, err.value.decode("utf-8", "replace")
+
+
+def find_rect(api, h, text, page=0):
+    """FindText 命中框（多 quad 并集）转 EditRect；未命中返回 None"""
+    rc, hits = find_hits(api, h, text, page)
+    if rc != OK or not hits:
+        return None
+    return rect_struct(*hit_box(hits[0]))
+
+
+def count_text(api, h, text, page=0):
+    return find_count(api, h, text, page)[1]
+
+
+def ink_pixels(api, h, page, box, pw=612, ph=792):
+    """渲染页面并统计 box（页面显示坐标）覆盖像素里的深色墨点数量（校验渲染未空白/未裁掉）"""
+    rc, img = render(api, h, page, pw, ph)
+    if rc != OK or img is None:
+        return -1
+    sx = img["w"] / float(pw)
+    sy = img["h"] / float(ph)
+    x0 = max(0, int(box.x * sx))
+    y0 = max(0, int(box.y * sy))
+    x1 = min(img["w"], int((box.x + box.w) * sx) + 1)
+    y1 = min(img["h"], int((box.y + box.h) * sy) + 1)
+    n = 0
+    for yy in range(y0, y1):
+        for xx in range(x0, x1):
+            px = pixel(img, xx, yy)
+            if px is not None and (px[0] + px[1] + px[2]) < 384:
+                n += 1
+    return n
+
+
+def test_inline_commit_reflow(api, tmpdir):
+    print("== test_inline_commit_reflow (r18 CommitInlineText 段落回流) ==")
+    path = os.path.join(tmpdir, "m7_reflow.pdf")
+    with open(path, "wb") as f:
+        f.write(make_text_pdf(REFLOW_PAGES))
+
+    rc, h, err = open_edit(api, path)
+    check(rc == OK and h.value, f"open reflow pdf rc={rc} err={err}")
+
+    first = find_rect(api, h, "First line of the paragraph here", 0)
+    second = find_rect(api, h, "Second line continues the text", 0)
+    third = find_rect(api, h, "Third line holds the rest", 0)
+    fourth = find_rect(api, h, "Fourth line closes it", 0)
+    nextp = find_rect(api, h, "Next paragraph body line", 0)
+    check(all(r is not None for r in (first, second, third, fourth, nextp)),
+          "初始段落 4 行 + 下段 1 行均可定位")
+    if any(r is None for r in (first, second, third, fourth, nextp)):
+        api["PdfEdit_Close"](h)
+        return
+    pitch0 = second.y - first.y
+    check(17.0 <= pitch0 <= 19.0, f"原段行距≈18pt（实测 {pitch0:.2f}）")
+
+    # --- 整行加长：在首行宽度内换出 2 行，同段后续 3 行整体下移 ---
+    long1 = "First line of the paragraph here with a much longer tail that wraps to a second line"
+    expect_eq(commit_inline(api, h, 0, first, long1)[0], OK, "首行加长改字 OK")
+    old_line_left = any(
+        (get_text_in_rect(api, h, 0, quad_rect(q)) or "").strip()
+        == "First line of the paragraph here"
+        for q in line_quads(api, h, 0))
+    check(not old_line_left, "旧整行文本已被透明删除（不再存在单独一整行原文）")
+    expect_eq(count_text(api, h, "First line of the paragraph here with", 0), 1,
+              "新文本接续原行内容可搜")
+    wrap1 = find_rect(api, h, "much longer tail that wraps", 0)
+    wrap2 = find_rect(api, h, "wraps to a second line", 0)
+    check(wrap1 is not None and wrap2 is not None, "新文本换出的后续行均存在")
+    second1 = find_rect(api, h, "Second line continues the text", 0)
+    third1 = find_rect(api, h, "Third line holds the rest", 0)
+    fourth1 = find_rect(api, h, "Fourth line closes it", 0)
+    nextp1 = find_rect(api, h, "Next paragraph body line", 0)
+    check(all(r is not None for r in (wrap1, wrap2, second1, third1, fourth1, nextp1)),
+          "回流后新行/后续行/下段仍可定位")
+    if not all(r is not None for r in (wrap1, wrap2, second1, third1, fourth1, nextp1)):
+        api["PdfEdit_Close"](h)
+        return
+
+    deep = second1.y - second.y          # 下移量（top-down y 增大 = 向下）
+    check(deep > 25.0, f"Second 随新换行整体下移（Δy={deep:.2f}）")
+    check(wrap1.y < wrap2.y < second1.y < third1.y < fourth1.y,
+          "阅读顺序：新行1 < 新行2 < Second < Third < Fourth（自上而下 y 递增）")
+    check(abs((third1.y - second1.y) - pitch0) < 0.2,
+          f"Second→Third 保持原段行距（{third1.y - second1.y:.2f} vs {pitch0:.2f}）")
+    check(abs((fourth1.y - third1.y) - pitch0) < 0.2,
+          f"Third→Fourth 保持原段行距（{fourth1.y - third1.y:.2f} vs {pitch0:.2f}）")
+    check(abs((second1.y - wrap2.y) - pitch0) < 1.0,
+          f"新换行末行→Second 间距=原段行距（{second1.y - wrap2.y:.2f} vs {pitch0:.2f}）")
+    check(abs(nextp1.y - nextp.y) < 0.05, "下段首行位置不变（跨段不回流）")
+    check(ink_pixels(api, h, 0, wrap1) > 20, "新换行行渲染有墨迹（未丢失/未裁空）")
+    check(ink_pixels(api, h, 0, second1) > 20, "下移后的 Second 行渲染有墨迹（未裁字）")
+    check(ink_pixels(api, h, 0, fourth1) > 20, "下移后的 Fourth 行渲染有墨迹")
+    expect_eq(api["PdfEdit_CanUndo"](h), 1, "整行换行+回流合并为 1 步撤销")
+
+    # --- Undo / Redo 恢复与重放 ---
+    expect_eq(api["PdfEdit_Undo"](h), OK, "Undo 段落回流 OK")
+    expect_eq(count_text(api, h, "First line of the paragraph here", 0), 1,
+              "Undo 恢复首行原文")
+    second_u = find_rect(api, h, "Second line continues the text", 0)
+    check(second_u is not None and abs(second_u.y - second.y) < 0.05,
+          "Undo 恢复 Second 原位置")
+    expect_eq(api["PdfEdit_Redo"](h), OK, "Redo 段落回流 OK")
+    second1b = find_rect(api, h, "Second line continues the text", 0)
+    check(second1b is not None and abs(second1b.y - second1.y) < 0.05,
+          "Redo 回到回流后位置")
+    if second1b is None:
+        api["PdfEdit_Close"](h)
+        return
+
+    # --- 对已下移的行再次加长：继续回流且顺序/行距不倒退 ---
+    long2 = "Second line continues the text and also grows long enough to wrap into another line"
+    expect_eq(commit_inline(api, h, 0, second1b, long2)[0], OK, "对已下移行再次加长 OK")
+    expect_eq(count_text(api, h, "Second line continues the", 0), 1,
+              "第二次编辑首行可搜")
+    expect_eq(count_text(api, h, "text and also grows", 0), 1,
+              "第二次编辑折行保留词间空格")
+    expect_eq(count_text(api, h, "textand", 0), 0, "不存在丢空格的粘连词 textand")
+    third2 = find_rect(api, h, "Third line holds the rest", 0)
+    fourth2 = find_rect(api, h, "Fourth line closes it", 0)
+    check(third2 is not None and fourth2 is not None, "第二次回流后 Third/Fourth 可定位")
+    if third2 is not None and fourth2 is not None:
+        check(third2.y - third1.y > 20.0, f"Third 再次下移（Δy={third2.y - third1.y:.2f}）")
+        check(abs((fourth2.y - third2.y) - pitch0) < 0.2,
+              "第二次回流 Third→Fourth 行距不变")
+    nextp2 = find_rect(api, h, "Next paragraph body line", 0)
+    check(nextp2 is not None and abs(nextp2.y - nextp.y) < 0.05,
+          "第二次回流下段仍不动")
+    expect_eq(api["PdfEdit_Undo"](h), OK, "第二次编辑可一步撤销")
+    expect_eq(count_text(api, h, "Second line continues the text", 0), 1,
+              "撤销第二次编辑恢复 Second 整行原文")
+    api["PdfEdit_Close"](h)
+
+    # --- 第二页：片段改词 / 行中改长升级整行 / 删除 / 边界 / 导出重开 ---
+    rc, h, err = open_edit(api, path)
+    check(rc == OK, f"open reflow pdf (page1) rc={rc} err={err}")
+    line = find_rect(api, h, "The quick brown fox jumps", 1)
+    below = find_rect(api, h, "Second row stays below", 1)
+    check(line is not None and below is not None, "page1 两行可定位")
+    if line is None or below is None:
+        api["PdfEdit_Close"](h)
+        return
+    pitch1 = below.y - line.y
+
+    # 无变化：OK 且不产生撤销步、不置修改标记
+    expect_eq(commit_inline(api, h, 1, line, "The quick brown fox jumps")[0], OK,
+              "内容无变化提交 OK")
+    expect_eq(api["PdfEdit_CanUndo"](h), 0, "无变化不产生撤销步")
+    expect_eq(api["PdfEdit_IsModified"](h), 0, "无变化不改修改标记")
+
+    # 行中同长改词：片段模式（保留 "The " 前缀，不触发回流）
+    expect_eq(commit_inline(api, h, 1, line, "The slow brown fox jumps")[0], OK,
+              "行中同长改词 OK")
+    expect_eq(count_text(api, h, "quick", 1), 0, "旧词 quick 已删除")
+    expect_eq(count_text(api, h, "slow brown fox jumps", 1), 1, "新词 + 原后缀已重绘")
+    expect_eq(count_text(api, h, "The", 1), 1, "改词点前的行首前缀原样保留")
+    below_f = find_rect(api, h, "Second row stays below", 1)
+    check(below_f is not None and abs(below_f.y - below.y) < 0.05,
+          "片段模式不回流（下一行位置不变）")
+    expect_eq(api["PdfEdit_Undo"](h), OK, "片段改词 Undo OK")
+    expect_eq(count_text(api, h, "quick", 1), 1, "Undo 恢复 quick")
+
+    # 行中改长（前缀 "The " + 保留后缀 "quick brown fox jumps"，插入 "very "）：
+    # 片段在剩余宽度内换行溢出 → 自动升级整行模式并回流
+    long_mid = "The very quick brown fox jumps"
+    expect_eq(commit_inline(api, h, 1, line, long_mid)[0], OK, "行中改长 OK")
+    expect_eq(count_text(api, h, "very quick brown fox", 1), 1, "行中改长新文本可搜")
+    expect_eq(count_text(api, h, "quick brown fox jumps", 1), 1, "未改动的行尾后缀保留")
+    below_m = find_rect(api, h, "Second row stays below", 1)
+    last_new = find_rect(api, h, "jumps", 1)
+    check(below_m is not None and last_new is not None, "行中改长后换行与下一行可定位")
+    if below_m is not None and last_new is not None:
+        moved = below_m.y - below.y
+        check(moved > 10.0, f"行中改长后下一行随回流下移（Δy={moved:.2f}）")
+        check(below_m.y > last_new.y, "回流顺序正确（下一行在换行末行之下）")
+        check(abs((below_m.y - last_new.y) - pitch1) < 1.0,
+              f"换行末行→下一行间距=原段行距（{below_m.y - last_new.y:.2f} vs {pitch1:.2f}）")
+        check(ink_pixels(api, h, 1, below_m, 612, 792) > 20,
+              "行中改长回流后下一行渲染有墨迹（未竖排压字覆盖）")
+    # 导出重开校验改字已落盘
+    rc_ex, data = export_bytes(api, h, save_opt())
+    expect_eq(rc_ex, OK, "导出改字页面 OK")
+    rc_m, h2, err_m = open_mem(api, data) if data else (-1, H(), "no data")
+    expect_eq(rc_m, OK, f"重开导出字节 rc={rc_m} err={err_m}")
+    if rc_m == OK:
+        expect_eq(count_text(api, h2, "very quick brown fox", 1), 1, "重开后新文本可搜")
+        re_below = find_rect(api, h2, "Second row stays below", 1)
+        check(re_below is not None and below_m is not None and
+              abs(re_below.y - below_m.y) < 0.05, "重开后回流位置保持")
+        api["PdfEdit_Close"](h2)
+    expect_eq(api["PdfEdit_Undo"](h), OK, "行中改长 Undo OK")
+    expect_eq(count_text(api, h, "quick", 1), 1, "Undo 恢复原行")
+    below_u = find_rect(api, h, "Second row stays below", 1)
+    check(below_u is not None and abs(below_u.y - below.y) < 0.05,
+          "Undo 后下一行回到原位")
+
+    # 空串 = 只删除该行
+    expect_eq(commit_inline(api, h, 1, below_u, "")[0], OK, "空串提交 = 只删除")
+    expect_eq(count_text(api, h, "Second row stays below", 1), 0, "该行文本已清空")
+    expect_eq(count_text(api, h, "The quick brown fox jumps", 1), 1, "其它行不受影响")
+    expect_eq(api["PdfEdit_Undo"](h), OK, "删除行 Undo OK")
+    expect_eq(count_text(api, h, "Second row stays below", 1), 1, "Undo 恢复被删行")
+
+    # 参数边界与页越界
+    err = ctypes.create_string_buffer(ERR_BUF)
+    expect_eq(commit_inline(api, h, 9, line, "x")[0], INVALID_ARG, "page 越界拒绝")
+    expect_eq(commit_inline(api, h, 1, rect_struct(0, 0, 0, 0), "x")[0], INVALID_ARG,
+              "宽高为 0 的矩形拒绝")
+    expect_eq(api["PdfEdit_CommitInlineText"](h, 1, None, b"x", err, ERR_BUF),
+              INVALID_ARG, "rect=NULL 拒绝")
+    expect_eq(commit_inline(api, h, 1, rect_struct(10, 10, 40, 10), "x")[0], INVALID_ARG,
+              "矩形内无文字拒绝")
+    api["PdfEdit_Close"](h)
+
+
+def test_inline_commit_rotated(api, rot_path):
+    print("== test_inline_commit_rotated (r19 旋转页就地改字) ==")
+    for page in range(3):
+        rc, h, err = open_edit(api, rot_path)
+        check(rc == OK, f"open rot pdf page{page} rc={rc} err={err}")
+        quads = line_quads(api, h, page)
+        check(len(quads) >= 1, f"page{page} 文本行可定位")
+        if not quads:
+            api["PdfEdit_Close"](h)
+            continue
+        rect = quad_rect(quads[0])
+        old_text = get_text_in_rect(api, h, page, rect)
+        check(old_text is not None and "ROTWORD" in old_text,
+              f"page{page} 原行文本含 ROTWORD（{old_text!r}）")
+        expect_eq(commit_inline(api, h, page, rect, "ROTATED OK")[0], OK,
+                  f"page{page} 旋转行整行改字 OK")
+        expect_eq(count_text(api, h, "ROTATED OK", page), 1, f"page{page} 新文本可搜")
+        expect_eq(count_text(api, h, "ROTWORD", page), 0, f"page{page} 旧文本已删除")
+        expect_eq(api["PdfEdit_CanUndo"](h), 1, f"page{page} 合并为 1 步撤销")
+        expect_eq(api["PdfEdit_Undo"](h), OK, f"page{page} Undo OK")
+        expect_eq(count_text(api, h, "ROTWORD", page), 1, f"page{page} Undo 恢复旧文本")
+        api["PdfEdit_Close"](h)
 
 
 def redact_opt(fill_rgb=0x000000, remove_meta=0, fill=1, struct_size=None):
@@ -1296,6 +1562,8 @@ def main():
     test_redact_quads_and_search(api, text_path)
     test_redact_rotated(api, rot_path)
     test_inline_edit(api, text_path)
+    test_inline_commit_reflow(api, tmpdir)
+    test_inline_commit_rotated(api, rot_path)
     test_replace_text(api, text_path, tmpdir)
     test_optimize(api, img_path, tmpdir)
     test_passwords(api, text_path, tmpdir)

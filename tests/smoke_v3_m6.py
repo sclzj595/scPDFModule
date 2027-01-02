@@ -546,7 +546,9 @@ def test_tool_preview_and_errors(api, pdf_path, pdf_bytes):
     expect_eq(api["PdfEdit_GetTool"](h), 2, "GetTool returns 2")
     expect_eq(api["PdfEdit_SetTool"](h, 13, None), OK, "SetTool FORM_FIELD")
     expect_eq(api["PdfEdit_GetTool"](h), 13, "GetTool returns 13")
-    expect_eq(api["PdfEdit_SetTool"](h, 14, None), INVALID_ARG, "SetTool 14 -> INVALID_ARG")
+    expect_eq(api["PdfEdit_SetTool"](h, 14, None), OK, "SetTool 14 INLINE_TEXT 合法")
+    expect_eq(api["PdfEdit_SetTool"](h, 18, None), OK, "SetTool 18 FREE_TEXT 合法")
+    expect_eq(api["PdfEdit_SetTool"](h, 19, None), INVALID_ARG, "SetTool 19 -> INVALID_ARG")
     expect_eq(api["PdfEdit_SetTool"](h, -1, None), INVALID_ARG, "SetTool -1 -> INVALID_ARG")
     st = AnnotStyle()
     st.h.structSize = 8

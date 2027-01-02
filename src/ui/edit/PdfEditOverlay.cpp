@@ -8,6 +8,7 @@
 #include <QEvent>
 #include <QFileDialog>
 #include <QFocusEvent>
+#include <QFontMetricsF>
 #include <QInputDialog>
 #include <QKeyEvent>
 #include <QLineEdit>
@@ -320,7 +321,8 @@ void PdfEditOverlay::mousePressEvent(QMouseEvent *event)
 	}
 	if (m_tool == 14) {
 		// INLINE_TEXT：单击文字行即就地进入编辑态（WPS 式双击/单击一致）
-		beginInlineEdit(hit);
+		// 单击 = 选中命中词（局部改字）；按住 Ctrl = 选中整行（整行重排 + 段落回流）
+		beginInlineEdit(hit, (event->modifiers() & Qt::ControlModifier) != 0);
 		m_active = PageHit();
 		return;
 	}
@@ -522,7 +524,7 @@ bool PdfEditOverlay::eventFilter(QObject *watched, QEvent *event)
 	return QWidget::eventFilter(watched, event);
 }
 
-void PdfEditOverlay::beginInlineEdit(const PageHit &hit)
+void PdfEditOverlay::beginInlineEdit(const PageHit &hit, bool selectLine)
 {
 	if (!m_preview || !m_backend) return;
 	QRectF lineRect;
@@ -562,12 +564,47 @@ void PdfEditOverlay::beginInlineEdit(const PageHit &hit)
 	}
 	m_textEditor->setFont(f);
 	m_textEditor->setPlainText(original);      // 预填原文：Del 清空即删除
-	m_textEditor->selectAll();
 	m_textEditor->installEventFilter(this);
 	m_textEditor->viewport()->installEventFilter(this);
 	m_textEditor->show();
 	m_textEditor->setFocus(Qt::OtherFocusReason);
 	m_inlineGuardUntilMs = QDateTime::currentMSecsSinceEpoch() + 300;
+	// 选区：Ctrl 单击 = 整行；否则选中命中词（局部改字）。编辑器始终携带整行文本，
+	// 真正改动的区间由内核差异比对定位（未改动的字原样保留）。
+	if (selectLine || original.isEmpty()) {
+		m_textEditor->selectAll();
+	} else {
+		const QFontMetricsF fm(m_textEditor->font());
+		const double totalW = fm.horizontalAdvance(original);
+		const double relFrac = lineRect.width() > 0.0
+								   ? qBound(0.0, (hit.pt.x() - lineRect.x()) / lineRect.width(), 1.0)
+								   : 0.0;
+		const double targetX = relFrac * totalW;
+		int idx = 0;
+		double acc = 0.0;
+		for (; idx < original.size(); ++idx) {
+			const double w = fm.horizontalAdvance(original.at(idx));
+			if (acc + w * 0.5 >= targetX) break;
+			acc += w;
+		}
+		idx = qBound(0, idx, original.size() - 1);
+		const QChar hitCh = original.at(idx);
+		if (hitCh.isSpace()) {
+			// 点在空白处不整行全选，只把光标放到该位置，避免误触整行替换
+			QTextCursor cur = m_textEditor->textCursor();
+			cur.setPosition(qMin(idx + 1, original.size()));
+			m_textEditor->setTextCursor(cur);
+		} else {
+			int s0 = idx;
+			int e0 = idx + 1;
+			while (s0 > 0 && !original.at(s0 - 1).isSpace()) --s0;
+			while (e0 < original.size() && !original.at(e0).isSpace()) ++e0;
+			QTextCursor cur = m_textEditor->textCursor();
+			cur.setPosition(s0);
+			cur.setPosition(e0, QTextCursor::KeepAnchor);
+			m_textEditor->setTextCursor(cur);
+		}
+	}
 	// 输入增删时按排版后的文档高度增高/回落（宽度固定为原行宽度）
 	const QPointer<QTextEdit> guard(m_textEditor);
 	const int minH = cr.height();
@@ -612,7 +649,7 @@ void PdfEditOverlay::finishTextEditor(bool commit)
 	editor->removeEventFilter(this);
 	QString text = editor->toPlainText();
 	if (m_inlineMode)
-		text = text.replace(QLatin1Char('\n'), QLatin1Char(' ')).trimmed();
+		text = text.replace(QLatin1Char('\n'), QLatin1Char(' '));   // 行内编辑保留首尾空格，避免 diff 误判改动区间
 	else
 		text = text.trimmed();
 	const int page = m_textPage;

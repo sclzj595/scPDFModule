@@ -60,7 +60,7 @@ private:
 
 	void beginTextBox(const PageHit &hit, const QRectF &pageRect);
 	// INLINE_TEXT（M7）：单击文字行 → 就地浮出输入框（预填原文）；空内容提交 = 只删除
-	void beginInlineEdit(const PageHit &hit);
+	void beginInlineEdit(const PageHit &hit, bool selectLine = false);
 	void finishTextEditor(bool commit);
 	void commitFormClick(const PageHit &hit);
 	void commitInkGesture();
