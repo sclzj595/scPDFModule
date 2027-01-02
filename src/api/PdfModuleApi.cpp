@@ -16,6 +16,19 @@ void PdfModule_Destroy(PdfHandle h)
 	delete core;
 }
 
+namespace {
+
+void writeExportErr(char* errMsg, int errBufLen, const char* text)
+{
+	if (!errMsg || errBufLen <= 0) return;
+	const QByteArray ba = QByteArray::fromRawData(text ? text : "", text ? static_cast<int>(std::strlen(text)) : 0);
+	int cut = qMin(ba.size(), errBufLen - 1);
+	memcpy(errMsg, ba.constData(), static_cast<size_t>(cut));
+	errMsg[cut] = 0;
+}
+
+} // namespace
+
 int PdfModule_ExportHtmlToPdf(
 	PdfHandle h,
 	const char* html,
@@ -26,7 +39,27 @@ int PdfModule_ExportHtmlToPdf(
 )
 {
 	auto core = reinterpret_cast<PdfModuleCore*>(h);
+	if (!core) { writeExportErr(errMsg, errBufLen, "句柄为空"); return -1; }
+	if (!html) { writeExportErr(errMsg, errBufLen, "html 为空"); return -1; }
+	if (!outPath) { writeExportErr(errMsg, errBufLen, "outPath 为空"); return -1; }
 	return core->exportHtmlToPdf(QString::fromUtf8(html), QString::fromUtf8(outPath), cfg, errMsg, errBufLen);
+}
+
+int PdfModule_ExportHtmlToPdfEx(
+	PdfHandle h,
+	const char* html,
+	const char* outPath,
+	const PdfExportConf* cfg,
+	const PdfExportOptions* opt,
+	char* errMsg,
+	int errBufLen
+)
+{
+	auto core = reinterpret_cast<PdfModuleCore*>(h);
+	if (!core) { writeExportErr(errMsg, errBufLen, "句柄为空"); return -1; }
+	if (!html) { writeExportErr(errMsg, errBufLen, "html 为空"); return -1; }
+	if (!outPath) { writeExportErr(errMsg, errBufLen, "outPath 为空"); return -1; }
+	return core->exportHtmlToPdfEx(QString::fromUtf8(html), QString::fromUtf8(outPath), cfg, opt, errMsg, errBufLen);
 }
 
 int PdfModule_Preview_Attach(PdfHandle h, PdfWinformId hostWid)

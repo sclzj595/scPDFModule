@@ -351,3 +351,34 @@ build\qt65-msvc\bin\scChatPdfPreviewAsyncTest_qt65.exe
 - 2027-01-02（`qt65-msvc`，异步渲染接入首轮）：**44 passed, 0 failed**，耗时约 5s；同轮 `check_exports.py` 102 导出、smoke m2 172 / m4 149 / m5 144 / m6 156 / m7 340、`smoke_electron_sdk.cjs` 115。
 - 2027-01-02（`qt65-msvc`，搜索高亮定位接入后）：**70 passed, 0 failed**；`check_exports.py` **108** 导出（`scChatPdfApi.h` 24 / `scChatPdfEditApi.h` 84 声明全命中，较 v3.0 追加 6 个 `PdfModule_Preview_Search*`）；`smoke_v3_m6.py` **164 passed**（新增 8 项未 Attach 预览的搜索接口安全返回断言），m2 172 / m4 149 / m5 144 / m7 340；`smoke_electron_sdk.cjs` 115 passed（DLL md5 与 qt65-msvc 一致、头文件已同步）。
 - 2027-01-02（`qt65-msvc`，FlattenAnnotations 生产化 + 脱敏深层过滤后全量回归）：**70 passed, 0 failed**；`check_exports.py` **108** 导出（声明 24+84 全命中，本次仅追加 `PDF_EDIT_FLATTEN_RASTER` 宏、未增符号）；smoke m2 172 / m4 149 / m5 154 / m6 164 / m7 425；`smoke_electron_sdk.cjs` 115 passed（`scpdf_addon.node` 与 `dist/scpdf-sdk-electron-win-x64` 已重建，DLL md5 三处一致）。
+
+---
+
+## smoke_html_export.py（HTML 导出依赖治理，2027-01-02）
+
+验证 `PdfModule_ExportHtmlToPdf`（v2）与追加的 `PdfModule_ExportHtmlToPdfEx`（`PdfExportOptions`），
+用 `tests/fake_wkhtmltopdf.cpp`（假后端：记录参数/输入输出路径、可模拟失败/慢渲染/无输出/非 PDF 输出）
+代替真实 wkhtmltopdf。仅 Python 标准库 + ctypes。
+
+前置构建（`-DSC_PDF_BUILD_TESTS=ON`）：
+- `scChatPdf`（DLL 与 SDK 产物）；
+- `scpdf_fake_wkhtmltopdf` → `build/<preset>/testbin/fake_wkhtmltopdf.exe`（只放构建目录，不打包进 SDK）。
+
+```powershell
+python tests\smoke_html_export.py --bin build\qt65-msvc\bin
+# 或指定假后端
+python tests\smoke_html_export.py --bin dist\scChatPdf-sdk-qt65-msvc\bin --fake-wk build\qt65-msvc\testbin\fake_wkhtmltopdf.exe
+```
+
+覆盖：
+- 未找到：`wkhtmltopdf 未找到` + `已搜索` 位置 + 安装引导 + `SCPDF_WKHTMLTOPDF` 提示；短错误缓冲按 UTF-8 边界截断；NULL 错误缓冲/0 长度安全；
+- 正常导出：页面尺寸/四边距/横向/`--javascript-delay` 参数、UTF-8 HTML 原样写入临时 `page.html`（中文路径+含空格输出目录）、返回前删除临时 HTML 与临时目录、输出先写同目录 `.scpdf-tmp-*.pdf` 再替换已有文件且无 `.scpdf-tmp`/`.scpdf-bak` 残留；
+- 失败路径：非零退出码（含 exitCode 与单行化 stderr）、退出 0 但无输出、输出非 PDF（`%PDF` 校验）、损坏可执行文件启动失败——均返回 `-1` 且已有输出保持原样、无临时文件残留；
+- 参数校验：`pageSizeW=0`、空输出路径、输出目录不存在、NULL 句柄/html/outPath；`conf=NULL` 默认 A4 纵向/边距 10/`jsDelay=0`；
+- 扩展选项：`wkPath` 优先于环境变量、`dpi`/`zoom`/`disableSmartShrinking`/`extraArgs`（引号分组 `--title "My Title"`）参数落位、`opt=NULL` 等价 v2、`structSize`/`version`/`flags`/`timeoutMs`/`dpi`/`zoom` 非法值逐项诊断、显式 `wkPath` 无效不回退；
+- ini（`SCPDF_CONFIG_INI`）：`[HtmlExport]` 的 `wkPath`（含单反斜杠 Windows 路径）/`dpi`/`zoom`/`disableSmartShrinking`/`extraArgs` 生效；环境变量优先于 ini；ini 非法数值忽略；ini `wkPath` 无效提示来源；
+- 超时：`timeoutMs=1000` 对 4s 慢渲染约 1s 返回“渲染超时”并终止子进程（无 DONE 日志、无输出/临时文件残留）；`timeoutMs=0` 自动时限覆盖 `jsDelayMs`。
+
+### 门禁记录
+
+- 2027-01-02（`qt65-msvc`，首次落地）：**115 passed, 0 failed**（约 5.6s）；`check_exports.py` **109** 导出（`scChatPdfApi.h` 24 / `scChatPdfEditApi.h` 85 声明全命中，追加 `PdfModule_ExportHtmlToPdfEx`）；同轮回归 m2 172 / m4 149 / m5 154 / m6 164 / m7 425、Qt 控件 70、`smoke_electron_sdk.cjs` 115。

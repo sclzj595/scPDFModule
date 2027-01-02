@@ -14,3 +14,14 @@ set_target_properties(scChatPdfPreviewAsyncTest PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${SC_PDF_OUTPUT_DIR}"
   PDB_OUTPUT_DIRECTORY "${SC_PDF_OUTPUT_DIR}"
 )
+
+# HTML 导出冒烟（tests/smoke_html_export.py）用假 wkhtmltopdf：只放构建目录 testbin，不打包进 SDK
+add_executable(scpdf_fake_wkhtmltopdf fake_wkhtmltopdf.cpp)
+set_target_properties(scpdf_fake_wkhtmltopdf PROPERTIES
+  OUTPUT_NAME "fake_wkhtmltopdf"
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/testbin"
+  PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/testbin"
+)
+if(MSVC)
+  target_compile_options(scpdf_fake_wkhtmltopdf PRIVATE /utf-8)
+endif()

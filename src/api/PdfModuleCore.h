@@ -19,6 +19,7 @@ public:
 	~PdfModuleCore();
 
 	int exportHtmlToPdf(const QString &html, const QString &outPath, const PdfExportConf* conf, char* errBuf, int bufLen);
+	int exportHtmlToPdfEx(const QString &html, const QString &outPath, const PdfExportConf* conf, const PdfExportOptions* opt, char* errBuf, int bufLen);
 	int attachPreview(PdfWinformId winId);
 	int loadPdf(const QString &pdfPath, char* errBuf, int bufLen);
 	// M6：预览内存加载/重载（编辑态预览刷新走 reload，保留当前页/缩放/视图模式）

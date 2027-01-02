@@ -53,6 +53,8 @@
 //                   SetHistoryLimit 的 maxSnapshotBytes 字节预算 FIFO、长任务忙保护（重入返回 BUSY）与
 //                   InsertPdf/Save 进度取消；Electron 插件补齐 6 个 M7 接口
 //                   （editRedactRects/editRedactQuads/editRedactSearchText/editReplaceText/editOptimize/editSetPasswords）。
+//   - 已追加（v3.0 之后）：PdfModule_Preview_SearchHighlight/GetHitCount/GetCurrentHit/Prev/Next/Clear；
+//                   PdfModule_ExportHtmlToPdfEx（HTML 导出依赖治理：wkhtmltopdf 探测顺序/错误诊断/参数扩展/临时文件清理）。
 //
 //  @author  lzj  2026-12-28（M2 追加 MediaBox 字段与页面操作实现）
 //  @author  lzj  2026-12-31（M4 实现查找/文本几何/标注，追加 PdfView_GetTextQuadsInRects 声明）
@@ -64,6 +66,7 @@
 //  @author  lzj  2027-01-02（v3.0 之后追加预览搜索高亮/定位 5 接口与 v2 SearchText 高亮定位增强）
 //  @author  lzj  2027-01-02（FlattenAnnotations 转矢量烘焙生产实现 + PDF_EDIT_FLATTEN_RASTER 回退；
 //                  脱敏补 Pattern/SMask/Type3 深层过滤；仅更新注释、追加 1 个宏）
+//  @author  lzj  2027-01-02（追加 PdfExportOptions 与 PdfModule_ExportHtmlToPdfEx：HTML 导出依赖治理）
 // ============================================================================
 
 #include "scChatPdfApi.h"
@@ -617,6 +620,40 @@ PDF_API int  PdfModule_Preview_SearchPrev(PdfHandle h);
 PDF_API int  PdfModule_Preview_SearchNext(PdfHandle h);
 // 清除搜索命中缓存与高亮并重绘；返回 0
 PDF_API int  PdfModule_Preview_SearchClear(PdfHandle h);
+
+// ---------------------------------------------------------------------------
+// HTML 导出依赖治理（v3.0 之后追加；与 v2 PdfModule_ExportHtmlToPdf 共用导出内核）
+// 背景：HTML→PDF 依赖外部 wkhtmltopdf（不随 DLL 分发）。v2 接口保持原签名与语义，
+// 从未找到/启动失败/超时/非零退出/产物无效等路径统一给出可诊断的中文错误信息。
+// 二进制探测顺序（找不到时错误信息列出已搜索位置）：
+//   1) 本结构 wkPath（显式指定；找不到直接失败，不静默回退）
+//   2) 环境变量 SCPDF_WKHTMLTOPDF
+//   3) scChatPdf.ini [HtmlExport] wkPath（配置文件可用环境变量 SCPDF_CONFIG_INI 指向其它路径）
+//   4) 程序目录：<app>/wkhtmltopdf(.exe)、bin/、tools/、wkhtmltopdf/bin/
+//   5) 系统 PATH
+// ini 其它可选项（[HtmlExport]）：timeoutMs / dpi / zoom / disableSmartShrinking / extraArgs。
+// ---------------------------------------------------------------------------
+#define PDF_EXPORT_OPT_DISABLE_SMART_SHRINKING 0x1u
+typedef struct {
+	PdfEditHeader h;
+	const char*   wkPath;     // NULL/"" 自动探测（见上）；指定后找不到直接失败
+	int           timeoutMs;  // 0=自动（3000 + jsDelayMs + 7000）；>=1000 显式超时；其余非法
+	int           dpi;        // 0=不传；1~4800 -> --dpi
+	double        zoom;       // 0=不传；(0,10] -> --zoom
+	unsigned int  flags;      // bit0 PDF_EXPORT_OPT_DISABLE_SMART_SHRINKING -> --disable-smart-shrinking
+	const char*   extraArgs;  // 追加参数（QProcess::splitCommand 解析；位于标准参数后、输入/输出路径前）
+} PdfExportOptions;
+
+// HTML 导出（扩展版）。返回 0 成功，-1 失败（errMsg 写入具体原因）。
+// conf=NULL 用默认配置（A4 纵向 210x297mm、边距 10mm、jsDelayMs=0）；
+// opt=NULL 等价 v2 默认行为（仍读环境变量与 scChatPdf.ini 配置）。
+// opt 非空时校验 opt->h.structSize >= sizeof(PdfExportOptions) 且 version == PDF_EDIT_API_VERSION，
+// 不满足或字段越界（timeoutMs/dpi/zoom/flags 未知位）-> -1 且 errMsg 说明参数错误。
+// 临时 HTML 目录每次调用独立创建并在返回前删除；输出先写同目录临时文件并校验 %PDF 头，
+// 成功后才替换 outPath（先备份旧文件，替换失败回滚），失败不破坏已有 outPath。
+PDF_API int  PdfModule_ExportHtmlToPdfEx(PdfHandle h, const char* html, const char* outPath,
+										 const PdfExportConf* conf, const PdfExportOptions* opt,
+										 char* errMsg, int errBufLen);
 
 #ifdef __cplusplus
 }

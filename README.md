@@ -34,8 +34,9 @@
 
 ### HTML → PDF 导出
 
-- 通过外部 `wkhtmltopdf` 子进程导出（与库同目录或系统 `PATH` 查找）。
-- 可配置：页尺寸（mm）、四边距（mm）、横竖屏、JS 渲染等待延迟（适配 ECharts 等图表）。
+- 通过外部 `wkhtmltopdf` 子进程导出；探测顺序：显式 `wkPath`（`PdfModule_ExportHtmlToPdfEx`）> 环境变量 `SCPDF_WKHTMLTOPDF` > `scChatPdf.ini [HtmlExport] wkPath` > 程序目录及 `bin/`、`tools/`、`wkhtmltopdf/bin/` > `PATH`；配置了路径但找不到时直接失败并指出来源，未配置时列出全部已搜索位置与安装引导。
+- 可配置：页尺寸（mm）、四边距（mm）、横竖屏、JS 渲染等待延迟（适配 ECharts 等图表，v2 `PdfExportConf`，`conf=NULL` 走默认 A4/10mm）；扩展选项（追加 `PdfModule_ExportHtmlToPdfEx` + `PdfExportOptions`，或 ini `[HtmlExport]`）：`wkPath`、`timeoutMs`、`dpi`、`zoom`、`disableSmartShrinking`、`extraArgs`。
+- 依赖治理：每次调用独立临时目录并在返回前删除；输出先写同目录临时文件并校验 `%PDF` 头后原子替换（已有输出失败时保持不变）；启动失败/超时/非零退出/产物无效均有带上下文的诊断，超时强制 `kill` 子进程。详见 [docs/HTML_EXPORT.md](docs/HTML_EXPORT.md)。
 
 ### v3 无窗口视图与编辑（`include/scChatPdfEditApi.h`，M0~M7）
 
@@ -60,11 +61,12 @@
 - **回归脚本**：`tests/smoke_v3_m2/m4/m5/m6/m7.py`、`tests/check_exports.py`（导出符号门禁）、
   `tests/smoke_electron_sdk.cjs`（Electron SDK Node 冒烟）、`tests/smoke_electron_app.cjs`
   （真实 Electron 进程 E2E：`tests/electron_e2e` 应用 + Playwright `_electron` + 打包后的 Vue3 示例）、
-  `tests/qt_preview_async_test.cpp`（Qt 预览控件异步渲染与搜索高亮定位，Qt 目标可选 `-DSC_PDF_BUILD_TESTS=ON` 构建），用法见 `tests/README.md`。
+  `tests/qt_preview_async_test.cpp`（Qt 预览控件异步渲染与搜索高亮定位，Qt 目标可选 `-DSC_PDF_BUILD_TESTS=ON` 构建）、
+  `tests/smoke_html_export.py`（HTML 导出探测/配置/失败诊断/超时/临时文件清理，配 `tests/fake_wkhtmltopdf.cpp` 假后端），用法见 `tests/README.md`。
 
 ### 工程能力
 
-- 内置 spdlog 适配层（`src/Logger`，仅一个 TU include spdlog，异步 + 轮转，Release 编译期裁掉低级别日志）；v3 编辑 C API 主路径已埋点，v2 预览/HTML 导出主路径尚未埋点。
+- 内置 spdlog 适配层（`src/Logger`，仅一个 TU include spdlog，异步 + 轮转，Release 编译期裁掉低级别日志）；v3 编辑 C API 主路径与 HTML 导出（`html` tag，成功/失败/二进制来源）已埋点，v2 预览主路径尚未埋点。
 - CMake 预设覆盖 Qt5/Qt6 × MinGW/MSVC 四个组合，构建后自动部署运行时 DLL、`poppler-data`、`scChatPdf.ini`，可选用 `windeployqt` 与额外安装目录同步。
 - 内置日志、引擎、渲染层按职责分层，DLL 与独立 viewer 复用同一份 `scpdf_core` 静态库。
 
@@ -234,7 +236,7 @@ MSVC：`-DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DSC_POPPLER_ROOT=.../popp
 | `libmupdf.dll` 等 18 个 MuPDF 运行时 DLL | 含 freetype/jpeg/openjp2/harfbuzz 等传递依赖 |
 | `libpoppler-135.dll`、`libpoppler-qt6-3.dll`（Qt5 为 `libpoppler-qt5-1.dll`）、`libz-1.dll` | Poppler 运行时（MSVC 版为 `poppler.dll` / `poppler-qtX.dll`） |
 | `share/poppler/` | poppler-data（中文等 CJK 文本正常渲染依赖） |
-| `wkhtmltopdf.exe`（可选） | 放在宿主 exe 同目录即可被导出模块找到 |
+| `wkhtmltopdf.exe`（可选） | 放在宿主 exe 同目录（或其 `bin/`、`tools/`、`wkhtmltopdf/bin/`）即可被导出模块找到，也可用 `SCPDF_WKHTMLTOPDF` / `scChatPdf.ini [HtmlExport] wkPath` / `PdfExportOptions.wkPath` 指定 |
 
 集成到宿主时，优先直接使用构建生成的 SDK 目录（`dist/` 不入库，可整体拷贝到宿主 `third_party/`）：
 
@@ -300,7 +302,7 @@ void demo(void *hostWidget)  // hostWidget: 宿主 Qt 控件指针
 | 分类 | 接口 |
 |---|---|
 | 生命周期 | `PdfModule_Create` / `PdfModule_Destroy` |
-| HTML 导出 | `PdfModule_ExportHtmlToPdf(h, html, outPath, conf, errMsg, errBufLen)`，`PdfExportConf{pageSizeW/H, margin*Mm, jsDelayMs, landscape}` |
+| HTML 导出 | `PdfModule_ExportHtmlToPdf(h, html, outPath, conf, errMsg, errBufLen)`，`PdfExportConf{pageSizeW/H, margin*Mm, jsDelayMs, landscape}`；v3.0 后追加 `PdfModule_ExportHtmlToPdfEx(..., const PdfExportOptions* opt, ...)`（`wkPath/timeoutMs/dpi/zoom/flags/extraArgs`，见 `scChatPdfEditApi.h` 与 [docs/HTML_EXPORT.md](docs/HTML_EXPORT.md)） |
 | 预览挂载 | `PdfModule_Preview_Attach(hostWid)` / `PdfModule_Preview_Detach` / `PdfModule_Preview_Load` |
 | 翻页/缩放 | `PrevPage` / `NextPage` / `SetPage` / `ZoomIn` / `ZoomOut` / `GetPageCount` / `GetCurrentPage` |
 | 搜索 | `PdfModule_Preview_SearchText`（命中高亮并定位到首个命中，返回是否命中）；v3.0 后追加 `Preview_SearchHighlight`（返回命中数）/ `SearchGetHitCount` / `SearchGetCurrentHit` / `SearchPrev` / `SearchNext` / `SearchClear` |
@@ -339,7 +341,7 @@ type=auto
 - 预览控件已接入 `src/Render/` 异步渲染：后台线程独立打开同一来源文档（路径或内存流）并按队列渲染页图，UI 线程首帧返回占位并在 `pageReady` 后贴图；翻页/缩放/换文档会取消过期请求（排队中的旧请求直接跳过，整页单带渲染中的请求完成后丢弃）。编辑态 `PdfEdit_BindPreview` 的工作副本渲染器仍按原语义在主线程同步渲染（会话非线程安全），`refreshDirtyPages` 同时失效控件缓存与后台服务页缓存；退出编辑态后自动回到异步渲染。`PdfRenderLimits`（10%~800% 缩放、8192px 单边、64M 像素）已在控件与后台渲染生效。
 - 文本搜索：`PdfModule_Preview_SearchText` 保持 v2 返回语义（是否命中），同时把全部命中以半透明黄色高亮绘出并自动滚动定位到首个命中；高亮用 `PdfModule_Preview_SearchHighlight` 返回命中数并定位首个命中，`SearchGetHitCount`/`SearchGetCurrentHit` 查询状态，`SearchNext`/`SearchPrev` 循环切换并跨页滚动居中，`SearchClear` 清除高亮（换文档/重载/进入或退出编辑/脏页刷新也会自动清空）。高亮坐标按显示页归一化（处理 Poppler 未旋转坐标与 /Rotate、CropBox），当前命中以橙框强调。
 - 内置 Logger 已编入库，但预览/导出主路径尚未埋点。
-- HTML 导出依赖外部 `wkhtmltopdf`，不随仓库分发，需自行下载放置；超时未覆盖 `jsDelayMs` 与失败路径残留子进程两处问题已在 1.3.0 修复（等待 `3000ms + jsDelayMs + 7000ms`，超时/异常退出会 `kill` 子进程）。
+- HTML 导出仍依赖外部 `wkhtmltopdf`（不随仓库分发，需自行下载放置）：已做探测顺序/错误引导/参数扩展/临时目录清理/输出校验与原子替换（详见 [docs/HTML_EXPORT.md](docs/HTML_EXPORT.md)），超时等待覆盖 `jsDelayMs`（`3000ms + jsDelayMs + 7000ms`，可用 `timeoutMs >= 1000` 覆盖）且超时/异常退出会 `kill` 子进程；替换后端（WebEngine/Chromium/QTextDocument）评估结论为暂保留 wkhtmltopdf，接口已留扩展位。
 - v3 进度：M0~M7 已全部落地并随 `v3.0` 冻结（含脱敏、覆盖改字、优化、密码、快照字节预算、长任务进度取消/BUSY 保护与就地改字）；`v3.0` 之后按“只追加符号”追加 6 个预览搜索接口，`check_exports.py` 对当前头文件全量命中（共 **108** 导出 = v2 24 + v3 78 + 追加 6），冒烟脚本 `smoke_v3_m2/m4/m5/m6/m7.py` 与 `smoke_electron_sdk.cjs` 见 `tests/README.md`。仍存边界：脱敏深层过滤为词法级扫描（深度上限 12、单流访问 64、任务 4096），Pattern 超 512 平铺单元或 1024 预像矩形时退化为整单元脱敏，Type3 仅按单字节编码（`/Differences`）映射字符码且无 `/Differences` 时保守跳过；`FlattenAnnotations` 仅对矢量外观与文字保真，栅格回退（`flags=1`）受 8192px 单边 / 64M 总像素限制；`Optimize` 后工作副本为明文（原加密文档需 `SetPasswords` 或 `encryptMode=2/1`）。
 - Electron SDK：N-API 插件已暴露 M0~M7 全量接口（含 M7 脱敏/改字/优化/密码），但仍为同步调用（JS 方法为 Promise 形态、底层同步，须放 `utilityProcess`）；Vue3 示例未做真实 Electron 自动化回归；N-API 异步化/取消/进度桥列为 `v3.0` 之后后续项。
 - 第三方依赖（MuPDF/Poppler 预编译前缀）不随仓库提交，需按 `3rdparty/README.md` 获取或自编。
@@ -354,8 +356,7 @@ type=auto
 **后续迭代方向**
 
 1. 可选增强：页码缩略图/大纲，以及搜索大小写敏感/整词等选项。
-2. HTML 导出依赖治理：wkhtmltopdf 探测顺序与错误引导、参数可配、临时目录清理、替换/并行方案评估。
-3. 日志埋点接入主路径并补充日志配置（级别/目录/轮转）开关。
+2. 日志埋点补齐 v2 预览主路径，并补充日志配置（级别/目录/轮转）开关。
 
 ---
 
@@ -364,6 +365,7 @@ type=auto
 - [docs/EDIT_V3_PLAN.md](docs/EDIT_V3_PLAN.md)：v3 编辑功能设计方案（C API v3、架构、模块拆分、迭代路线与验收矩阵；v2 基线已冻结为 tag `v1.0.0`）。
 - [docs/EDIT_V3_SCHEDULE.md](docs/EDIT_V3_SCHEDULE.md)：v3 开发排期（M0~M7 里程碑、任务拆分、并行轨道、验收门禁与风险缓冲）。
 - [docs/HOST_INTEGRATION.md](docs/HOST_INTEGRATION.md)：多技术栈宿主对接方案（Qt 嵌入式预览 / Electron + Vue3 Headless API + N-API/sidecar 桥接、SDK 布局与风险）。
+- [docs/HTML_EXPORT.md](docs/HTML_EXPORT.md)：HTML 导出依赖治理（wkhtmltopdf 探测顺序、配置项、错误诊断、临时文件与原子替换、替换/并行方案评估）。
 - [sdk/electron/README.md](sdk/electron/README.md)：Electron SDK 目录结构、构建打包、独立宿主接入、线程模型与 API 约定。
 - [tests/README.md](tests/README.md)：C API 冒烟、导出符号门禁与 Electron SDK 冒烟脚本用法。
 - [3rdparty/README.md](3rdparty/README.md)：第三方依赖目录布局、下载来源、各工具链自编 Poppler/MuPDF 的完整命令与坑点记录。

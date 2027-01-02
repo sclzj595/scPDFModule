@@ -19,12 +19,80 @@ PdfModuleCore::~PdfModuleCore()
 	delete m_exporter;
 }
 
+namespace {
+
+// 写 UTF-8 错误缓冲：不越界、不截断在多字节字符中间（bufLen<=0 或 errBuf=NULL 时忽略）
+void writeErrBuf(char *errBuf, int bufLen, const QString &msg)
+{
+	if (!errBuf || bufLen <= 0) return;
+	const QByteArray ba = msg.toUtf8();
+	int cut = qMin(ba.size(), bufLen - 1);
+	if (cut < ba.size()) {
+		while (cut > 0 && (static_cast<unsigned char>(ba.at(cut)) & 0xC0) == 0x80) --cut;
+	}
+	memcpy(errBuf, ba.constData(), static_cast<size_t>(cut));
+	errBuf[cut] = 0;
+}
+
+} // namespace
+
 int PdfModuleCore::exportHtmlToPdf(const QString &html, const QString &outPath, const PdfExportConf* conf, char *errBuf, int bufLen)
 {
+	return exportHtmlToPdfEx(html, outPath, conf, nullptr, errBuf, bufLen);
+}
+
+int PdfModuleCore::exportHtmlToPdfEx(const QString &html, const QString &outPath,
+									 const PdfExportConf* conf, const PdfExportOptions* opt,
+									 char *errBuf, int bufLen)
+{
+	// conf=NULL 走默认配置（A4 纵向、边距 10mm、无 JS 延迟）
+	PdfExportConf effective;
+	if (conf) {
+		effective = *conf;
+	} else {
+		effective.pageSizeW = 210;
+		effective.pageSizeH = 297;
+		effective.marginTopMm = 10;
+		effective.marginBottomMm = 10;
+		effective.marginLeftMm = 10;
+		effective.marginRightMm = 10;
+		effective.jsDelayMs = 0;
+		effective.landscape = false;
+	}
+
+	HtmlExportOptions opts;
+	if (opt) {
+		if (opt->h.structSize < static_cast<int>(sizeof(PdfExportOptions))) {
+			writeErrBuf(errBuf, bufLen,
+						QStringLiteral("opt 结构体大小不足（structSize=%1，需 >= %2）")
+							.arg(opt->h.structSize).arg(sizeof(PdfExportOptions)));
+			return -1;
+		}
+		if (opt->h.version != PDF_EDIT_API_VERSION) {
+			writeErrBuf(errBuf, bufLen,
+						QStringLiteral("opt.version 非法（%1，需为 PDF_EDIT_API_VERSION=%2）")
+							.arg(opt->h.version).arg(PDF_EDIT_API_VERSION));
+			return -1;
+		}
+		if (opt->flags & ~PDF_EXPORT_OPT_DISABLE_SMART_SHRINKING) {
+			writeErrBuf(errBuf, bufLen,
+						QStringLiteral("opt.flags 含未知位（0x%1，仅支持 0x1 disableSmartShrinking）")
+							.arg(opt->flags & ~PDF_EXPORT_OPT_DISABLE_SMART_SHRINKING, 0, 16));
+			return -1;
+		}
+		if (opt->wkPath) opts.wkPath = QString::fromUtf8(opt->wkPath);
+		opts.timeoutMs = opt->timeoutMs;
+		opts.dpi = opt->dpi;
+		opts.zoom = opt->zoom;
+		opts.disableSmartShrinking = (opt->flags & PDF_EXPORT_OPT_DISABLE_SMART_SHRINKING) != 0;
+		if (opt->extraArgs) opts.extraArgs = QString::fromUtf8(opt->extraArgs);
+	}
+
 	QString errorMsg;
-	bool ok = m_exporter->exportHtmlToPdf(html, outPath, *conf, errorMsg);
+	const bool ok = m_exporter->exportHtmlToPdf(html, outPath, effective, opts, errorMsg);
 	if (!ok) {
-		QByteArray ba = errorMsg.toUtf8(); strncpy(errBuf, ba.data(), bufLen-1); errBuf[bufLen-1] = 0; return -1;
+		writeErrBuf(errBuf, bufLen, errorMsg);
+		return -1;
 	}
 	return 0;
 }
