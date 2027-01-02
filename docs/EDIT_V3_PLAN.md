@@ -489,7 +489,7 @@ PdfEdit_Close(edit);
 - 创建注解后设置 quad/ink/vertex/color/border/opacity/stamp image 等属性，保存前逐页 `pdf_update_page` 生成 appearance stream，保证外部阅读器（SumatraPDF / Chrome / WPS）显示一致。
 - 字体/字号/旋转对 FreeText/文本水印需在 appearance 中正确落字；中文字体嵌入走 4.6。
 - **展平**：MuPDF 无现成"一键展平所有注释/表单"接口，Phase 2 先用 POC 验证 `fz_new_pdf_device` 重绘页面（保留矢量/文本或降级栅格）的保真度与体积，再决定 `FlattenAnnotations/FlattenForm` 的实现策略（默认保留可编辑注释，展平为显式选项）。
-- **M5 POC 结论（2026-12-31）**：`FlattenAnnotations` 采用「整页 2x 栅格化（含注解外观，白底不透明）叠加到页面内容流顶部 + 删除 `/Annots`」，原页面内容流保留（文字仍可提取/搜索），视觉以栅格页为准。限制：正文变栅格（矢量/文字视觉不再可选中编辑）、单页体积约 6MB（612×792 2x 未压缩位图）。透明底注解层经 `pdf_add_image` 会丢 alpha，因此未采用“仅注解透明图层”方案；`FlattenForm` 仍留 M6。
+- **M5 POC 结论（2026-12-31）**：`FlattenAnnotations` 采用「整页 2x 栅格化（含注解外观，白底不透明）叠加到页面内容流顶部 + 删除 `/Annots`」，原页面内容流保留（文字仍可提取/搜索），视觉以栅格页为准。限制：正文变栅格（矢量/文字视觉不再可选中编辑）、单页体积约 6MB（612×792 2x 未压缩位图）。透明底注解层经 `pdf_add_image` 会丢 alpha，因此未采用“仅注解透明图层”方案；`FlattenForm` 仍留 M6。（**2027-01-02 已迭代为生产实现**：`FlattenAnnotations` 默认改为矢量烘焙——注解 `/AP` 作 Form XObject 挂入页面资源后追加裁剪绘制指令并移除 `/Annots`，文字保持可搜索、像素零差；整页栅格降级为 `PDF_EDIT_FLATTEN_RASTER` 显式回退；含 Widget 页自动先 `FlattenForm`；脱敏同步补 Pattern/SMask/Type3 深层过滤，见 `docs/EDIT_V3_SCHEDULE.md` 2027-01-02 条目。）
 
 ### 4.6 文本与字体（M5 已落地 `PdfEditFontProvider`）
 

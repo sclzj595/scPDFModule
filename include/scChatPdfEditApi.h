@@ -35,7 +35,8 @@
 //                   AddTextMarkup/AddTextAnnot/AddFreeText/AddInk/AddShape/
 //                   ListAnnotations/FreeAnnotations/DeleteAnnotation；
 //                   PdfView_GetTextQuadsInRects（文本行几何仅 MuPDF 引擎实现）
-//   - 已实现（M5）：PdfEdit_AddTextBox/AddImage/AddWatermark/FlattenAnnotations(POC)/
+//   - 已实现（M5）：PdfEdit_AddTextBox/AddImage/AddWatermark/FlattenAnnotations（2027-01-02 起矢量烘焙，
+//                   PDF_EDIT_FLATTEN_RASTER 可回退整页栅格）/
 //                   ResolveTextFont（字体复用/近似/兜底状态 + 保存时子集化）；
 //   - 已实现（M6）：ListFormFields/FreeFormFields/SetFormFieldValue/FlattenForm/
 //                   RenderPage/PdfModule_Preview_LoadFromMemory/ReloadFromMemory/
@@ -46,7 +47,9 @@
 //                   ListAnnotations/DeleteAnnotation/AddTextBox/AddImage/AddWatermark/
 //                   FlattenAnnotations/ResolveTextFont 及 M6 的表单/渲染（见 sdk/electron/README.md）；
 //   - 已实现（M7）：RedactRects/RedactQuads/RedactSearchText/ReplaceText/Optimize/SetPasswords
-//                   （脱敏内核 PdfEditRedactOps + 会话层 PdfEditRedactSession）、
+//                   （脱敏内核 PdfEditRedactOps + 会话层 PdfEditRedactSession；2027-01-02 起
+//                   PdfEditRedactDeep 两阶段深层过滤：Tiling Pattern 周期预像 / ExtGState
+//                   SMask 软蒙版 Form / Type3 未用 CharProcs 清空）、
 //                   SetHistoryLimit 的 maxSnapshotBytes 字节预算 FIFO、长任务忙保护（重入返回 BUSY）与
 //                   InsertPdf/Save 进度取消；Electron 插件补齐 6 个 M7 接口
 //                   （editRedactRects/editRedactQuads/editRedactSearchText/editReplaceText/editOptimize/editSetPasswords）。
@@ -59,6 +62,8 @@
 //  @author  lzj  2027-01-01（M0~M6 冻结基线 tag v1.2.0，仅补冻结约定说明）
 //  @author  lzj  2027-01-02（M7 转真实实现：脱敏/改字/优化/密码/字节预算/长任务保护；仅更新注释与状态）
 //  @author  lzj  2027-01-02（v3.0 之后追加预览搜索高亮/定位 5 接口与 v2 SearchText 高亮定位增强）
+//  @author  lzj  2027-01-02（FlattenAnnotations 转矢量烘焙生产实现 + PDF_EDIT_FLATTEN_RASTER 回退；
+//                  脱敏补 Pattern/SMask/Type3 深层过滤；仅更新注释、追加 1 个宏）
 // ============================================================================
 
 #include "scChatPdfApi.h"
@@ -439,7 +444,16 @@ PDF_API int  PdfEdit_ListAnnotations(PdfEditHandle h, int page,
 									 PdfEditAnnotInfo** out, int* count); // page=-1 全部页
 PDF_API void PdfEdit_FreeAnnotations(PdfEditAnnotInfo* list, int count);
 PDF_API int  PdfEdit_DeleteAnnotation(PdfEditHandle h, int page, int annotIndex);
-// 展平 POC：整页 2x 栅格化后删除 /Annots；含表单 widget 的页会报 INVALID_ARG，flags 当前仅支持 0
+// 展平注解（2027-01-02 生产化）：
+// flags: 0 = 矢量烘焙（默认）—— 把每个注解的 /AP 外观流作为 Form XObject 按 /Rect 映射
+//            烘焙进页面内容流并移除 /Annots（保留矢量与文字，单页体积小）；
+//        PDF_EDIT_FLATTEN_RASTER(1) = 整页 2x 栅格化（旧 POC 行为，保真度兜底/兼容）。
+// 目标页含表单 Widget 时自动先整表展平（等价 PdfEdit_FlattenForm）再烘焙其余注解；
+// 隐藏/NoView 注解不烘焙、Popup/Link 等无外观交互注解仅移除；无注解页跳过；
+// 越界页/未知 flags 位 -> INVALID_ARG 且不修改文档。
+// 进度回调返回非 0 -> CANCELLED(-9) 并回滚（undo/redo 栈保持调用前状态）；成功合并 1 步 Undo；
+// 长任务执行期间重入 -> BUSY(-12)。栅格模式页面超限（单边>8192px 或总像素>64M）-> INTERNAL。
+#define PDF_EDIT_FLATTEN_RASTER 0x1
 PDF_API int  PdfEdit_FlattenAnnotations(PdfEditHandle h, const int* pages, int pageCount, int flags);
 
 // ---------------------------------------------------------------------------
@@ -467,7 +481,12 @@ PDF_API int  PdfEdit_FlattenForm(PdfEditHandle h, int flags);
 // page 为 0-based 指定页（RedactSearchText 的 page=-1 表示全部页；忽略大小写与 FindText 默认一致）。
 // 每次调用合并 1 步 Undo；进度回调返回非 0 -> CANCELLED(-9) 并完整回滚（undo/redo 栈与调用前一致）；
 // 长任务执行期间重入 -> BUSY(-12)。removeMetadata=1 清 trailer /Info 与 catalog /Metadata(XMP)。
-// 已知边界：Pattern / Type3 字形 / 软蒙版内部不被 MuPDF 过滤（recurse=0 官方行为）。
+// 已知边界：主内容流由 MuPDF pdf_apply_redaction 处理；Pattern 瓦片单元、ExtGState /SMask 软蒙版
+// Form 内部、Type3 字形 CharProcs 由 PdfEditRedactDeep 两阶段补充过滤（脱敏前按 CTM 映射局部脱敏
+// Pattern/SMask 流，脱敏后清空未被显示引用的 CharProc）。局限：仅为词法级扫描（深度上限 12、
+// 单流访问上限 64、任务上限 4096），超过 512 个平铺单元或 1024 个预像矩形时退化为整单元脱敏；
+// Type3 仅按单字节编码（/Differences）映射字符码，无 /Differences 的字体保守跳过；仅作用于
+// RedactRects/RedactQuads/RedactSearchText（ReplaceText 透明脱敏同链路）。
 PDF_API int  PdfEdit_RedactRects(PdfEditHandle h, int page,
 								 const PdfEditRect* rects, int count,
 								 const PdfEditRedactOptions* opt);

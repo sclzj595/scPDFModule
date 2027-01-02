@@ -24,6 +24,8 @@ target_sources(scpdf_core PRIVATE
   PdfEditOverlayBridge.h    # M6 overlay 桥接头
   PdfEditRedactOps.cpp      # M7：脱敏/改字/Optimize 内核（applyRedactMark/redactDocumentPages/replaceTextInPage/optimizeDocument）
   PdfEditRedactOps.h        # M7 脱敏/改字内核头
+  PdfEditRedactDeep.cpp     # M7 增强：脱敏深层资源过滤（软蒙版 Form / Tiling Pattern / Type3 CharProcs）
+  PdfEditRedactDeep.h       # M7 深层过滤头
   PdfEditRedactSession.cpp  # M7：会话层封装（RedactRects/RedactQuads/RedactSearchText/ReplaceText/Optimize）
 )
 

@@ -1,6 +1,7 @@
 #include "PdfEditSession.h"
 #include "PdfEditGeometry.h"
 #include "PdfEditOverlayOps.h"
+#include "PdfEditFormOps.h"
 
 #include <QFile>
 #include <QString>
@@ -266,24 +267,44 @@ bool PdfEditSession::addWatermark(const PdfEditWatermarkStyle *style, const int 
 bool PdfEditSession::flattenAnnotations(const int *pages, int pageCount, int flags, QString &err)
 {
 	if (!requireOpen(err)) return false;
+	if (!enterLongTask(err)) return false;
+	struct LongTaskScope {
+		PdfEditSession *s;
+		~LongTaskScope() { s->leaveLongTask(); }
+	} scope{ this };
 
 	std::vector<int> pageList;
 	QString pageErr;
 	if (!normalizePageList(pages, pageCount, m_pageCount, pageList, pageErr)) {
 		return fail(PDF_EDIT_ERR_INVALID_ARG, pageErr, err);
 	}
-	if (flags != 0) {
+	if (flags & ~PDF_EDIT_FLATTEN_RASTER) {
 		return fail(PDF_EDIT_ERR_INVALID_ARG,
-					QStringLiteral("FlattenAnnotations 的 flags 当前仅支持 0（POC）"), err);
+					QStringLiteral("FlattenAnnotations 的 flags 仅支持 0（矢量烘焙）或 1（整页栅格）"), err);
 	}
 
-	// 含表单 Widget 的页先拒绝（错误码按头文件契约返回 INVALID_ARG），
-	// 避免整页栅格后删除 /Annots 让 /AcroForm 残留悬空引用
+	std::vector<int> targets = pageList;
+	if (targets.empty()) {
+		targets.reserve(static_cast<size_t>(m_pageCount));
+		for (int p = 0; p < m_pageCount; ++p) targets.push_back(p);
+	}
+	const int total = static_cast<int>(targets.size());
+	// 首检取消必须在拍快照前：取消不修改文档也不动 undo/redo
+	if (progressCancelled(0, total, "flatten-annotations")) {
+		return fail(PDF_EDIT_ERR_CANCELLED, QStringLiteral("已取消"), err);
+	}
+	const QList<QByteArray> redoKeep = m_redo;
+	if (!snapshotBeforeMutation(err)) return false;
+
+	// 目标页含表单 Widget 时自动先整表展平（等价 FlattenForm：pdf_bake_document 0/1），
+	// 再烘焙其余注解；避免整页展平后 /AcroForm 残留悬空字段引用
 	fz_context *c = m_ctx.get();
 	bool hasWidget = false;
+	int widgetCheckFailed = 0;
+	QString widgetCheckMsg;
 	fz_var(hasWidget);
 	fz_try(c) {
-		for (int p : pageList) {
+		for (int p : targets) {
 			pdf_obj *pageObj = pdf_lookup_page_obj(c, m_doc, p);
 			if (!pageObj) continue;
 			pdf_obj *annots = pdf_dict_get(c, pageObj, PDF_NAME(Annots));
@@ -299,30 +320,35 @@ bool PdfEditSession::flattenAnnotations(const int *pages, int pageCount, int fla
 		}
 	}
 	fz_catch(c) {
-		return fail(PDF_EDIT_ERR_INTERNAL,
-					QStringLiteral("展平前检查表单控件失败: %1").arg(QString::fromUtf8(fz_caught_message(c))),
-					err);
+		widgetCheckFailed = 1;
+		widgetCheckMsg = QString::fromUtf8(fz_caught_message(c));
 	}
-	if (hasWidget) {
-		return fail(PDF_EDIT_ERR_INVALID_ARG,
-					QStringLiteral("该页含表单控件，FlattenAnnotations 暂不支持；请先使用 FlattenForm"),
-					err);
-	}
-
-	if (!snapshotBeforeMutation(err)) return false;
-
-	std::string opErr;
-	const bool ok = runMuOp([&](std::string &e) {
-		return overlayFlattenAnnotations(c, m_doc, pageList, flags, e);
-	}, opErr);
-	if (!ok) {
+	if (widgetCheckFailed) {
 		rollbackFailedMutation();
+		m_redo = redoKeep;
 		return fail(PDF_EDIT_ERR_INTERNAL,
-					opErr.empty() ? QStringLiteral("展平注解失败")
-								  : QStringLiteral("展平注解失败: %1").arg(QString::fromUtf8(opErr.c_str())),
-					err);
+					QStringLiteral("展平前检查表单控件失败: %1").arg(widgetCheckMsg), err);
 	}
-	markModified();
+
+	bool cancelled = false;
+	std::string opErr;
+	const auto prog = progressBridge();
+	const bool ok = runMuOp([&](std::string &e) {
+		if (hasWidget) {
+			const FormFlattenStatus fs = formFlatten(c, m_doc, 0, prog, e);
+			if (fs != FormFlattenOk) {
+				if (fs == FormFlattenCancelled) cancelled = true;
+				return false;
+			}
+		}
+		return overlayFlattenAnnotations(c, m_doc, pageList, flags, e, prog, &cancelled);
+	}, opErr) && !cancelled;
+	if (!ok) {
+		return abortMutation(cancelled, redoKeep, QStringLiteral("展平注解"),
+							 QStringLiteral("展平注解已取消（已回滚）"), opErr,
+							 PDF_EDIT_ERR_INTERNAL, err);
+	}
+	for (int p : targets) markModifiedPage(p);
 	return doneOk(err);
 }
 

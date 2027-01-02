@@ -17,6 +17,7 @@
 
 #include "PdfEditFontProvider.h"
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -136,13 +137,20 @@ bool overlayAddWatermark(fz_context *ctx, pdf_document *doc,
 						 const std::string &imgBytes,
 						 PdfEditFontProvider &fonts, std::string &err);
 
-// 展平 POC：对目标页整页 2x 栅格化（含现有注解外观，白底不透明位图）叠加到页面
-// 内容流顶部，然后删除 /Annots；原页面内容流保留（文字仍可提取/搜索），视觉上
-// 以栅格页为准；无注解页跳过；含表单 widget 的页面会被拒绝，避免破坏 /AcroForm。
-// flags 为保留参数，当前 POC 未使用（要求传 0）。
+// 展平注解（生产化）：
+//   - flags=0（默认）：矢量烘焙——把每个注解的 /AP 外观流作为 Form XObject 按 /Rect 映射
+//     烘焙进页面内容流（保留矢量与文字），随后移除 /Annots；隐藏/NoView 注解不烘焙仅移除，
+//     Popup/Link 等无外观交互注解仅移除；无注解页跳过。
+//   - flags & PDF_EDIT_FLATTEN_RASTER(0x1)：兼容旧 POC——整页 2x 栅格化（含注解外观，白底
+//     不透明位图）叠加到页面内容流顶部后删除 /Annots。
+//   - 含表单 Widget 的页面返回错误（由会话层在调用前自动先 FlattenForm 整表展平）。
+// progress 非空时按页回报（done/total，stage="flatten-annotations"），返回非 0 则置 *cancelled
+// 并中止（调用方负责回滚快照）。
 bool overlayFlattenAnnotations(fz_context *ctx, pdf_document *doc,
 							   const std::vector<int> &pages, int flags,
-							   std::string &err);
+							   std::string &err,
+							   const std::function<int(int, int, const char *)> &progress = {},
+							   bool *cancelled = nullptr);
 
 } // namespace scpdf
 

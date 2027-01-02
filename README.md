@@ -46,8 +46,10 @@
   Full/Incremental 保存（`.bak` 备份 + 原子替换）、`ExportBuffer`、AES-256 加密/解密/权限。
 - **查找/标注/内容叠加**：全文/单页查找与 quads 几何、四种文本标注、便签/FreeText/Ink/形状/图片、
   文本/图片水印、文本框与字体解析（`@document`/`@name`/路径、内置 OFL 中文字体、保存时子集化）、
-  表单字段枚举/改值/展平、注解展平。
-- **M7 编辑能力**：脱敏（矩形/quads/关键字真实删除，支持填色/透明/清元数据）、覆盖式改字
+  表单字段枚举/改值/展平、注解展平（默认矢量烘焙：注解 `/AP` 作 Form XObject 挂入页面、文字保持可搜索，
+  `PDF_EDIT_FLATTEN_RASTER` 可回退整页 2x 栅格；含 Widget 页自动先整表展平；进度回调可取消并回滚）。
+- **M7 编辑能力**：脱敏（矩形/quads/关键字真实删除，支持填色/透明/清元数据；深层过滤 Tiling Pattern
+  周期平铺预像、ExtGState `/SMask` 软蒙版 Form、Type3 未用 CharProcs）、覆盖式改字
   （不重排，原位叠字并自动缩放/裁剪）、图片降采样/重编码优化（一步 Undo、同参数幂等）、
   就地改字（`GetTextInRect`/`GetTextMetricsInRect`/`CommitInlineText`）、密码设置与长任务取消/BUSY 保护。
 - **宿主联动（M6）**：内存加载/重载预览、编辑会话绑定预览与自动刷新、编辑工具模式（0~18）、
@@ -337,9 +339,8 @@ type=auto
 - 预览控件已接入 `src/Render/` 异步渲染：后台线程独立打开同一来源文档（路径或内存流）并按队列渲染页图，UI 线程首帧返回占位并在 `pageReady` 后贴图；翻页/缩放/换文档会取消过期请求（排队中的旧请求直接跳过，整页单带渲染中的请求完成后丢弃）。编辑态 `PdfEdit_BindPreview` 的工作副本渲染器仍按原语义在主线程同步渲染（会话非线程安全），`refreshDirtyPages` 同时失效控件缓存与后台服务页缓存；退出编辑态后自动回到异步渲染。`PdfRenderLimits`（10%~800% 缩放、8192px 单边、64M 像素）已在控件与后台渲染生效。
 - 文本搜索：`PdfModule_Preview_SearchText` 保持 v2 返回语义（是否命中），同时把全部命中以半透明黄色高亮绘出并自动滚动定位到首个命中；高亮用 `PdfModule_Preview_SearchHighlight` 返回命中数并定位首个命中，`SearchGetHitCount`/`SearchGetCurrentHit` 查询状态，`SearchNext`/`SearchPrev` 循环切换并跨页滚动居中，`SearchClear` 清除高亮（换文档/重载/进入或退出编辑/脏页刷新也会自动清空）。高亮坐标按显示页归一化（处理 Poppler 未旋转坐标与 /Rotate、CropBox），当前命中以橙框强调。
 - 内置 Logger 已编入库，但预览/导出主路径尚未埋点。
-- HTML 导出依赖外部 `wkhtmltopdf`，不随仓库分发，需自行下载放置。
 - HTML 导出依赖外部 `wkhtmltopdf`，不随仓库分发，需自行下载放置；超时未覆盖 `jsDelayMs` 与失败路径残留子进程两处问题已在 1.3.0 修复（等待 `3000ms + jsDelayMs + 7000ms`，超时/异常退出会 `kill` 子进程）。
-- v3 进度：M0~M7 已全部落地并随 `v3.0` 冻结（含脱敏、覆盖改字、优化、密码、快照字节预算、长任务进度取消/BUSY 保护与就地改字）；`v3.0` 之后按“只追加符号”追加 6 个预览搜索接口，`check_exports.py` 对当前头文件全量命中（共 **108** 导出 = v2 24 + v3 78 + 追加 6），冒烟脚本 `smoke_v3_m2/m4/m5/m6/m7.py` 与 `smoke_electron_sdk.cjs` 见 `tests/README.md`。仍存边界：脱敏对 Pattern/Type3 字形/软蒙版内部不过滤；`FlattenAnnotations` 为整页 2 倍栅格化 POC；`Optimize` 后工作副本为明文（原加密文档需 `SetPasswords` 或 `encryptMode=2/1`）。
+- v3 进度：M0~M7 已全部落地并随 `v3.0` 冻结（含脱敏、覆盖改字、优化、密码、快照字节预算、长任务进度取消/BUSY 保护与就地改字）；`v3.0` 之后按“只追加符号”追加 6 个预览搜索接口，`check_exports.py` 对当前头文件全量命中（共 **108** 导出 = v2 24 + v3 78 + 追加 6），冒烟脚本 `smoke_v3_m2/m4/m5/m6/m7.py` 与 `smoke_electron_sdk.cjs` 见 `tests/README.md`。仍存边界：脱敏深层过滤为词法级扫描（深度上限 12、单流访问 64、任务 4096），Pattern 超 512 平铺单元或 1024 预像矩形时退化为整单元脱敏，Type3 仅按单字节编码（`/Differences`）映射字符码且无 `/Differences` 时保守跳过；`FlattenAnnotations` 仅对矢量外观与文字保真，栅格回退（`flags=1`）受 8192px 单边 / 64M 总像素限制；`Optimize` 后工作副本为明文（原加密文档需 `SetPasswords` 或 `encryptMode=2/1`）。
 - Electron SDK：N-API 插件已暴露 M0~M7 全量接口（含 M7 脱敏/改字/优化/密码），但仍为同步调用（JS 方法为 Promise 形态、底层同步，须放 `utilityProcess`）；Vue3 示例未做真实 Electron 自动化回归；N-API 异步化/取消/进度桥列为 `v3.0` 之后后续项。
 - 第三方依赖（MuPDF/Poppler 预编译前缀）不随仓库提交，需按 `3rdparty/README.md` 获取或自编。
 
@@ -353,9 +354,8 @@ type=auto
 **后续迭代方向**
 
 1. 可选增强：页码缩略图/大纲，以及搜索大小写敏感/整词等选项。
-2. `FlattenAnnotations` 生产化（矢量烘焙/表单展平）与脱敏深层过滤（Form XObject/Pattern/Type3/SMask）。
-3. HTML 导出依赖治理：wkhtmltopdf 探测顺序与错误引导、参数可配、临时目录清理、替换/并行方案评估。
-4. 日志埋点接入主路径并补充日志配置（级别/目录/轮转）开关。
+2. HTML 导出依赖治理：wkhtmltopdf 探测顺序与错误引导、参数可配、临时目录清理、替换/并行方案评估。
+3. 日志埋点接入主路径并补充日志配置（级别/目录/轮转）开关。
 
 ---
 

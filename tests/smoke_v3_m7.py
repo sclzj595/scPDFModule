@@ -29,6 +29,11 @@
       行中改长自动升级整行回流不竖排溢出；行中同长改词走片段模式不回流；
       空串删除 / 无变化不产生撤销步 / 参数与页越界拒绝 / 导出重开可搜
   r19 CommitInlineText 旋转页（90/180/270 + CropBox）：整行透明删除后按原旋转角重绘
+  r20 脱敏深层资源（Pattern / SMask / Type3）：占用 CTM 后精确映射到资源流，保存文件不残留
+      被脱敏内容，非脱敏区内容保留（含 SMask 像素级验证 / Type3 未用 CharProcs 清空）
+  r21 FlattenAnnotations 生产化：矢量烘焙（像素 0 差、/ApScFlt、文字可搜、Undo/Redo 恢复
+      注解）、flags=1 栅格回退(/ImScM5)、flags=2 拒绝、Widget 页自动先展平表单（清字段/
+      AcroForm）、进度取消回滚且不改 undo/redo
 """
 
 import argparse
@@ -145,6 +150,17 @@ class FontMatchInfo(ctypes.Structure):
                 ("message", ctypes.c_char * 512)]
 
 
+class AnnotInfo(ctypes.Structure):
+    _fields_ = [("h", Hdr), ("page", ctypes.c_int), ("annotType", ctypes.c_int),
+                ("rect", EditRect), ("content", ctypes.c_char_p)]
+
+
+class FormFieldInfo(ctypes.Structure):
+    _fields_ = [("h", Hdr), ("page", ctypes.c_int), ("rect", EditRect),
+                ("type", ctypes.c_int), ("readOnly", ctypes.c_int),
+                ("name", ctypes.c_char_p), ("value", ctypes.c_char_p)]
+
+
 # ---------------------------------------------------------------------------
 # 最小 PDF 生成（避免仓库内放二进制测试语料）
 # ---------------------------------------------------------------------------
@@ -252,6 +268,138 @@ IMG_PDF_PAGES = [
 ]
 
 
+def stream_obj(d, data):
+    if isinstance(d, str):
+        d = d.encode("latin-1")
+    return d + f" /Length {len(data)} >>\nstream\n".encode() + data + b"\nendstream"
+
+
+def pdf_stream_contains(raw, token):
+    """保存字节或其任一可解压流中是否包含 token（bytes）"""
+    if token in raw:
+        return True
+    pos = 0
+    while True:
+        i = raw.find(b"stream", pos)
+        if i < 0:
+            break
+        if i >= 3 and raw[i - 3:i] == b"end":
+            pos = i + 6
+            continue
+        j = i + 6
+        if raw[j:j + 2] == b"\r\n":
+            j += 2
+        elif raw[j:j + 1] in (b"\n", b"\r"):
+            j += 1
+        e = raw.find(b"endstream", j)
+        if e < 0:
+            break
+        data = raw[j:e].rstrip(b"\r\n")
+        try:
+            if token in zlib.decompress(data):
+                return True
+        except Exception:
+            pass
+        pos = e + 9
+    return False
+
+
+def make_deep_pattern_pdf():
+    """Tiling Pattern：cell 内含 HIDDENWORD / PUBLICWORD 两段文字；页面用平移 cm 后
+    以 pattern 填充大矩形，用于验证 pattern 空间的 CTM 映射与 cell 局部脱敏。"""
+    content = b"q 1 0 0 1 30 0 cm /Pattern cs /P1 scn 60 560 300 80 re f Q"
+    pat = stream_obj(
+        "<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 160 40] "
+        "/XStep 160 /YStep 40 /Resources << /Font << /F1 4 0 R >> >>",
+        b"BT /F1 12 Tf 4 14 Td (HIDDENWORD) Tj ET "
+        b"BT /F1 12 Tf 90 14 Td (PUBLICWORD) Tj ET")
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+         b"/Resources << /Font << /F1 4 0 R >> /Pattern << /P1 5 0 R >> >> /Contents 6 0 R >>"),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        pat,
+        stream_obj(b"<<", content),
+    ]
+    return _build_pdf(objs)
+
+
+def make_deep_smask_pdf():
+    """ExtGState/Luminosity 软蒙版 Form：mask 内黑底 + 两段白字（MASKSECRET / MASKPUBLIC），
+    页面在平移 cm 下用该 gs 填充矩形（只显示 mask 白字形状），用于验证 CTM 映射与
+    局部脱敏后像素行为。"""
+    content = b"q 1 0 0 1 100 50 cm /GS1 gs 0 0 0 rg 0 0 320 90 re f Q"
+    mask_data = (b"0 g 0 0 320 90 re f 1 g "
+                 b"BT /F1 18 Tf 12 40 Td (MASKSECRET) Tj ET "
+                 b"BT /F1 18 Tf 170 40 Td (MASKPUBLIC) Tj ET")
+    mask = stream_obj(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 320 90] "
+        "/Group << /S /Transparency /CS /DeviceGray >> "
+        "/Resources << /Font << /F1 4 0 R >> >>",
+        mask_data)
+    gs = b"<< /Type /ExtGState /SMask << /S /Luminosity /G 5 0 R >> >>"
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+         b"/Resources << /Font << /F1 4 0 R >> /ExtGState << /GS1 7 0 R >> >> /Contents 6 0 R >>"),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        mask,
+        stream_obj(b"<<", content),
+        gs,
+    ]
+    return _build_pdf(objs)
+
+
+def make_deep_type3_pdf():
+    """Type3 字体：A..G 七个字符各用独立 CharProc 流，流内除方块外还藏一段 S4CRET_x 文本；
+    页面显示 ABCDEFG。用于验证脱敏后仅清空未被显示引用的 CharProcs。"""
+    n_cp = 7
+    first_cp = 6
+    charprocs = " ".join(f"/g{chr(65 + i)} {first_cp + i} 0 R" for i in range(n_cp))
+    diffs = " ".join(f"{65 + i} /g{chr(65 + i)}" for i in range(n_cp))
+    font = (f"<< /Type /Font /Subtype /Type3 /Name /T3 /FontBBox [0 0 1000 1000] "
+            f"/FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << {charprocs} >> "
+            f"/Encoding << /Type /Encoding /Differences [{diffs}] >> "
+            f"/FirstChar 65 /LastChar 71 /Widths [1000 1000 1000 1000 1000 1000 1000] "
+            f"/Resources << /Font << /F1 4 0 R >> >> >>").encode()
+    content = b"BT /T3 20 Tf 72 600 Td (ABCDEFG) Tj ET"
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+         b"/Resources << /Font << /T3 5 0 R /F1 4 0 R >> >> /Contents 13 0 R >>"),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        font,
+    ]
+    for i in range(n_cp):
+        ch = chr(65 + i)
+        objs.append(stream_obj(
+            "<< /Resources << /Font << /F1 4 0 R >> >> /BBox [0 0 1000 1000]",
+            f"1000 0 0 0 600 800 d1 0 0 700 700 re f BT /F1 40 Tf 20 200 Td (S4CRET_{ch}) Tj ET".encode()))
+    objs.append(stream_obj(b"<<", content))
+    return _build_pdf(objs)
+
+
+def make_widget_form_pdf():
+    """含一个 AcroForm 文本域 Widget 的单页 PDF（FlattenAnnotations 自动先展平表单）。"""
+    content = b"BT /F1 16 Tf 60 720 Td (Widget page) Tj ET"
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+         b"/Resources << /Font << /F1 6 0 R >> >> /Contents 7 0 R /Annots [4 0 R] >>"),
+        (b"<< /Type /Annot /Subtype /Widget /P 3 0 R /Rect [60 120 300 160] "
+         b"/FT /Tx /T (field1) /V () /DA (/Helv 0 Tf 0 g) /AP << /N 8 0 R >> >>"),
+        b"<< /Fields [4 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 6 0 R >> >> >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        stream_obj(b"<<", content),
+        b"<< /Type /XObject /Subtype /Form /BBox [0 0 240 40] /Length 0 >>\nstream\n\nendstream",
+    ]
+    return _build_pdf(objs)
+
+
 # ---------------------------------------------------------------------------
 # DLL 加载 / 绑定
 # ---------------------------------------------------------------------------
@@ -341,6 +489,17 @@ def bind(dll):
        [H, ctypes.c_int, ctypes.POINTER(EditRect), ctypes.c_char_p, errp, ctypes.c_int])
     fn("PdfEdit_SetTool", ctypes.c_int, [H, ctypes.c_int, vp])
     fn("PdfEdit_GetTool", ctypes.c_int, [H])
+    # ---- 注解 / 表单 / 展平（r21） ----
+    annotpp = ctypes.POINTER(ctypes.POINTER(AnnotInfo))
+    fieldpp = ctypes.POINTER(ctypes.POINTER(FormFieldInfo))
+    fn("PdfEdit_AddShape", ctypes.c_int, [H, ctypes.c_int, ctypes.c_int, EditRect, vp])
+    fn("PdfEdit_ListAnnotations", ctypes.c_int, [H, ctypes.c_int, annotpp, cpp])
+    fn("PdfEdit_FreeAnnotations", None, [ctypes.POINTER(AnnotInfo), ctypes.c_int])
+    fn("PdfEdit_ListFormFields", ctypes.c_int, [H, fieldpp, cpp])
+    fn("PdfEdit_FreeFormFields", None, [ctypes.POINTER(FormFieldInfo), ctypes.c_int])
+    fn("PdfEdit_FlattenAnnotations", ctypes.c_int,
+       [H, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int])
+    fn("PdfEdit_FlattenForm", ctypes.c_int, [H, ctypes.c_int])
     return d
 
 
@@ -429,6 +588,31 @@ def rect_struct(x, y, w, h):
 
 def box_to_rect(box, pad=1.0):
     return rect_struct(box[0] - pad, box[1] - pad, box[2] + pad * 2, box[3] + pad * 2)
+
+
+def list_annots(api, h, page=-1):
+    ptr = ctypes.POINTER(AnnotInfo)()
+    cnt = ctypes.c_int(0)
+    rc = api["PdfEdit_ListAnnotations"](h, page, ctypes.byref(ptr), ctypes.byref(cnt))
+    items = []
+    if rc == OK and cnt.value > 0 and ptr:
+        for i in range(cnt.value):
+            items.append({"page": ptr[i].page, "type": ptr[i].annotType})
+        api["PdfEdit_FreeAnnotations"](ptr, cnt.value)
+    return rc, items
+
+
+def list_form_fields(api, h):
+    ptr = ctypes.POINTER(FormFieldInfo)()
+    cnt = ctypes.c_int(0)
+    rc = api["PdfEdit_ListFormFields"](h, ctypes.byref(ptr), ctypes.byref(cnt))
+    items = []
+    if rc == OK and cnt.value > 0 and ptr:
+        for i in range(cnt.value):
+            items.append({"name": ptr[i].name.decode("utf-8", "replace") if ptr[i].name else "",
+                          "page": ptr[i].page})
+        api["PdfEdit_FreeFormFields"](ptr, cnt.value)
+    return rc, items
 
 
 def line_quads(api, h, page):
@@ -1530,6 +1714,274 @@ def test_save_reopen_validate(api, pdf_path, tmpdir):
     api["PdfEdit_Close"](h2)
 
 
+# ---------------------------------------------------------------------------
+# r20：脱敏深层资源（Pattern / SMask / Type3）
+# ---------------------------------------------------------------------------
+def test_redact_deep_pattern(api, tmpdir):
+    print("== test_redact_deep_pattern (r20) ==")
+    path = os.path.join(tmpdir, "m7_deep_pattern.pdf")
+    with open(path, "wb") as f:
+        f.write(make_deep_pattern_pdf())
+    rc, h, err = open_edit(api, path)
+    check(rc == OK, f"open pattern pdf rc={rc} err={err}")
+    rc, hidden0 = find_hits(api, h, "HIDDENWORD", 0)
+    expect_eq((rc, len(hidden0)), (OK, 1), "pattern HIDDENWORD searchable before redact")
+    rc, public0 = find_hits(api, h, "PUBLICWORD", 0)
+    expect_eq((rc, len(public0)), (OK, 1), "pattern PUBLICWORD searchable before redact")
+
+    # 页面内容在 cm(30,0) 平移后使用 pattern；第一处可见 HIDDENWORD 位于用户空间
+    # x192..268 / y568..588（显示坐标 y204..224），脱敏框只覆盖该处，不触及 PUBLICWORD
+    expect_eq(redact_rects(api, h, 0, [rect_struct(192, 204, 76, 20)], redact_opt(fill=0)),
+              OK, "RedactRects over pattern secret OK")
+    expect_eq(find_count(api, h, "HIDDENWORD", 0)[1], 0, "pattern HIDDENWORD removed")
+    expect_eq(find_count(api, h, "PUBLICWORD", 0)[1], 1, "pattern PUBLICWORD kept")
+
+    saved = os.path.join(tmpdir, "m7_deep_pattern_saved.pdf")
+    errb = ctypes.create_string_buffer(ERR_BUF)
+    expect_eq(api["PdfEdit_Save"](h, saved.encode("utf-8"), None, errb, ERR_BUF), OK,
+              f"save pattern redacted PDF OK (err={errb.value.decode('utf-8', 'replace')})")
+    api["PdfEdit_Close"](h)
+
+    raw = open(saved, "rb").read()
+    check(not pdf_stream_contains(raw, b"HIDDENWORD"),
+          "saved PDF no longer contains HIDDENWORD (raw or decompressed pattern stream)")
+    check(pdf_stream_contains(raw, b"PUBLICWORD"),
+          "saved PDF still contains PUBLICWORD in pattern stream (precision kept)")
+
+    rc, h2, err = open_edit(api, saved)
+    check(rc == OK, f"reopen pattern redacted PDF rc={rc} err={err}")
+    expect_eq(find_count(api, h2, "HIDDENWORD", 0)[1], 0, "reopened: HIDDENWORD still gone")
+    expect_eq(find_count(api, h2, "PUBLICWORD", 0)[1], 1, "reopened: PUBLICWORD still searchable")
+    api["PdfEdit_Close"](h2)
+
+
+def test_redact_deep_smask(api, tmpdir):
+    print("== test_redact_deep_smask (r20) ==")
+    path = os.path.join(tmpdir, "m7_deep_smask.pdf")
+    with open(path, "wb") as f:
+        f.write(make_deep_smask_pdf())
+    rc, h, err = open_edit(api, path)
+    check(rc == OK, f"open smask pdf rc={rc} err={err}")
+    rc, hs = find_hits(api, h, "MASKSECRET", 0)
+    expect_eq((rc, len(hs)), (OK, 1), "smask MASKSECRET searchable before redact")
+    rc, hp = find_hits(api, h, "MASKPUBLIC", 0)
+    expect_eq((rc, len(hp)), (OK, 1), "smask MASKPUBLIC searchable before redact")
+    box_s = hit_box(hs[0])
+    box_p = hit_box(hp[0])
+    rs = EditRect(box_s[0], box_s[1], box_s[2], box_s[3])
+    rp = EditRect(box_p[0], box_p[1], box_p[2], box_p[3])
+    dark_s0 = ink_pixels(api, h, 0, rs)
+    dark_p0 = ink_pixels(api, h, 0, rp)
+    check(dark_s0 > 50 and dark_p0 > 50,
+          f"luminosity mask makes masked fill visible (secret_ink={dark_s0}, public_ink={dark_p0})")
+
+    # 只脱敏 MASKSECRET（gs 发生在 cm(100,50) 平移后：mask 空间需按 CTM 映射）
+    expect_eq(redact_rects(api, h, 0, [box_to_rect(box_s)], redact_opt(fill=0)),
+              OK, "RedactRects over smask secret OK")
+    expect_eq(find_count(api, h, "MASKSECRET", 0)[1], 0, "smask MASKSECRET removed")
+    expect_eq(find_count(api, h, "MASKPUBLIC", 0)[1], 1, "smask MASKPUBLIC kept")
+    dark_s1 = ink_pixels(api, h, 0, rs)
+    dark_p1 = ink_pixels(api, h, 0, rp)
+    expect_eq(dark_s1, 0, "redacted smask text no longer rendered (ink pixels 0)")
+    check(dark_p1 > 50, f"masked public text still rendered (ink={dark_p1})")
+
+    saved = os.path.join(tmpdir, "m7_deep_smask_saved.pdf")
+    errb = ctypes.create_string_buffer(ERR_BUF)
+    expect_eq(api["PdfEdit_Save"](h, saved.encode("utf-8"), None, errb, ERR_BUF), OK,
+              f"save smask redacted PDF OK (err={errb.value.decode('utf-8', 'replace')})")
+    api["PdfEdit_Close"](h)
+
+    raw = open(saved, "rb").read()
+    check(not pdf_stream_contains(raw, b"MASKSECRET"),
+          "saved PDF no longer contains MASKSECRET (raw or decompressed smask stream)")
+    check(pdf_stream_contains(raw, b"MASKPUBLIC"),
+          "saved PDF still contains MASKPUBLIC in smask stream")
+
+    rc, h2, err = open_edit(api, saved)
+    check(rc == OK, f"reopen smask redacted PDF rc={rc} err={err}")
+    expect_eq(find_count(api, h2, "MASKSECRET", 0)[1], 0, "reopened: MASKSECRET still gone")
+    expect_eq(find_count(api, h2, "MASKPUBLIC", 0)[1], 1, "reopened: MASKPUBLIC still searchable")
+    api["PdfEdit_Close"](h2)
+
+
+def test_redact_deep_type3(api, tmpdir):
+    print("== test_redact_deep_type3 (r20) ==")
+    path = os.path.join(tmpdir, "m7_deep_type3.pdf")
+    with open(path, "wb") as f:
+        f.write(make_deep_type3_pdf())
+    rc, h, err = open_edit(api, path)
+    check(rc == OK, f"open type3 pdf rc={rc} err={err}")
+    rc, hits = find_hits(api, h, "ABCDEFG", 0)
+    expect_eq((rc, len(hits)), (OK, 1), "type3 ABCDEFG searchable before redact")
+
+    # 字形宽 20pt：A 72..92, B 92..112, C 112..132, D 132..152, E 152..172 ...
+    # 脱敏框 (94,166,56,32) 只覆盖 B/C/D，留下 A/E/F/G 仍显示
+    expect_eq(redact_rects(api, h, 0, [rect_struct(94, 166, 56, 32)], redact_opt(fill=0)),
+              OK, "RedactRects over middle Type3 glyphs OK")
+    saved = os.path.join(tmpdir, "m7_deep_type3_saved.pdf")
+    errb = ctypes.create_string_buffer(ERR_BUF)
+    expect_eq(api["PdfEdit_Save"](h, saved.encode("utf-8"), None, errb, ERR_BUF), OK,
+              f"save type3 redacted PDF OK (err={errb.value.decode('utf-8', 'replace')})")
+    api["PdfEdit_Close"](h)
+
+    raw = open(saved, "rb").read()
+    for ch in ("B", "C", "D"):
+        check(not pdf_stream_contains(raw, f"S4CRET_{ch}".encode()),
+              f"unused Type3 CharProc g{ch} cleared (S4CRET_{ch} gone from PDF)")
+    for ch in ("A", "E", "F", "G"):
+        check(pdf_stream_contains(raw, f"S4CRET_{ch}".encode()),
+              f"still-shown Type3 CharProc g{ch} kept")
+
+    rc, h2, err = open_edit(api, saved)
+    check(rc == OK, f"reopen type3 redacted PDF rc={rc} err={err}")
+    ink = ink_pixels(api, h2, 0, EditRect(70, 168, 150, 30))
+    check(ink > 50, f"remaining Type3 glyphs still render (ink={ink})")
+    api["PdfEdit_Close"](h2)
+
+
+# ---------------------------------------------------------------------------
+# r21：FlattenAnnotations 生产化（矢量烘焙 / 栅格回退 / 自动展平表单 / 取消回滚）
+# ---------------------------------------------------------------------------
+def pixel_diff(img_a, img_b, step=2):
+    if img_a is None or img_b is None:
+        return -1
+    w = min(img_a["w"], img_b["w"])
+    h = min(img_a["h"], img_b["h"])
+    diff = 0
+    for y in range(0, h, step):
+        for x in range(0, w, step):
+            pa = pixel(img_a, x, y)
+            pb = pixel(img_b, x, y)
+            if pa is not None and pb is not None and (
+                    abs(pa[0] - pb[0]) + abs(pa[1] - pb[1]) + abs(pa[2] - pb[2])) > 60:
+                diff += 1
+    return diff
+
+
+def test_flatten_annotations_production(api, tmpdir):
+    print("== test_flatten_annotations_production (r21) ==")
+    src = os.path.join(tmpdir, "m7_flatten_src.pdf")
+    with open(src, "wb") as f:
+        f.write(make_text_pdf([
+            {"lines": [("FLATTEN VECTOR PAGE", 72, 700, 16), ("KEEP TEXT SEARCH", 72, 660, 12)]},
+            {"lines": [("SECOND PAGE", 72, 700, 16)]},
+        ]))
+    rc, h, err = open_edit(api, src)
+    check(rc == OK, f"open flatten src rc={rc} err={err}")
+    expect_eq(api["PdfEdit_AddShape"](h, 0, 2, EditRect(80, 80, 120, 60), None),
+              OK, "AddShape on page0")
+    ts = TextStyle()
+    ts.h.structSize = ctypes.sizeof(TextStyle)
+    ts.h.version = API_VERSION
+    ts.fontSizePt = 14.0
+    ts.lineHeight = 1.2
+    expect_eq(api["PdfEdit_AddTextBox"](h, 0, ctypes.byref(EditRect(80, 500, 200, 60)),
+                                        b"BoxLabel", ctypes.byref(ts)),
+              OK, "AddTextBox on page0")
+    # AddTextBox 直接写入页面内容流（矢量文字），不产生注解；此处只有 AddShape 的 1 个 Square 注解
+    expect_eq(len(list_annots(api, h, 0)[1]), 1, "page0 has 1 annotation (shape) before flatten")
+    rc, before = render(api, h, 0, 612, 792)
+    expect_eq(rc, OK, "render before flatten rc")
+
+    p0 = ctypes.c_int(0)
+    expect_eq(api["PdfEdit_FlattenAnnotations"](h, ctypes.byref(p0), 1, 2),
+              INVALID_ARG, "FlattenAnnotations flags=2 -> INVALID_ARG")
+    expect_eq(len(list_annots(api, h, 0)[1]), 1, "rejected flags keeps annotations")
+
+    # 进度取消：回滚文档且不产生撤销步
+    ProgressCB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                  ctypes.c_char_p, ctypes.c_void_p)
+    cancel_calls = {"n": 0}
+
+    def cancel_prog(done, total, stage, ud):
+        cancel_calls["n"] += 1
+        return 1
+
+    ccb = ProgressCB(cancel_prog)
+    expect_eq(api["PdfEdit_SetProgressCallback"](h, ctypes.cast(ccb, ctypes.c_void_p), None),
+              OK, "SetProgressCallback(cancel) OK")
+    expect_eq(api["PdfEdit_FlattenAnnotations"](h, ctypes.byref(p0), 1, 0),
+              CANCELLED, "cancelled flatten -> CANCELLED(-9)")
+    check(cancel_calls["n"] >= 1, f"flatten progress callback invoked ({cancel_calls['n']})")
+    expect_eq(len(list_annots(api, h, 0)[1]), 1, "cancelled flatten keeps annotation")
+    expect_eq(api["PdfEdit_SetProgressCallback"](h, None, None), OK, "clear progress callback OK")
+
+    # 默认 flags=0：矢量烘焙
+    expect_eq(api["PdfEdit_FlattenAnnotations"](h, ctypes.byref(p0), 1, 0),
+              OK, "FlattenAnnotations vector bake OK")
+    expect_eq(len(list_annots(api, h, 0)[1]), 0, "page0 annotations removed after vector flatten")
+    rc, after = render(api, h, 0, 612, 792)
+    expect_eq(rc, OK, "render after vector flatten rc")
+    expect_eq(pixel_diff(before, after), 0, "vector flatten pixel-identical in memory")
+    expect_eq(api["PdfEdit_Undo"](h), OK, "Undo vector flatten OK")
+    expect_eq(len(list_annots(api, h, 0)[1]), 1, "Undo restores annotation")
+    expect_eq(api["PdfEdit_Redo"](h), OK, "Redo vector flatten OK")
+    expect_eq(len(list_annots(api, h, 0)[1]), 0, "Redo removes annotations again")
+
+    saved = os.path.join(tmpdir, "m7_flatten_vector.pdf")
+    errb = ctypes.create_string_buffer(ERR_BUF)
+    expect_eq(api["PdfEdit_Save"](h, saved.encode("utf-8"), None, errb, ERR_BUF), OK,
+              f"save vector flattened PDF OK (err={errb.value.decode('utf-8', 'replace')})")
+    api["PdfEdit_Close"](h)
+    raw = open(saved, "rb").read()
+    check(b"/ApScFlt_" in raw, "vector flattened PDF bakes annotation AP as Form XObject (/ApScFlt_)")
+    check(b"/ImScM5_" not in raw, "vector flattened PDF has no full-page raster overlay")
+
+    rc, h2, err = open_edit(api, saved)
+    check(rc == OK, f"reopen vector flattened PDF rc={rc} err={err}")
+    expect_eq(len(list_annots(api, h2, 0)[1]), 0, "reopened flattened PDF has 0 annotations")
+    expect_eq(find_count(api, h2, "KEEP TEXT SEARCH", 0)[1], 1,
+              "reopened: original text still searchable")
+    expect_eq(find_count(api, h2, "BoxLabel", 0)[1], 1,
+              "reopened: flattened textbox text still searchable (vector kept)")
+    rc, reopened = render(api, h2, 0, 612, 792)
+    expect_eq(rc, OK, "render reopened flattened PDF rc")
+    expect_eq(pixel_diff(before, reopened), 0,
+              "reopened flattened PDF pixel-identical to live annotations")
+    api["PdfEdit_Close"](h2)
+
+    # flags=1：整页栅格回退（旧 POC 行为）
+    rc, h3, err = open_edit(api, src)
+    check(rc == OK, f"open flatten src for raster rc={rc} err={err}")
+    expect_eq(api["PdfEdit_AddShape"](h3, 1, 2, EditRect(80, 80, 120, 60), None),
+              OK, "AddShape on page1")
+    p1 = ctypes.c_int(1)
+    expect_eq(api["PdfEdit_FlattenAnnotations"](h3, ctypes.byref(p1), 1, 1),
+              OK, "FlattenAnnotations raster (flags=1) OK")
+    expect_eq(len(list_annots(api, h3, 1)[1]), 0, "page1 annotations removed after raster flatten")
+    rsaved = os.path.join(tmpdir, "m7_flatten_raster.pdf")
+    errb = ctypes.create_string_buffer(ERR_BUF)
+    expect_eq(api["PdfEdit_Save"](h3, rsaved.encode("utf-8"), None, errb, ERR_BUF), OK,
+              f"save raster flattened PDF OK (err={errb.value.decode('utf-8', 'replace')})")
+    api["PdfEdit_Close"](h3)
+    rraw = open(rsaved, "rb").read()
+    check(b"/ImScM5_" in rraw, "raster flattened PDF uses /ImScM5_ overlay image")
+    check(b"/ApScFlt_" not in rraw, "raster flattened PDF does not use /ApScFlt_")
+
+    # Widget 页：自动先整表展平（等价 FlattenForm）再烘焙其余注解
+    wsrc = os.path.join(tmpdir, "m7_flatten_widget_src.pdf")
+    with open(wsrc, "wb") as f:
+        f.write(make_widget_form_pdf())
+    rc, hw, err = open_edit(api, wsrc)
+    check(rc == OK, f"open widget form PDF rc={rc} err={err}")
+    rc, fields0 = list_form_fields(api, hw)
+    check(rc == OK and len(fields0) == 1, f"widget PDF starts with 1 form field (rc={rc}, n={len(fields0)})")
+    expect_eq(api["PdfEdit_FlattenAnnotations"](hw, None, 0, 0), OK,
+              "FlattenAnnotations(pages=NULL) auto-flattens widget form")
+    rc, fields1 = list_form_fields(api, hw)
+    expect_eq((rc, len(fields1)), (OK, 0), "widget auto-flatten clears form fields")
+    expect_eq(len(list_annots(api, hw, 0)[1]), 0, "widget auto-flatten removes annotations")
+    expect_eq(find_count(api, hw, "Widget", 0)[1], 1, "widget page text kept after auto-flatten")
+    wsaved = os.path.join(tmpdir, "m7_flatten_widget.pdf")
+    errb = ctypes.create_string_buffer(ERR_BUF)
+    expect_eq(api["PdfEdit_Save"](hw, wsaved.encode("utf-8"), None, errb, ERR_BUF), OK,
+              f"save widget flattened PDF OK (err={errb.value.decode('utf-8', 'replace')})")
+    api["PdfEdit_Close"](hw)
+    wraw = open(wsaved, "rb").read()
+    check(b"/AcroForm" not in wraw, "auto-flattened widget PDF has no /AcroForm")
+    check(b"/Widget" not in wraw, "auto-flattened widget PDF has no /Widget annotations")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--bin", default=os.environ.get("SCPDF_BIN_DIR", DEFAULT_BIN_DIR))
@@ -1542,7 +1994,12 @@ def main():
     os.makedirs(tmpdir, exist_ok=True)
     for name in ("m7_text.pdf", "m7_rot.pdf", "m7_img.pdf", "m7_replace_saved.pdf",
                  "m7_pwd_keep.pdf", "m7_pwd_plain.pdf", "m7_pwd_keep_after_plain.pdf",
-                 "m7_pwd_override.pdf", "m7_cancelled_save.pdf", "m7_saved.pdf"):
+                 "m7_pwd_override.pdf", "m7_cancelled_save.pdf", "m7_saved.pdf",
+                 "m7_deep_pattern.pdf", "m7_deep_pattern_saved.pdf",
+                 "m7_deep_smask.pdf", "m7_deep_smask_saved.pdf",
+                 "m7_deep_type3.pdf", "m7_deep_type3_saved.pdf",
+                 "m7_flatten_src.pdf", "m7_flatten_vector.pdf", "m7_flatten_raster.pdf",
+                 "m7_flatten_widget_src.pdf", "m7_flatten_widget.pdf"):
         p = os.path.join(tmpdir, name)
         if os.path.exists(p):
             os.remove(p)
@@ -1570,6 +2027,10 @@ def main():
     test_history_budget(api, text_path)
     test_progress_cancel_and_reentrancy(api, text_path, tmpdir)
     test_save_reopen_validate(api, text_path, tmpdir)
+    test_redact_deep_pattern(api, tmpdir)
+    test_redact_deep_smask(api, tmpdir)
+    test_redact_deep_type3(api, tmpdir)
+    test_flatten_annotations_production(api, tmpdir)
 
     print(f"\n{PASS_COUNT} passed, {FAIL_COUNT} failed")
     if FAIL_COUNT:

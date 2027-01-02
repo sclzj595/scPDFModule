@@ -1,5 +1,6 @@
 #include "PdfEditOverlayOps.h"
 #include "PdfEditGeometry.h"
+#include "scChatPdfEditApi.h"
 
 #include <mupdf/fitz.h>
 #include <mupdf/pdf.h>
@@ -1474,16 +1475,257 @@ bool overlayAddWatermark(fz_context *ctx, pdf_document *doc, const OverlayWaterm
 	return true;
 }
 
+namespace {
+
+// 取注解 /AP 外观流：/AP /N 直接是流，或 /N 为状态字典时按 /AS 取对应流（缺 /AS 取首个流）
+pdf_obj *resolveAppearanceStream(fz_context *ctx, pdf_obj *annotObj)
+{
+	pdf_obj *ap = pdf_dict_get(ctx, annotObj, PDF_NAME(AP));
+	if (!pdf_is_dict(ctx, ap)) return nullptr;
+	pdf_obj *n = pdf_dict_get(ctx, ap, PDF_NAME(N));
+	if (pdf_is_stream(ctx, n)) return n;
+	if (pdf_is_dict(ctx, n) && !pdf_is_stream(ctx, n)) {
+		pdf_obj *as = pdf_dict_get(ctx, annotObj, PDF_NAME(AS));
+		if (pdf_is_name(ctx, as)) {
+			pdf_obj *s = pdf_dict_get(ctx, n, as);
+			if (pdf_is_stream(ctx, s)) return s;
+		}
+		const int len = pdf_dict_len(ctx, n);
+		for (int i = 0; i < len; ++i) {
+			pdf_obj *v = pdf_dict_get_val(ctx, n, i);
+			if (pdf_is_stream(ctx, v)) return v;
+		}
+	}
+	return nullptr;
+}
+
+// 矢量烘焙单页：把每个注解的 /AP 外观流作为页面 Form XObject 按 /Rect 映射写入内容流
+bool flattenPageVector(fz_context *ctx, pdf_document *doc, int page, std::string &err)
+{
+	// 先刷新注解外观（新建/修改过的注解补齐 /AP）
+	{
+		pdf_page *pg = nullptr;
+		int failed = 0;
+		std::string msg;
+		fz_try(ctx) {
+			pg = pdf_load_page(ctx, doc, page);
+			if (pg) pdf_update_page(ctx, pg);
+		}
+		fz_always(ctx) {
+			if (pg) pdf_drop_page(ctx, pg);
+		}
+		fz_catch(ctx) {
+			failed = 1;
+			const char *m = fz_caught_message(ctx);
+			if (m) msg = m;
+		}
+		if (failed) {
+			err = msg.empty() ? "刷新注解外观失败" : msg;
+			return false;
+		}
+	}
+
+	PageAccess pa;
+	if (!openPage(ctx, doc, page, pa, err)) return false;
+	pdf_obj *annots = pdf_dict_get(ctx, pa.pageObj, PDF_NAME(Annots));
+	if (!pdf_is_array(ctx, annots) || pdf_array_len(ctx, annots) <= 0) return true;
+
+	std::string ops;
+	std::string loopErr;
+	int loopFailed = 0;
+	const int n = pdf_array_len(ctx, annots);
+	fz_try(ctx) {
+		for (int i = 0; i < n; ++i) {
+			pdf_obj *a = pdf_array_get(ctx, annots, i);
+			if (!pdf_is_dict(ctx, a)) continue;
+			pdf_obj *sub = pdf_dict_get(ctx, a, PDF_NAME(Subtype));
+			if (pdf_name_eq(ctx, sub, PDF_NAME(Widget))) {
+				loopFailed = 2;
+				loopErr = "该页含表单控件，FlattenAnnotations 暂不支持；请先使用 FlattenForm";
+				break;
+			}
+			const int aflags = pdf_dict_get_int(ctx, a, PDF_NAME(F));
+			if (aflags & (2 | 32)) continue;   // Hidden / NoView：渲染本就不画，仅移除
+			if (pdf_name_eq(ctx, sub, PDF_NAME(Popup)) || pdf_name_eq(ctx, sub, PDF_NAME(Link))) continue;
+			const fz_rect rect = pdf_dict_get_rect(ctx, a, PDF_NAME(Rect));
+			if (!(rect.x1 > rect.x0) || !(rect.y1 > rect.y0)) continue;
+			pdf_obj *ap = resolveAppearanceStream(ctx, a);
+			if (!ap) continue;
+			const fz_rect bbox = pdf_dict_get_rect(ctx, ap, PDF_NAME(BBox));
+			if (!(bbox.x1 > bbox.x0) || !(bbox.y1 > bbox.y0)) continue;
+			fz_matrix mat = geom::identityMatrix();
+			if (pdf_is_array(ctx, pdf_dict_get(ctx, ap, PDF_NAME(Matrix))))
+				mat = pdf_dict_get_matrix(ctx, ap, PDF_NAME(Matrix));
+			const fz_rect tb = fz_transform_rect(bbox, mat);
+			const double tw = tb.x1 - tb.x0;
+			const double th = tb.y1 - tb.y0;
+			const double rw = rect.x1 - rect.x0;
+			const double rh = rect.y1 - rect.y0;
+			if (!(tw > 0) || !(th > 0) || !(rw > 0) || !(rh > 0)) continue;
+
+			if (!pa.xobjects) pa.xobjects = ensureLocalSubdict(ctx, doc, pa, PDF_NAME(XObject), err);
+			if (!pa.xobjects) {
+				loopFailed = 1;
+				loopErr = err;
+				break;
+			}
+			const std::string resName = uniqueResName(ctx, pa.xobjects, "ApScFlt_");
+			// 外观流必须是 Form XObject 才能被 Do 引用
+			pdf_dict_put(ctx, ap, PDF_NAME(Type), PDF_NAME(XObject));
+			pdf_dict_put(ctx, ap, PDF_NAME(Subtype), PDF_NAME(Form));
+			pdf_dict_puts(ctx, pa.xobjects, resName.c_str(), ap);
+
+			// F 只做「Matrix 作用后的外观 BBox -> /Rect」映射；外观流自身 /Matrix 由 Do 执行时自动应用
+			const Mat F = matMul(matTranslate(rect.x0, rect.y0),
+								 matMul(matScale(rw / tw, rh / th), matTranslate(-tb.x0, -tb.y0)));
+			ops += "q\n";
+			ops += fmtNum(rect.x0) + " " + fmtNum(rect.y0) + " " +
+				   fmtNum(rw) + " " + fmtNum(rh) + " re W n\n";
+			ops += matStr(F) + " cm\n/" + resName + " Do\nQ\n";
+		}
+	}
+	fz_catch(ctx) {
+		loopFailed = 1;
+		const char *m = fz_caught_message(ctx);
+		loopErr = m ? m : "烘焙注解外观失败";
+	}
+	if (loopFailed) {
+		err = loopErr.empty() ? "烘焙注解外观失败" : loopErr;
+		return false;
+	}
+	if (!ops.empty() && !appendPageContent(ctx, doc, pa.pageObj, ops, false, err)) return false;
+
+	int delFailed = 0;
+	std::string delMsg;
+	fz_try(ctx) {
+		pdf_dict_del(ctx, pa.pageObj, PDF_NAME(Annots));
+	}
+	fz_catch(ctx) {
+		delFailed = 1;
+		const char *m = fz_caught_message(ctx);
+		if (m) delMsg = m;
+	}
+	if (delFailed) {
+		err = delMsg.empty() ? "移除已展平注解失败" : delMsg;
+		return false;
+	}
+	return true;
+}
+
+// 整页 2x 栅格化（兼容旧 POC 行为）
+bool flattenPageRaster(fz_context *ctx, pdf_document *doc, int page, std::string &err)
+{
+	const float scale = 2.0f;
+	const double maxSidePx = 8192.0;
+	const double maxPixels = 64.0 * 1024.0 * 1024.0;
+
+	PageAccess pa;
+	if (!openPage(ctx, doc, page, pa, err)) return false;
+	const double outW = (pa.displayRect.x1 - pa.displayRect.x0) * scale;
+	const double outH = (pa.displayRect.y1 - pa.displayRect.y0) * scale;
+	if (!(outW > 0.0) || !(outH > 0.0) || outW > maxSidePx || outH > maxSidePx ||
+		outW * outH > maxPixels) {
+		err = "展平栅格尺寸超限（单边上限 8192px、总像素上限 64M）";
+		return false;
+	}
+	pdf_obj *annots = pdf_dict_get(ctx, pa.pageObj, PDF_NAME(Annots));
+	if (!pdf_is_array(ctx, annots) || pdf_array_len(ctx, annots) <= 0) return true;
+	for (int i = 0; i < pdf_array_len(ctx, annots); ++i) {
+		pdf_obj *a = pdf_array_get(ctx, annots, i);
+		if (pdf_name_eq(ctx, pdf_dict_get(ctx, a, PDF_NAME(Subtype)), PDF_NAME(Widget))) {
+			err = "该页含表单控件，FlattenAnnotations 暂不支持；请先使用 FlattenForm";
+			return false;
+		}
+	}
+
+	fz_pixmap *pix = nullptr;
+	pdf_page *pg = nullptr;
+	int failed = 0;
+	std::string msg;
+	fz_try(ctx) {
+		pg = pdf_load_page(ctx, doc, page);
+		if (pg) {
+			pdf_update_page(ctx, pg);
+			pix = fz_new_pixmap_from_page(ctx, reinterpret_cast<fz_page *>(pg),
+										  fz_scale(scale, scale), fz_device_rgb(ctx), 0);
+		}
+	}
+	fz_always(ctx) {
+		if (pg) pdf_drop_page(ctx, pg);
+	}
+	fz_catch(ctx) {
+		failed = 1;
+		msg = fz_caught_message(ctx);
+	}
+	if (failed || !pix) {
+		if (pix) fz_drop_pixmap(ctx, pix);
+		err = "渲染页面（含注解）失败: " + msg;
+		return false;
+	}
+
+	fz_image *img = nullptr;
+	pdf_obj *imObj = nullptr;
+	failed = 0;
+	msg.clear();
+	fz_try(ctx) {
+		img = fz_new_image_from_pixmap(ctx, pix, nullptr);
+		imObj = pdf_add_image(ctx, doc, img);
+	}
+	fz_always(ctx) {
+		if (img) fz_drop_image(ctx, img);
+		if (pix) fz_drop_pixmap(ctx, pix);
+	}
+	fz_catch(ctx) {
+		failed = 1;
+		msg = fz_caught_message(ctx);
+	}
+	if (failed || !imObj) {
+		if (imObj) pdf_drop_obj(ctx, imObj);
+		err = "展平位图写入 PDF 失败: " + msg;
+		return false;
+	}
+
+	std::string resName;
+	const bool ok = addImageResource(ctx, doc, pa, imObj, resName, err);
+	pdf_drop_obj(ctx, imObj);
+	if (!ok) return false;
+	const double w = pa.displayRect.x1 - pa.displayRect.x0;
+	const double h = pa.displayRect.y1 - pa.displayRect.y0;
+	const Mat imgMat = matMul(matTranslate(0.0, h), matScale(w, -h));
+	const std::string ops = imageDrawOps(pa, imgMat, resName, std::string());
+	if (!appendPageContent(ctx, doc, pa.pageObj, ops, false, err)) return false;
+
+	int delFailed = 0;
+	msg.clear();
+	fz_try(ctx) {
+		pdf_dict_del(ctx, pa.pageObj, PDF_NAME(Annots));
+	}
+	fz_catch(ctx) {
+		delFailed = 1;
+		msg = fz_caught_message(ctx);
+	}
+	if (delFailed) {
+		err = "删除已展平注解失败: " + msg;
+		return false;
+	}
+	return true;
+}
+
+} // namespace
+
 bool overlayFlattenAnnotations(fz_context *ctx, pdf_document *doc,
 							   const std::vector<int> &pagesIn, int flags,
-							   std::string &err)
+							   std::string &err,
+							   const std::function<int(int, int, const char *)> &progress,
+							   bool *cancelled)
 {
+	if (cancelled) *cancelled = false;
 	if (!ctx || !doc) {
 		err = "文档未打开";
 		return false;
 	}
-	if (flags != 0) {
-		err = "FlattenAnnotations 的 flags 当前仅支持 0（POC）";
+	if (flags & ~PDF_EDIT_FLATTEN_RASTER) {
+		err = "FlattenAnnotations 的 flags 仅支持 0（矢量烘焙）或 1（整页栅格）";
 		return false;
 	}
 	const int pageCount = pdf_count_pages(ctx, doc);
@@ -1498,104 +1740,16 @@ bool overlayFlattenAnnotations(fz_context *ctx, pdf_document *doc,
 		}
 	}
 
-	const float scale = 2.0f;
-	const double maxSidePx = 8192.0;
-	const double maxPixels = 64.0 * 1024.0 * 1024.0;
-	for (int page : pages) {
-		PageAccess pa;
-		if (!openPage(ctx, doc, page, pa, err)) return false;
-		// 与 PdfEdit_RenderPage 同口径限幅，避免超大页面 2x 整页栅格 OOM
-		const double outW = (pa.displayRect.x1 - pa.displayRect.x0) * scale;
-		const double outH = (pa.displayRect.y1 - pa.displayRect.y0) * scale;
-		if (!(outW > 0.0) || !(outH > 0.0) || outW > maxSidePx || outH > maxSidePx ||
-			outW * outH > maxPixels) {
-			err = "展平栅格尺寸超限（单边上限 8192px、总像素上限 64M）";
-			return false;
-		}
-		pdf_obj *annots = pdf_dict_get(ctx, pa.pageObj, PDF_NAME(Annots));
-		if (!pdf_is_array(ctx, annots) || pdf_array_len(ctx, annots) <= 0) continue;
-		// 含表单控件的页面不能直接删除 /Annots：/AcroForm /Fields 仍引用 widget，
-		// 会造成表单结构残留悬空引用；需先 FlattenForm 或跳过该页
-		for (int i = 0; i < pdf_array_len(ctx, annots); ++i) {
-			pdf_obj *a = pdf_array_get(ctx, annots, i);
-			if (pdf_name_eq(ctx, pdf_dict_get(ctx, a, PDF_NAME(Subtype)), PDF_NAME(Widget))) {
-				err = "该页含表单控件，FlattenAnnotations 暂不支持；请先使用 FlattenForm";
-				return false;
-			}
-		}
-
-		// 1. POC：整页 2x 栅格化（含注解外观，白底不透明）叠加到页面上，
-		//    原页面内容流保留（文字仍可提取/搜索），视觉上以栅格页为准。
-		//    透明底注解层经 pdf_add_image 会丢 alpha，因此这里用整页渲染保证保真度。
-		fz_pixmap *pix = nullptr;
-		pdf_page *pg = nullptr;
-		int failed = 0;
-		std::string msg;
-		fz_try(ctx) {
-			pg = pdf_load_page(ctx, doc, page);
-			if (pg) {
-				pdf_update_page(ctx, pg);
-				pix = fz_new_pixmap_from_page(ctx, reinterpret_cast<fz_page *>(pg),
-											  fz_scale(scale, scale), fz_device_rgb(ctx), 0);
-			}
-		}
-		fz_always(ctx) {
-			if (pg) pdf_drop_page(ctx, pg);
-		}
-		fz_catch(ctx) {
-			failed = 1;
-			msg = fz_caught_message(ctx);
-		}
-		if (failed || !pix) {
-			if (pix) fz_drop_pixmap(ctx, pix);
-			err = "渲染页面（含注解）失败: " + msg;
-			return false;
-		}
-
-		// 2. 位图作为图片 XObject 叠加到整页显示区域
-		fz_image *img = nullptr;
-		pdf_obj *imObj = nullptr;
-		failed = 0;
-		msg.clear();
-		fz_try(ctx) {
-			img = fz_new_image_from_pixmap(ctx, pix, nullptr);
-			imObj = pdf_add_image(ctx, doc, img);
-		}
-		fz_always(ctx) {
-			if (img) fz_drop_image(ctx, img);
-			if (pix) fz_drop_pixmap(ctx, pix);
-		}
-		fz_catch(ctx) {
-			failed = 1;
-			msg = fz_caught_message(ctx);
-		}
-		if (failed || !imObj) {
-			if (imObj) pdf_drop_obj(ctx, imObj);
-			err = "展平位图写入 PDF 失败: " + msg;
-			return false;
-		}
-
-		std::string resName;
-		bool ok = addImageResource(ctx, doc, pa, imObj, resName, err);
-		pdf_drop_obj(ctx, imObj);
+	const bool raster = (flags & PDF_EDIT_FLATTEN_RASTER) != 0;
+	const int total = static_cast<int>(pages.size());
+	for (size_t idx = 0; idx < pages.size(); ++idx) {
+		const int page = pages[idx];
+		const bool ok = raster ? flattenPageRaster(ctx, doc, page, err)
+							   : flattenPageVector(ctx, doc, page, err);
 		if (!ok) return false;
-		const double w = pa.displayRect.x1 - pa.displayRect.x0;
-		const double h = pa.displayRect.y1 - pa.displayRect.y0;
-		const Mat imgMat = matMul(matTranslate(0.0, h), matScale(w, -h));
-		const std::string ops = imageDrawOps(pa, imgMat, resName, std::string());
-		if (!appendPageContent(ctx, doc, pa.pageObj, ops, false, err)) return false;
-
-		// 3. 移除已烘焙的注解
-		int delFailed = 0;
-		fz_try(ctx) {
-			pdf_dict_del(ctx, pa.pageObj, PDF_NAME(Annots));
-		}
-		fz_catch(ctx) {
-			delFailed = 1;
-			msg = fz_caught_message(ctx);
-		}
-		if (delFailed) {
-			err = "删除已展平注解失败: " + msg;
+		if (progress && progress(static_cast<int>(idx) + 1, total, "flatten-annotations") != 0) {
+			if (cancelled) *cancelled = true;
+			err = "已取消";
 			return false;
 		}
 	}

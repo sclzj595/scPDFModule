@@ -355,11 +355,11 @@ async function main() {
   await m4.undo();
   check((await m4.listAnnotations(0)).length === beforeDelete, 'undo 恢复被删注解');
 
-  // 展平注解（M5 POC）：注解消失、Undo 可恢复
+  // 展平注解（默认 flags=0 矢量烘焙）：注解消失、Undo 可恢复；flags=1 为栅格回退、非法位 INVALID_ARG
   await m4.flattenAnnotations([0], 0);
   check((await m4.listAnnotations(0)).length === 0, `flattenAnnotations([0]) 后注解清空（原 ${beforeDelete} 个）`);
-  await expectError(pdfcore.CODE.INVALID_ARG, () => m4.flattenAnnotations([0], 1),
-    'flattenAnnotations flags=1 -> INVALID_ARG');
+  await expectError(pdfcore.CODE.INVALID_ARG, () => m4.flattenAnnotations([0], 2),
+    'flattenAnnotations flags=2（非法位）-> INVALID_ARG');
   await m4.undo();
   check((await m4.listAnnotations(0)).length === beforeDelete, 'undo 恢复展平前的注解');
   const m4Out = path.join(tmpDir, '测试-m4-annot-out.pdf');

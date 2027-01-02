@@ -79,7 +79,7 @@ v3 编辑内核 M5（文本框/图片/水印/字体解析/展平 POC/子集化�
 - `PdfEdit_AddImage`：透明 PNG（含 SMask）、keepAspect、opacity、`opacity=0` 默认语义；缺失图片返回 `IO(-7)`；非法矩形返回 `INVALID_ARG`
 - `PdfEdit_AddWatermark`：文字水印全部页（重开后两页均可搜索）、图片水印指定页平铺、`opacity=0` 默认语义；文字/图片互斥、style=NULL、structSize 不足、页码越界返回 `INVALID_ARG`
 - `PdfEdit_AddFreeText`：中文 FreeText 使用嵌入/内置字体写自包含 AP，保存产物含 `/FontFile2` 与 `/FScM5_` 且不含未嵌入 `ChinaS`；旋转 90°+CropBox 页 FreeText 与 AddTextBox 显示坐标落位，重开注解与文本可检索
-- `PdfEdit_FlattenAnnotations`：注解移除、原文字仍可搜索、Undo/Redo 恢复注解、无注解页跳过、越界/空指针校验、`flags!=0` 返回 `INVALID_ARG` 且不破坏注解、含 Widget 表单页返回 `INVALID_ARG` 且不标脏；保存产物含 `/ImScM5_` 栅格位图
+- `PdfEdit_FlattenAnnotations`：默认 `flags=0` 矢量烘焙（注解移除、原文字仍可搜索、保存产物含 `/ApScFlt_` 且无整页栅格 `/ImScM5_`）、Undo/Redo 恢复注解、无注解页跳过、越界/空指针/非法位 `flags=2` 返回 `INVALID_ARG` 且不破坏注解；`flags=1` 栅格回退成功且保存产物含 `/ImScM5_` 不含 `/ApScFlt_`；含 Widget 表单页自动先展平表单（注解清空、原文可搜、保存无 `/AcroForm` 与 `/Widget`）
 - 保存/导出子集化：`m5_font_saved.pdf` < 3MB（完整字体 11MB）、产物含 `/FScM5_`、`m5_content_saved.pdf` 含 `/ImScM5_` 与 `/FScM5_`
 - 空句柄统一返回 `NOT_OPEN`
 
@@ -100,6 +100,7 @@ python tests\smoke_v3_m5.py
 ### 门禁记录
 
 - 2027-01-01（Windows 四预设清理重建后实跑）：`qt65-mingw` / `qt515-mingw` / `qt65-msvc` / `qt515-msvc` 均 **144 passed, 0 failed**（qt515-msvc 曾因编辑内核引用 `fz_identity`/`fz_empty_rect` 数据常量导致缺字统计误判为全覆盖，已统一改本地常量后复测通过）。
+- 2027-01-02（`qt65-msvc`，FlattenAnnotations 矢量烘焙生产化后）：**154 passed, 0 failed**（展平断言更新为默认矢量 `/ApScFlt_`、`flags=1` 栅格回退 `/ImScM5_`、`flags=2` INVALID_ARG、Widget 页自动展平）。
 - 2026-12-31 改动在云主机落地（无 Qt 开发包，未本地构建）；纯 MuPDF harness 覆盖 `@document` 本页/跨页/无字体页扫描、PARTIAL 缺字数、嵌入复用绘制、旋转页 FreeText/AddTextBox 渲染落位、Flatten flags/Widget 拒绝，36 项通过并用 PyMuPDF 1.28.2 独立复核保存产物；待 Windows 端四预设清理重建后运行 `smoke_v3_m5.py` 并补充通过数，同时跑 `check_exports.py` 确认新增 `PdfEdit_ResolveTextFont` 等符号均已导出（脚本动态解析头文件，无需硬编码数量）。
 
 ---
@@ -158,6 +159,8 @@ v3 编辑内核 M7（脱敏 / 覆盖改字 / 优化 / 密码与字节预算 / �
 - r17 保存重开：`PdfEdit_OpenFromMemory` 校验页数、旧词/邻词搜索、脱敏区域渲染像素仍为黑
 - r18 `PdfEdit_CommitInlineText` 段落回流：首行整行加长自动换行 → 同段落后续行整体下移且顺序/行距（18pt）保持、下段不动、渲染有墨迹不裁字、单步 Undo/Redo；对已下移行再次加长继续回流且保留词间空格（回归 `textand` 粘连）；行中同长改词走片段模式不回流、行中改长片段溢出自动升级整行回流、下一行间距=原段行距；无变化不压 Undo 步、空串只删行、导出重开可搜；页越界 / 零宽高 / NULL rect / 无文字矩形返回 `INVALID_ARG`
 - r19 旋转页（90/180/270 + CropBox）就地改字：整行透明删除后按原旋转角重绘，新文本可搜、旧文本 0 命中、Undo 恢复
+- r20 脱敏深层过滤：① Tiling Pattern（`/Pattern cs /P1 scn`）局部脱敏 — 框内 `HIDDENWORD` 消失、同单元/邻单元 `PUBLICWORD` 保留，保存文件字节流无 `HIDDENWORD` 有 `PUBLICWORD`；② `/SMask` Luminosity 软蒙版 Form — 脱敏 `MASKSECRET` 后其像素墨迹归零、`MASKPUBLIC` 墨迹不变，搜索命中 0/1，保存文件无 `MASKSECRET` 有 `MASKPUBLIC`；③ Type3 字体（7 个独立 CharProc）— 仅清空被脱敏的 `S4CRET_B/C/D` CharProc，仍显示的 `A/E/F/G` 保留且可渲染；上述均保存重开后复核
+- r21 `PdfEdit_FlattenAnnotations` 生产化：`AddShape`+`AddTextBox` 后 `flags=2 -> INVALID_ARG` 注解不动；进度回调返回 1 -> `CANCELLED(-9)` 且注解得保留、未产生 Undo 步；默认矢量展平后注解清空、内存渲染与展平前像素零差、Undo/Redo 恢复/再删、保存含 `/ApScFlt_` 无 `/ImScM5_`；重开 0 注解、原文与文本框文字仍可搜索、渲染与展平前像素零差；`flags=1` page1 栅格展平含 `/ImScM5_` 不含 `/ApScFlt_`；Widget 页 `FlattenAnnotations(pages=NULL,count=0)` 自动先 `FlattenForm`（字段 0、注解 0、`Widget` 文本可搜、保存无 `/AcroForm` 与 `/Widget`）
 
 ### 用法
 
@@ -175,6 +178,7 @@ python tests\smoke_v3_m7.py --bin build\qt65-msvc\bin
 - 2027-01-02（`qt65-msvc` 复跑，v3.0 冻结前）：`smoke_v3_m7.py` **244 passed, 0 failed**（补充 `SetTool(15 SQUIGGLY)` 合法 / `SetTool(19)` 越界断言，工具范围 0~18）；`check_exports.py` **102** 导出、`scChatPdfApi.h` 24 / `scChatPdfEditApi.h` 78 声明全命中（含 M7 新增 `GetTextInRect`/`GetTextMetricsInRect`/`CommitInlineText`）。
   - 本机只装了 `F:/Apps/QT/6.5.3`，`qt515-mingw` / `qt515-msvc`（依赖 `F:/Apps/Qt5.15.2`）无法在本机重建；`qt65-msvc` 的 `vcvars64.bat` 需读注册表（`reg.exe` 被本会话沙箱策略拦截），故 MSVC 预设与 `scpdf_addon.node` 编译待在有完整工具链的终端补跑：`node tests\smoke_electron_sdk.cjs --sdk dist\scpdf-sdk-electron-win-x64`。
 - 2027-01-02（`qt65-msvc` 就地改字段落回流修复，手动 INCLUDE/LIB 环境重编 `scChatPdf`，绕开被拦截的 `reg.exe`）：`smoke_v3_m7.py` **340 passed, 0 failed**（新增 r18/r19 共 96 断言）；同机回归 `smoke_v3_m2.py` 172/172、`smoke_v3_m4.py` 149/149、`smoke_v3_m5.py` 144/144、`smoke_v3_m6.py` **156/156**（修正过期断言：`SetTool(14 INLINE_TEXT)` 合法、补 `SetTool(18)` 合法 / `SetTool(19)` 越界）；`check_exports.py` **102** 导出、声明 24+78 全命中。本次 `scpdf_addon.node` / `dist/scpdf-sdk-electron-win-x64` 未重编（DLL 行为变更需后续随 addon 重建同步）。
+- 2027-01-02（`qt65-msvc`，FlattenAnnotations 生产化 + 脱敏深层过滤，新增 r20/r21）：`smoke_v3_m7.py` **425 passed, 0 failed**；同机回归 m2 172 / m4 149 / m5 154 / m6 164、`check_exports.py` **108** 导出、`smoke_electron_sdk.cjs` 115、Qt 异步控件 70/70。
 - 外部阅读器（Chrome / SumatraPDF / WPS）打开脱敏与改字产物、压测（100 次编辑+Undo / 100 次 Save / 大图文档 / 连续滚动刷新）为人工项，待补录。
 
 ---
@@ -228,7 +232,7 @@ Edit 旋转/删页/撤销重做/插空白页/批量事务一步撤销/movePage/i
 以及 M4 查找/文本行几何/高亮下划线（findText quads 直接回传 addTextMarkup）/便签/FreeText/单笔画与多笔画 Ink/形状/
 `listAnnotations`（annotType/content/rect）/`deleteAnnotation`+Undo、M5 `resolveTextFont`（内置 5 / @document 2·3 / @name 近似 3）、
 `addTextBox`（@resolved token、默认样式、@document）、`addImage`（透明 PNG / 默认参数 / 缺文件 IO）、`addWatermark`（文字全部页 /
-多行 / 图片平铺指定页 / 互斥校验）、`flattenAnnotations`（注解清空 + flags=1 拒绝 + Undo 恢复）与保存后重开搜索校验。
+多行 / 图片平铺指定页 / 互斥校验）、`flattenAnnotations`（默认矢量烘焙注解清空 + flags=2 非法位 INVALID_ARG + Undo 恢复）与保存后重开搜索校验。
 
 ```powershell
 node tests\smoke_electron_sdk.cjs
@@ -346,3 +350,4 @@ build\qt65-msvc\bin\scChatPdfPreviewAsyncTest_qt65.exe
 
 - 2027-01-02（`qt65-msvc`，异步渲染接入首轮）：**44 passed, 0 failed**，耗时约 5s；同轮 `check_exports.py` 102 导出、smoke m2 172 / m4 149 / m5 144 / m6 156 / m7 340、`smoke_electron_sdk.cjs` 115。
 - 2027-01-02（`qt65-msvc`，搜索高亮定位接入后）：**70 passed, 0 failed**；`check_exports.py` **108** 导出（`scChatPdfApi.h` 24 / `scChatPdfEditApi.h` 84 声明全命中，较 v3.0 追加 6 个 `PdfModule_Preview_Search*`）；`smoke_v3_m6.py` **164 passed**（新增 8 项未 Attach 预览的搜索接口安全返回断言），m2 172 / m4 149 / m5 144 / m7 340；`smoke_electron_sdk.cjs` 115 passed（DLL md5 与 qt65-msvc 一致、头文件已同步）。
+- 2027-01-02（`qt65-msvc`，FlattenAnnotations 生产化 + 脱敏深层过滤后全量回归）：**70 passed, 0 failed**；`check_exports.py` **108** 导出（声明 24+84 全命中，本次仅追加 `PDF_EDIT_FLATTEN_RASTER` 宏、未增符号）；smoke m2 172 / m4 149 / m5 154 / m6 164 / m7 425；`smoke_electron_sdk.cjs` 115 passed（`scpdf_addon.node` 与 `dist/scpdf-sdk-electron-win-x64` 已重建，DLL md5 三处一致）。

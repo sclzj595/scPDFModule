@@ -1,6 +1,7 @@
 #include "PdfEditRedactOps.h"
 
 #include "PdfEditOverlayOps.h"
+#include "PdfEditRedactDeep.h"
 #include "PdfEditGeometry.h"
 
 #include <mupdf/fitz.h>
@@ -229,6 +230,11 @@ bool redactDocumentPages(fz_context *ctx, pdf_document *doc, const std::vector<R
 			return false;
 		}
 
+		// 深层过滤（脱敏前）：软蒙版 Form / Tiling Pattern 内容流。
+		// 必须在页面内容脱敏前扫描：脱敏会移除被覆盖的 scn/gs 使用点，届时将无法
+		// 定位这些资源流并把脱敏区映射进其坐标空间（保存文件会残留明文）。
+		if (!redactDeepPre(ctx, doc, p.page, p.marks, err)) return false;
+
 		pdf_page *pg = nullptr;
 		int failed = 0;
 		std::string msg;
@@ -258,6 +264,9 @@ bool redactDocumentPages(fz_context *ctx, pdf_document *doc, const std::vector<R
 			if (err.empty()) err = "脱敏应用失败";
 			return false;
 		}
+
+		// 深层过滤（脱敏后）：Type3 未显示字符的 CharProcs（基于脱敏后的内容使用情况）
+		if (!redactDeepPost(ctx, doc, p.page, p.marks, err)) return false;
 
 		// 收集本页填充色块：全部脱敏完成后再叠加，避免新色块被后续脱敏过滤误删
 		if (fill) {

@@ -707,11 +707,12 @@ def test_flatten(api, pdf_path, tmpdir):
     rc, n = list_annots(api, h, 0)
     expect_eq((rc, n), (OK, 1), "page0 has 1 annotation before flatten")
     p0 = ctypes.c_int(0)
-    expect_eq(api["PdfEdit_FlattenAnnotations"](h, ctypes.byref(p0), 1, 1), INVALID_ARG,
-              "FlattenAnnotations flags=1 -> INVALID_ARG")
+    expect_eq(api["PdfEdit_FlattenAnnotations"](h, ctypes.byref(p0), 1, 2), INVALID_ARG,
+              "FlattenAnnotations flags=2 -> INVALID_ARG")
     rc, n = list_annots(api, h, 0)
-    expect_eq((rc, n), (OK, 1), "rejected flags=1 leaves annotation intact")
+    expect_eq((rc, n), (OK, 1), "rejected flags=2 leaves annotation intact")
 
+    # 默认 flags=0：矢量烘焙（/AP 作为 Form XObject 挂入页面资源）
     expect_eq(api["PdfEdit_FlattenAnnotations"](h, ctypes.byref(p0), 1, 0), OK,
               "FlattenAnnotations page0 rc")
     rc, n = list_annots(api, h, 0)
@@ -740,11 +741,10 @@ def test_flatten(api, pdf_path, tmpdir):
     errbuf = ctypes.create_string_buffer(ERR_BUF)
     expect_eq(api["PdfEdit_Save"](h, saved.encode("utf-8"), None, errbuf, ERR_BUF), OK,
               f"Save flattened PDF (err={errbuf.value.decode('utf-8','replace')})")
-    sz = os.path.getsize(saved)
-    check(sz < 12 * 1024 * 1024, f"flatten PDF size < 12MB (2x 栅格 POC, got {sz})")
     with open(saved, "rb") as f:
         raw = f.read()
-    check(b"/ImScM5_" in raw, "flattened PDF has raster overlay /ImScM5_")
+    check(b"/ApScFlt_" in raw, "vector flattened PDF bakes AP as Form XObject /ApScFlt_")
+    check(b"/ImScM5_" not in raw, "vector flattened PDF has no full-page raster overlay")
     api["PdfEdit_Close"](h)
 
     rc, h2, err = open_edit(api, saved)
@@ -754,6 +754,26 @@ def test_flatten(api, pdf_path, tmpdir):
     rc, hits, err = edit_find(api, h2, "Embedded", 0, 1)
     check(len(hits) >= 1, "reopened flattened PDF original text searchable")
     api["PdfEdit_Close"](h2)
+
+    # flags=PDF_EDIT_FLATTEN_RASTER(1)：整页 2x 栅格回退
+    rc, hr, err = open_edit(api, pdf_path)
+    check(rc == OK, f"open for raster flatten rc={rc} err={err}")
+    expect_eq(api["PdfEdit_AddShape"](hr, 0, 2, EditRect(80, 80, 120, 60), None), OK,
+              "AddShape rect for raster flatten")
+    p0r = ctypes.c_int(0)
+    expect_eq(api["PdfEdit_FlattenAnnotations"](hr, ctypes.byref(p0r), 1, 1), OK,
+              "FlattenAnnotations flags=1 (raster) OK")
+    rc, n = list_annots(api, hr, 0)
+    expect_eq((rc, n), (OK, 0), "raster flatten removes annotations")
+    saved_r = os.path.join(tmpdir, "m5_flatten_raster.pdf")
+    errbuf2 = ctypes.create_string_buffer(ERR_BUF)
+    expect_eq(api["PdfEdit_Save"](hr, saved_r.encode("utf-8"), None, errbuf2, ERR_BUF), OK,
+              f"Save raster flattened PDF (err={errbuf2.value.decode('utf-8','replace')})")
+    with open(saved_r, "rb") as f:
+        raw_r = f.read()
+    check(b"/ImScM5_" in raw_r, "raster flattened PDF uses /ImScM5_ overlay image")
+    check(b"/ApScFlt_" not in raw_r, "raster flattened PDF does not bake /ApScFlt_")
+    api["PdfEdit_Close"](hr)
 
 
 def test_freetext_embedded(api, pdf_path, tmpdir):
@@ -819,21 +839,28 @@ def test_freetext_embedded(api, pdf_path, tmpdir):
 
 
 def test_flatten_widget_guard(api, tmpdir):
-    print("== test_flatten_widget_guard ==")
+    """含 Widget 的页：FlattenAnnotations 自动先做 FlattenForm 整表展平再展平注解。"""
+    print("== test_flatten_widget_auto ==")
     widget_path = os.path.join(tmpdir, "m5_widget_guard.pdf")
     with open(widget_path, "wb") as f:
         f.write(make_widget_pdf())
     rc, h, err = open_edit(api, widget_path)
     check(rc == OK, f"open widget PDF rc={rc} err={err}")
     p0 = ctypes.c_int(0)
-    errbuf = ctypes.create_string_buffer(ERR_BUF)
     rc = api["PdfEdit_FlattenAnnotations"](h, ctypes.byref(p0), 1, 0)
-    expect_eq(rc, INVALID_ARG, "FlattenAnnotations page with Widget -> INVALID_ARG")
-    rc = api["PdfEdit_LastError"](h, errbuf, ERR_BUF)
-    msg = errbuf.value.decode("utf-8", "replace")
-    check("Widget" in msg or "表单" in msg or "FlattenForm" in msg,
-          f"widget rejection message useful: {msg}")
-    expect_eq(api["PdfEdit_IsModified"](h), 0, "widget rejection does not mark modified")
+    expect_eq(rc, OK, "FlattenAnnotations page with Widget auto-flattens form")
+    rc, n = list_annots(api, h, 0)
+    expect_eq((rc, n), (OK, 0), "auto-flattened widget page has 0 annotations")
+    rc, hits, err = edit_find(api, h, "Widget page", 0, 1)
+    check(len(hits) >= 1, f"widget page original text kept after auto-flatten (hits={len(hits)})")
+    saved_w = os.path.join(tmpdir, "m5_widget_flattened.pdf")
+    errbuf = ctypes.create_string_buffer(ERR_BUF)
+    expect_eq(api["PdfEdit_Save"](h, saved_w.encode("utf-8"), None, errbuf, ERR_BUF), OK,
+              f"save auto-flattened widget PDF (err={errbuf.value.decode('utf-8','replace')})")
+    with open(saved_w, "rb") as f:
+        raw_w = f.read()
+    check(b"/AcroForm" not in raw_w, "auto-flattened widget PDF has no /AcroForm")
+    check(b"/Widget" not in raw_w, "auto-flattened widget PDF has no /Widget annotation")
     api["PdfEdit_Close"](h)
 
 
@@ -892,7 +919,8 @@ def main():
     for name in ("m5_corpus.pdf", "m5_alpha.png", "m5_font_saved.pdf",
                  "m5_reuse_fallback.pdf", "m5_content_saved.pdf", "m5_flatten_saved.pdf",
                  "m5_freetext_embedded.pdf", "m5_widget_guard.pdf",
-                 "m5_rot_doc.pdf", "m5_rot_saved.pdf"):
+                 "m5_rot_doc.pdf", "m5_rot_saved.pdf", "m5_flatten_raster.pdf",
+                 "m5_widget_flattened.pdf"):
         p = os.path.join(tmpdir, name)
         if os.path.exists(p):
             os.remove(p)
